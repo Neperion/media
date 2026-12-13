@@ -1,0 +1,1350 @@
+// Ogg Vorbis: lossy compressed sound, read. Every Vorbis I stream: any
+// channel count and coupling, floors 0 and 1, residues 0, 1 and 2, both
+// block sizes. Decoded as the specification says (xiph.org's Vorbis I
+// specification), in single-precision floats like libvorbis, whose output
+// it matches to rounding. (Floor 0, which no encoder has written since
+// 2001, has no test file.)
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+ogg := import("ogg.nox");
+
+export {
+    decode,
+}
+
+Sound := types.Sound;
+SoundError := types.SoundError;
+Allocator := std.mem.Allocator;
+math := std.math;
+
+NONE: u32 = 0xffff_ffff;            // no entry: the packet ended, or no code matched
+
+// ---------------------------------------------------------------- bits
+
+// Reads bits from the lowest one of each byte up (Vorbis's order).
+Bits := struct {
+    bytes: *[]u8,
+    at: usize = 0,              // the next byte to load
+    cache: u64 = 0,
+    count: u32 = 0,             // bits in `cache`, at its bottom
+    ended: bool = false,        // a read went past the end of the packet
+};
+
+Bits.fill := proc(this: *mut Self) {
+    while this*.count <= 56 and this*.at < this*.bytes.len {
+        this*.cache |= u64.from(this*.bytes[this*.at]*) << u64.from(this*.count);
+        this*.at += 1;
+        this*.count += 8;
+    }
+};
+
+// `n` bits (up to 32). Past the end of the packet: 0, and `ended` (as
+// every read after it).
+Bits.read := proc(this: *mut Self, n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    if this*.count < n {
+        this.fill();
+        if this*.count < n {
+            this*.ended = true;
+            this*.cache = 0;
+            this*.count = 0;
+            return 0;
+        }
+    }
+    v := u32.truncate(this*.cache & ((u64.from(1) << u64.from(n)) - 1));
+    this*.cache >>= u64.from(n);
+    this*.count -= n;
+    return v;
+};
+
+Bits.flag := proc(this: *mut Self) -> bool {
+    return this.read(1) == 1;
+};
+
+// How many bits `x` needs (0 for 0).
+ilog := proc(x: u32) -> u32 {
+    n: u32 = 0;
+    v := x;
+    while v > 0 {
+        n += 1;
+        v >>= 1;
+    }
+    return n;
+};
+
+// The specification's 32-bit float: 21 bits of mantissa, 10 of exponent
+// (biased by 788), a sign.
+unpack_float := proc(x: u32) -> f32 {
+    mantissa := f64.from(x & 0x1f_ffff);
+    exponent := i32.bitcast((x >> 21) & 0x3ff) - 788 + 1023;      // as an f64's
+    v := mantissa * f64.bitcast(u64.from(u32.bitcast(exponent)) << 52);
+    return f32.from(-v if x & 0x8000_0000 != 0 else v);
+};
+
+// `n` bits of `x` in the other order.
+reverse := proc(x: u32, n: u32) -> u32 {
+    r: u32 = 0;
+    v := x;
+    for _ in 0..n {
+        r = r << 1 | (v & 1);
+        v >>= 1;
+    }
+    return r;
+};
+
+// ------------------------------------------------------------ codebooks
+
+FAST: u32 = 10;                     // bits looked up at once
+
+Codebook := struct {
+    dimensions: usize,
+    entries: usize,
+    lengths: *mut []u8,             // each entry's code length, 0: unused
+    codes: *mut []u32,              // each entry's code, its first bit lowest
+    fast: *mut []u32,               // the entry the next FAST bits start, NONE if longer or none
+    long: *mut []u32,               // the entries with codes longer than FAST
+    vectors: *mut []f32,            // entries x dimensions values (empty without a lookup)
+};
+
+// The entry of the next code, NONE if the packet ends first or no code
+// matches.
+Codebook.decode := proc(this: *Self, b: *mut Bits) -> u32 {
+    if b*.count < 32 {
+        b.fill();
+    }
+    e := this*.fast[usize.truncate(b*.cache & ((u64.from(1) << u64.from(FAST)) - 1))]*;
+    if e != NONE {
+        len := u32.from(this*.lengths[usize.from(e)]*);
+        if len > b*.count {
+            b*.ended = true;
+            return NONE;
+        }
+        b*.cache >>= u64.from(len);
+        b*.count -= len;
+        return e;
+    }
+    for k: in this*.long {
+        len := u32.from(this*.lengths[usize.from(k*)]*);
+        if len <= b*.count and u32.truncate(b*.cache & ((u64.from(1) << u64.from(len)) - 1)) == this*.codes[usize.from(k*)]* {
+            b*.cache >>= u64.from(len);
+            b*.count -= len;
+            return k*;
+        }
+    }
+    b*.ended = true;
+    return NONE;
+};
+
+// The values of entry `e`.
+Codebook.vector := proc(this: *Self, e: u32) -> *[]f32 {
+    at := usize.from(e) * this*.dimensions;
+    return this*.vectors[at..at + this*.dimensions];
+};
+
+read_codebook := proc(s: Allocator, b: *mut Bits) -> Result(SoundError, Codebook) {
+    if b.read(24) != 0x56_4342 {
+        return .{ .corrupt = "a Vorbis codebook without its sync pattern"& };
+    }
+    dimensions := usize.from(b.read(16));
+    entries := usize.from(b.read(24));
+    if dimensions == 0 or entries == 0 {
+        return .{ .corrupt = "a Vorbis codebook without entries"& };
+    }
+    lengths := s.alloc(u8, entries).ok orelse return .out_of_memory;
+    if !b.flag() {
+        sparse := b.flag();
+        for l: in lengths {
+            l* = 0 if sparse and !b.flag() else u8.truncate(b.read(5) + 1);
+        }
+    } else {
+        current: usize = 0;
+        length := b.read(5) + 1;
+        while current < entries {
+            number := usize.from(b.read(ilog(u32.truncate(entries - current))));
+            if number > entries - current or (length > 32 and number > 0) or b*.ended {
+                return .{ .corrupt = "a Vorbis codebook with too many lengths"& };
+            }
+            for l: in lengths[current..current + number] { l* = u8.truncate(length) }
+            current += number;
+            length += 1;
+        }
+    }
+    lookup := b.read(4);
+    vectors := s.alloc(f32, 0).ok orelse return .out_of_memory;
+    if lookup == 1 or lookup == 2 {
+        minimum := unpack_float(b.read(32));
+        delta := unpack_float(b.read(32));
+        bits := b.read(4) + 1;
+        sequence := b.flag();
+        count := lookup1_values(entries, dimensions) if lookup == 1 else entries * dimensions;
+        if count > 1 << 24 or entries * dimensions > 1 << 26 {
+            return .too_large;
+        }
+        values := s.alloc(u32, count).ok orelse return .out_of_memory;
+        for x: in values { x* = b.read(bits) }
+        vectors = s.alloc(f32, entries * dimensions).ok orelse return .out_of_memory;
+        for e: in 0..entries {
+            last: f32 = 0.0;
+            divisor: usize = 1;
+            for d: in 0..dimensions {
+                index := (e / divisor) % count if lookup == 1 else e * dimensions + d;
+                x := f32.from(values[index]*) * delta + minimum + last;
+                vectors[e * dimensions + d]* = x;
+                if sequence {
+                    last = x;
+                }
+                if lookup == 1 and divisor <= entries {
+                    divisor *= count;       // (past the entries, every quotient is 0)
+                }
+            }
+        }
+    } else if lookup != 0 {
+        return .{ .corrupt = "a Vorbis codebook of an unknown lookup kind"& };
+    }
+    if b*.ended {
+        return .truncated;
+    }
+    // the codes, as libvorbis assigns them from the lengths
+    codes := s.alloc(u32, entries).ok orelse return .out_of_memory;
+    marker: [33]u64 = [0].repeat(33);
+    used: usize = 0;
+    longer: usize = 0;
+    for l: in lengths, e: usize in 0.. {
+        len := usize.from(l*);
+        if len == 0 {
+            continue;
+        }
+        entry := marker[len];
+        if entry >> u64.from(len) != 0 {
+            return .{ .corrupt = "a Vorbis codebook with too many codes"& };
+        }
+        codes[e]* = reverse(u32.truncate(entry), u32.from(l*));
+        j := len;
+        while j > 0 {
+            if marker[j] & 1 != 0 {
+                if j == 1 {
+                    marker[1] += 1;
+                } else {
+                    marker[j] = marker[j - 1] << 1;
+                }
+                break;
+            }
+            marker[j] += 1;
+            j -= 1;
+        }
+        for k: in len + 1..33 {
+            if marker[k] >> 1 != entry {
+                break;
+            }
+            entry = marker[k];
+            marker[k] = marker[k - 1] << 1;
+        }
+        used += 1;
+        if len > usize.from(FAST) {
+            longer += 1;
+        }
+    }
+    if used != 1 {
+        for k: in 1..33 {
+            if marker[k] & ((u64.from(1) << u64.from(k)) - 1) != 0 {
+                return .{ .corrupt = "a Vorbis codebook with an incomplete code"& };
+            }
+        }
+    }
+    fast := s.alloc(u32, usize.from(1) << usize.from(FAST)).ok orelse return .out_of_memory;
+    for f: in fast { f* = NONE }
+    long := s.alloc(u32, longer).ok orelse return .out_of_memory;
+    n: usize = 0;
+    for l: in lengths, e: usize in 0.. {
+        len := usize.from(l*);
+        if len == 0 {
+            continue;
+        }
+        if len > usize.from(FAST) {
+            long[n]* = u32.truncate(e);
+            n += 1;
+            continue;
+        }
+        k := usize.from(codes[e]*);
+        while k < fast.len {
+            fast[k]* = u32.truncate(e);
+            k += usize.from(1) << len;
+        }
+    }
+    return Codebook{ .dimensions = dimensions, .entries = entries, .lengths = lengths, .codes = codes, .fast = fast, .long = long, .vectors = vectors };
+};
+
+// The largest r with r^dimensions <= entries.
+lookup1_values := proc(entries: usize, dimensions: usize) -> usize {
+    low: usize = 1;
+    high := entries;
+    while low < high {
+        mid := (low + high + 1) / 2;
+        if power_fits(mid, dimensions, entries) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    return low;
+};
+
+power_fits := proc(r: usize, n: usize, limit: usize) -> bool {
+    p: usize = 1;
+    for _ in 0..n {
+        p *= r;
+        if p > limit {
+            return false;
+        }
+    }
+    return true;
+};
+
+// --------------------------------------------------------------- floors
+
+Floor0 := struct {
+    order: usize,
+    rate: u32,
+    bark_map_size: u32,
+    amplitude_bits: u32,
+    amplitude_offset: u32,
+    book_count: u32,
+    books: [16]u8,
+};
+
+Floor1 := struct {
+    partitions: usize,
+    partition_class: [32]u8,
+    class_dimensions: [16]usize,
+    class_subclasses: [16]u32,
+    class_master: [16]u32,
+    subclass_books: [16][8]u32,     // NONE: none
+    multiplier: i32,
+    values: usize,
+    xs: [65]i32,
+    sorted: [65]u8,                 // the values' indexes by X
+    low: [65]u8,                    // each value's neighbours, before it in the list
+    high: [65]u8,
+};
+
+Floor := union {
+    zero: Floor0,
+    one: Floor1,
+};
+
+RANGES: [4]i32 = [256, 128, 86, 64];
+
+read_floor := proc(b: *mut Bits, book_count: usize) -> Result(SoundError, Floor) {
+    kind := b.read(16);
+    if kind == 0 {
+        f := Floor0{ .order = usize.from(b.read(8)), .rate = b.read(16), .bark_map_size = b.read(16), .amplitude_bits = b.read(6), .amplitude_offset = b.read(8), .book_count = b.read(4) + 1, .books = [0].repeat(16) };
+        for k: in 0..usize.from(f.book_count) {
+            f.books[k] = u8.truncate(b.read(8));
+            if usize.from(f.books[k]) >= book_count {
+                return .{ .corrupt = "a Vorbis floor with a codebook that isn't there"& };
+            }
+        }
+        if f.order == 0 or f.rate == 0 or f.bark_map_size == 0 {
+            return .{ .corrupt = "a Vorbis floor 0 without an order or a rate"& };
+        }
+        return Floor{ .zero = f };
+    }
+    if kind != 1 {
+        return .{ .corrupt = "a Vorbis floor of an unknown kind"& };
+    }
+    f := Floor1{ .partitions = usize.from(b.read(5)), .partition_class = [0].repeat(32), .class_dimensions = [0].repeat(16), .class_subclasses = [0].repeat(16), .class_master = [0].repeat(16), .subclass_books = [[0].repeat(8)].repeat(16), .multiplier = 1, .values = 0, .xs = [0].repeat(65), .sorted = [0].repeat(65), .low = [0].repeat(65), .high = [0].repeat(65) };
+    classes: usize = 0;
+    for k: in 0..f.partitions {
+        f.partition_class[k] = u8.truncate(b.read(4));
+        classes = math.max(classes, usize.from(f.partition_class[k]) + 1);
+    }
+    for c: in 0..classes {
+        f.class_dimensions[c] = usize.from(b.read(3)) + 1;
+        f.class_subclasses[c] = b.read(2);
+        if f.class_subclasses[c] > 0 {
+            f.class_master[c] = b.read(8);
+            if usize.from(f.class_master[c]) >= book_count {
+                return .{ .corrupt = "a Vorbis floor with a codebook that isn't there"& };
+            }
+        }
+        for j: in 0..usize.from(1) << usize.from(f.class_subclasses[c]) {
+            book := b.read(8);
+            if book > 0 and usize.from(book - 1) >= book_count {
+                return .{ .corrupt = "a Vorbis floor with a codebook that isn't there"& };
+            }
+            f.subclass_books[c][j] = book - 1 if book > 0 else NONE;
+        }
+    }
+    f.multiplier = i32.bitcast(b.read(2)) + 1;
+    range_bits := b.read(4);
+    f.xs[0] = 0;
+    f.xs[1] = i32.bitcast(u32.from(1) << range_bits);
+    f.values = 2;
+    for k: in 0..f.partitions {
+        for _ in 0..f.class_dimensions[usize.from(f.partition_class[k])] {
+            if f.values >= 65 {
+                return .{ .corrupt = "a Vorbis floor with more than 65 points"& };
+            }
+            f.xs[f.values] = i32.bitcast(b.read(range_bits));
+            f.values += 1;
+        }
+    }
+    // the order by X (each X once), and each point's neighbours
+    for k: in 0..f.values {
+        f.sorted[k] = u8.truncate(k);
+    }
+    for k: in 1..f.values {
+        j := k;
+        while j > 0 and f.xs[usize.from(f.sorted[j - 1])] > f.xs[usize.from(f.sorted[j])] {
+            t := f.sorted[j];
+            f.sorted[j] = f.sorted[j - 1];
+            f.sorted[j - 1] = t;
+            j -= 1;
+        }
+    }
+    for k: in 1..f.values {
+        if f.xs[usize.from(f.sorted[k])] == f.xs[usize.from(f.sorted[k - 1])] {
+            return .{ .corrupt = "a Vorbis floor with the same X twice"& };
+        }
+    }
+    for k: in 2..f.values {
+        low: usize = 0;
+        high: usize = 1;
+        for j: in 0..k {
+            if f.xs[j] < f.xs[k] and f.xs[j] > f.xs[low] {
+                low = j;
+            }
+            if f.xs[j] > f.xs[k] and f.xs[j] < f.xs[high] {
+                high = j;
+            }
+        }
+        f.low[k] = u8.truncate(low);
+        f.high[k] = u8.truncate(high);
+    }
+    return Floor{ .one = f };
+};
+
+// Floor 1 of a channel: its Y values into `ys`; false if the channel is
+// silent in this packet (or the packet ends).
+floor1_decode := proc(f: *Floor1, books: *[]Codebook, b: *mut Bits, ys: *mut []i32) -> bool {
+    if !b.flag() {
+        return false;
+    }
+    bits := ilog(u32.bitcast(RANGES[usize.from(u32.bitcast(f*.multiplier - 1))] - 1));
+    ys[0]* = i32.bitcast(b.read(bits));
+    ys[1]* = i32.bitcast(b.read(bits));
+    at: usize = 2;
+    for k: in 0..f*.partitions {
+        c := usize.from(f*.partition_class[k]);
+        bits_of := f*.class_subclasses[c];
+        mask := (u32.from(1) << bits_of) - 1;
+        value: u32 = 0;
+        if bits_of > 0 {
+            value = books[usize.from(f*.class_master[c])].decode(b);
+            if value == NONE {
+                return false;
+            }
+        }
+        for j: in 0..f*.class_dimensions[c] {
+            book := f*.subclass_books[c][usize.from(value & mask)];
+            value >>= bits_of;
+            if book == NONE {
+                ys[at + j]* = 0;
+                continue;
+            }
+            e := books[usize.from(book)].decode(b);
+            if e == NONE {
+                return false;
+            }
+            ys[at + j]* = i32.bitcast(e);
+        }
+        at += f*.class_dimensions[c];
+    }
+    return !b*.ended;
+};
+
+// Floor 1's curve from its Y values, multiplied into `spectrum` (n/2
+// values).
+floor1_apply := proc(f: *Floor1, ys: *[]i32, spectrum: *mut []f32) {
+    range := RANGES[usize.from(u32.bitcast(f*.multiplier - 1))];
+    final: [65]i32 = [0].repeat(65);
+    drawn: [65]bool = [false].repeat(65);
+    final[0] = ys[0]*;
+    final[1] = ys[1]*;
+    drawn[0] = true;
+    drawn[1] = true;
+    for k: in 2..f*.values {
+        low := usize.from(f*.low[k]);
+        high := usize.from(f*.high[k]);
+        predicted := render_point(f*.xs[low], final[low], f*.xs[high], final[high], f*.xs[k]);
+        value := ys[k]*;
+        high_room := range - predicted;
+        low_room := predicted;
+        room := math.min(high_room, low_room) * 2;
+        if value == 0 {
+            final[k] = predicted;
+            continue;
+        }
+        drawn[low] = true;
+        drawn[high] = true;
+        drawn[k] = true;
+        if value >= room {
+            final[k] = value - low_room + predicted if high_room > low_room else predicted - value + high_room - 1;
+        } else if value % 2 == 1 {
+            final[k] = predicted - (value + 1) / 2;
+        } else {
+            final[k] = predicted + value / 2;
+        }
+    }
+    n := i32.bitcast(u32.truncate(spectrum.len));
+    lx: i32 = 0;
+    ly := final[0] * f*.multiplier;
+    hx: i32 = 0;
+    hy: i32 = 0;
+    for k: in 1..f*.values {
+        i := usize.from(f*.sorted[k]);
+        if drawn[i] {
+            hy = final[i] * f*.multiplier;
+            hx = f*.xs[i];
+            render_line(lx, ly, hx, hy, spectrum);
+            lx = hx;
+            ly = hy;
+        }
+    }
+    if hx < n {
+        render_line(hx, hy, n, hy, spectrum);
+    }
+};
+
+render_point := proc(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    dy := y1 - y0;
+    adx := x1 - x0;
+    offset := math.abs(dy) * (x - x0) / adx;
+    return y0 - offset if dy < 0 else y0 + offset;
+};
+
+// The line from (x0, y0) up to x1, without it, as integers: each value
+// multiplies the spectrum by its level.
+render_line := proc(x0: i32, y0: i32, x1: i32, y1: i32, spectrum: *mut []f32) {
+    n := i32.bitcast(u32.truncate(spectrum.len));
+    dy := y1 - y0;
+    adx := x1 - x0;
+    base := dy / adx;
+    step := base - 1 if dy < 0 else base + 1;
+    ady := math.abs(dy) - math.abs(base) * adx;
+    x := x0;
+    y := y0;
+    err: i32 = 0;
+    while x < x1 and x < n {
+        if x > x0 {
+            err += ady;
+            if err >= adx {
+                err -= adx;
+                y += step;
+            } else {
+                y += base;
+            }
+        }
+        spectrum[usize.from(u32.bitcast(x))]* *= FROM_DB[usize.from(u32.bitcast(math.clamp(y, 0, 255)))];
+        x += 1;
+    }
+};
+
+// Floor 0 of a channel: its amplitude and coefficients; false if silent.
+floor0_decode := proc(f: *Floor0, books: *[]Codebook, b: *mut Bits, coefficients: *mut []f32, amplitude: *mut u32) -> bool {
+    amplitude* = b.read(f*.amplitude_bits);
+    if amplitude* == 0 or b*.ended {
+        return false;
+    }
+    number := b.read(ilog(f*.book_count));
+    if number >= f*.book_count {
+        return false;
+    }
+    book := books[usize.from(f*.books[usize.from(number)])];
+    if book*.vectors.len == 0 {
+        return false;
+    }
+    last: f32 = 0.0;
+    k: usize = 0;
+    while k < f*.order {
+        e := book.decode(b);
+        if e == NONE {
+            return false;
+        }
+        v := book.vector(e);
+        for x: in v, d: usize in 0.. {
+            if k + d < f*.order {
+                coefficients[k + d]* = x* + last;
+            }
+        }
+        last += v[v.len - 1]*;
+        k += v.len;
+    }
+    return true;
+};
+
+// Floor 0's curve (from its line spectral pairs), multiplied into
+// `spectrum`.
+floor0_apply := proc(f: *Floor0, coefficients: *[]f32, amplitude: u32, spectrum: *mut []f32) {
+    n := spectrum.len;
+    rate := f64.from(f*.rate);
+    size := f64.from(f*.bark_map_size);
+    top := bark(0.5 * rate);
+    max_amplitude := f64.from((u64.from(1) << u64.from(f*.amplitude_bits)) - 1);
+    i: usize = 0;
+    while i < n {
+        at := bark_map(f, i, n, rate, size, top);
+        cosw := math.cos(math.pi * f64.from(at) / size);
+        p: f64 = 1.0;
+        q: f64 = 1.0;
+        for c: in coefficients[0..f*.order], j: usize in 0.. {
+            d := 4.0 * (math.cos(f64.from(c*)) - cosw) * (math.cos(f64.from(c*)) - cosw);
+            if j % 2 == 1 {
+                p *= d;
+            } else {
+                q *= d;
+            }
+        }
+        if f*.order % 2 == 1 {
+            p *= 1.0 - cosw * cosw;
+            q *= 0.25;
+        } else {
+            p *= (1.0 - cosw) / 2.0;
+            q *= (1.0 + cosw) / 2.0;
+        }
+        offset := f64.from(f*.amplitude_offset);
+        level := f32.from(math.exp(0.11512925 * (f64.from(amplitude) * offset / (max_amplitude * math.sqrt(p + q)) - offset)));
+        while i < n and bark_map(f, i, n, rate, size, top) == at {
+            spectrum[i]* *= level;
+            i += 1;
+        }
+    }
+};
+
+bark := proc(x: f64) -> f64 {
+    return 13.1 * math.atan(0.00074 * x) + 2.18 * math.atan(0.0000000185 * x * x) + 0.0001 * x;
+};
+
+bark_map := proc(f: *Floor0, i: usize, n: usize, rate: f64, size: f64, top: f64) -> u32 {
+    v := math.floor(bark(rate * f64.from(i) / (2.0 * f64.from(n))) * size / top);
+    return u32.from(math.min(v, size - 1.0));
+};
+
+// ------------------------------------------------------------- residues
+
+Residue := struct {
+    kind: u32,
+    begin: usize,
+    end: usize,
+    partition_size: usize,
+    classifications: u32,
+    classbook: usize,
+    books: [64][8]u32,              // by class and pass, NONE: none
+};
+
+read_residue := proc(b: *mut Bits, books: *[]Codebook) -> Result(SoundError, Residue) {
+    kind := b.read(16);
+    if kind > 2 {
+        return .{ .corrupt = "a Vorbis residue of an unknown kind"& };
+    }
+    r := Residue{ .kind = kind, .begin = usize.from(b.read(24)), .end = usize.from(b.read(24)), .partition_size = usize.from(b.read(24)) + 1, .classifications = b.read(6) + 1, .classbook = usize.from(b.read(8)), .books = [[0].repeat(8)].repeat(64) };
+    if r.classbook >= books.len {
+        return .{ .corrupt = "a Vorbis residue with a codebook that isn't there"& };
+    }
+    cascade: [64]u32 = [0].repeat(64);
+    for k: in 0..usize.from(r.classifications) {
+        low := b.read(3);
+        high := b.read(5) if b.flag() else 0;
+        cascade[k] = high << 3 | low;
+    }
+    for k: in 0..usize.from(r.classifications) {
+        for pass: in 0..8 {
+            if cascade[k] & (u32.from(1) << u32.truncate(pass)) == 0 {
+                r.books[k][pass] = NONE;
+                continue;
+            }
+            book := b.read(8);
+            if usize.from(book) >= books.len or books[usize.from(book)]*.vectors.len == 0 {
+                return .{ .corrupt = "a Vorbis residue with a codebook that isn't there or has no values"& };
+            }
+            r.books[k][pass] = book;
+        }
+    }
+    return r;
+};
+
+// ------------------------------------------------------ mappings, modes
+
+Mapping := struct {
+    submaps: usize,
+    couplings: usize,
+    magnitude: [256]u8,
+    angle: [256]u8,
+    mux: [256]u8,                   // each channel's submap
+    floor: [16]u8,                  // each submap's
+    residue: [16]u8,
+};
+
+read_mapping := proc(b: *mut Bits, channels: usize, floors: usize, residues: usize) -> Result(SoundError, Mapping) {
+    if b.read(16) != 0 {
+        return .{ .corrupt = "a Vorbis mapping of an unknown kind"& };
+    }
+    m := Mapping{ .submaps = 1, .couplings = 0, .magnitude = [0].repeat(256), .angle = [0].repeat(256), .mux = [0].repeat(256), .floor = [0].repeat(16), .residue = [0].repeat(16) };
+    if b.flag() {
+        m.submaps = usize.from(b.read(4)) + 1;
+    }
+    if b.flag() {
+        m.couplings = usize.from(b.read(8)) + 1;
+        bits := ilog(u32.truncate(channels - 1));
+        for k: in 0..m.couplings {
+            magnitude := usize.from(b.read(bits));
+            angle := usize.from(b.read(bits));
+            if magnitude == angle or magnitude >= channels or angle >= channels {
+                return .{ .corrupt = "a Vorbis mapping that couples a channel that isn't there"& };
+            }
+            m.magnitude[k] = u8.truncate(magnitude);
+            m.angle[k] = u8.truncate(angle);
+        }
+    }
+    if b.read(2) != 0 {
+        return .{ .corrupt = "a Vorbis mapping with its reserved bits set"& };
+    }
+    if m.submaps > 1 {
+        for c: in 0..channels {
+            m.mux[c] = u8.truncate(b.read(4));
+            if usize.from(m.mux[c]) >= m.submaps {
+                return .{ .corrupt = "a Vorbis mapping with a submap that isn't there"& };
+            }
+        }
+    }
+    for k: in 0..m.submaps {
+        _ = b.read(8);
+        m.floor[k] = u8.truncate(b.read(8));
+        m.residue[k] = u8.truncate(b.read(8));
+        if usize.from(m.floor[k]) >= floors or usize.from(m.residue[k]) >= residues {
+            return .{ .corrupt = "a Vorbis mapping with a floor or residue that isn't there"& };
+        }
+    }
+    return m;
+};
+
+Mode := struct {
+    long: bool,
+    mapping: usize,
+};
+
+// ---------------------------------------------------------------- IMDCT
+
+// The inverse MDCT of n/2 values into n, through an n/4-point FFT.
+Imdct := struct {
+    n: usize,
+    pre_re: *mut []f32,
+    pre_im: *mut []f32,
+    post_re: *mut []f32,
+    post_im: *mut []f32,
+    twiddle_re: *mut []f32,
+    twiddle_im: *mut []f32,
+    order: *mut []u32,              // bit-reversed indexes
+    re: *mut []f32,
+    im: *mut []f32,
+    u: *mut []f32,
+};
+
+Imdct.new := proc(s: Allocator, n: usize) -> Result(SoundError, Self) {
+    h := n / 4;
+    m := f64.from(n / 2);
+    t := Self{ .n = n, .pre_re = try floats(s, h), .pre_im = try floats(s, h), .post_re = try floats(s, h), .post_im = try floats(s, h), .twiddle_re = try floats(s, h / 2), .twiddle_im = try floats(s, h / 2), .order = s.alloc(u32, h).ok orelse return .out_of_memory, .re = try floats(s, h), .im = try floats(s, h), .u = try floats(s, n / 2) };
+    bits := ilog(u32.truncate(h)) - 1;
+    for k: in 0..h {
+        a := -math.pi * (f64.from(k) + 0.25) / m;
+        t.pre_re[k]* = f32.from(math.cos(a));
+        t.pre_im[k]* = f32.from(math.sin(a));
+        c := -math.pi * f64.from(k) / m;
+        t.post_re[k]* = f32.from(math.cos(c));
+        t.post_im[k]* = f32.from(math.sin(c));
+        t.order[k]* = reverse(u32.truncate(k), bits);
+    }
+    for k: in 0..h / 2 {
+        a := -2.0 * math.pi * f64.from(k) / f64.from(h);
+        t.twiddle_re[k]* = f32.from(math.cos(a));
+        t.twiddle_im[k]* = f32.from(math.sin(a));
+    }
+    return t;
+};
+
+floats := proc(s: Allocator, n: usize) -> Result(SoundError, *mut []f32) {
+    v := s.alloc(f32, n).ok orelse return .out_of_memory;
+    std.mem.set(v, 0.0);
+    return v;
+};
+
+// y[t] = sum over k of x[k] cos(2 pi / n (t + 1/2 + n/4) (k + 1/2)).
+Imdct.run := proc(this: *Self, x: *[]f32, y: *mut []f32) {
+    n := this*.n;
+    m := n / 2;
+    h := n / 4;
+    re := this*.re;
+    im := this*.im;
+    // a DCT-IV of size m: pairs of inputs as complex numbers, turned...
+    for k: in 0..h {
+        a := x[2 * k]*;
+        c := x[m - 1 - 2 * k]*;
+        at := usize.from(this*.order[k]*);
+        re[at]* = a * this*.pre_re[k]* - c * this*.pre_im[k]*;
+        im[at]* = a * this*.pre_im[k]* + c * this*.pre_re[k]*;
+    }
+    // ...through an FFT of size h...
+    size: usize = 2;
+    while size <= h {
+        half := size / 2;
+        stride := h / size;
+        i: usize = 0;
+        while i < h {
+            for j: in 0..half {
+                wr := this*.twiddle_re[j * stride]*;
+                wi := this*.twiddle_im[j * stride]*;
+                a := i + j;
+                c := a + half;
+                tr := re[c]* * wr - im[c]* * wi;
+                ti := re[c]* * wi + im[c]* * wr;
+                re[c]* = re[a]* - tr;
+                im[c]* = im[a]* - ti;
+                re[a]* += tr;
+                im[a]* += ti;
+            }
+            i += size;
+        }
+        size *= 2;
+    }
+    // ...and turned again
+    u := this*.u;
+    for k: in 0..h {
+        vr := re[k]* * this*.post_re[k]* - im[k]* * this*.post_im[k]*;
+        vi := re[k]* * this*.post_im[k]* + im[k]* * this*.post_re[k]*;
+        u[2 * k]* = vr;
+        u[m - 1 - 2 * k]* = -vi;
+    }
+    // the MDCT's output from the DCT-IV's, by its symmetries
+    for t: in 0..h {
+        y[t]* = u[t + h]*;
+    }
+    for t: in h..3 * h {
+        y[t]* = -u[3 * h - 1 - t]*;
+    }
+    for t: in 3 * h..n {
+        y[t]* = -u[t - 3 * h]*;
+    }
+};
+
+// -------------------------------------------------------------- decoder
+
+Decoder := struct {
+    channels: usize,
+    rate: u32,
+    sizes: [2]usize,                // the short and long blocks
+    books: *mut []Codebook,
+    floors: *mut []Floor,
+    residues: *mut []Residue,
+    mappings: *mut []Mapping,
+    modes: *mut []Mode,
+    mode_bits: u32,
+    transforms: [2]Imdct,
+    slopes: [2]*mut []f32,          // a window's rising half, for each size
+    spectrum: *mut []f32,           // channels x long/2
+    pcm: *mut []f32,                // channels x long: this block's
+    previous: *mut []f32,           // channels x long: the last block's, windowed
+    previous_size: usize,           // 0 before the first block
+    ys: *mut []i32,                 // channels x 65: floor 1's values
+    coefficients: *mut []f32,       // channels x 256: floor 0's
+    amplitudes: *mut []u32,
+    used: *mut []bool,              // channels with a floor in this packet
+    decoded: *mut []bool,           // channels whose residue is read
+    interleaved: *mut []f32,        // residue 2's vector: channels x long/2
+    classes: *mut []u8,             // channels x most partitions
+    most_partitions: usize,
+};
+
+// The headers: identification, comment, setup.
+Decoder.new := proc(s: Allocator, packets: *[]*[]u8) -> Result(SoundError, Self) {
+    if packets.len < 3 {
+        return .truncated;
+    }
+    // identification
+    bits := try header(packets[0]*, 1);
+    b := bits mut&;
+    if b.read(32) != 0 {
+        return .{ .unsupported = "a Vorbis stream of a version after Vorbis I"& };
+    }
+    channels := usize.from(b.read(8));
+    rate := b.read(32);
+    _ = b.read(32);
+    _ = b.read(32);
+    _ = b.read(32);
+    short := usize.from(1) << usize.from(b.read(4));
+    long := usize.from(1) << usize.from(b.read(4));
+    if !b.flag() or b*.ended {
+        return .{ .corrupt = "a Vorbis identification header without its end"& };
+    }
+    if channels == 0 or rate == 0 or short < 64 or long > 8192 or short > long {
+        return .{ .corrupt = "a Vorbis stream without channels, rate or valid block sizes"& };
+    }
+    _ = try header(packets[1]*, 3);
+    // setup
+    bits = try header(packets[2]*, 5);
+    books := s.alloc(Codebook, usize.from(b.read(8)) + 1).ok orelse return .out_of_memory;
+    for book: in books {
+        book* = try read_codebook(s, b);
+    }
+    for _ in 0..usize.from(b.read(6)) + 1 {
+        if b.read(16) != 0 {
+            return .{ .corrupt = "a Vorbis time transform of an unknown kind"& };
+        }
+    }
+    floors := s.alloc(Floor, usize.from(b.read(6)) + 1).ok orelse return .out_of_memory;
+    for f: in floors {
+        f* = try read_floor(b, books.len);
+    }
+    residues := s.alloc(Residue, usize.from(b.read(6)) + 1).ok orelse return .out_of_memory;
+    for r: in residues {
+        r* = try read_residue(b, books);
+    }
+    mappings := s.alloc(Mapping, usize.from(b.read(6)) + 1).ok orelse return .out_of_memory;
+    for m: in mappings {
+        m* = try read_mapping(b, channels, floors.len, residues.len);
+    }
+    modes := s.alloc(Mode, usize.from(b.read(6)) + 1).ok orelse return .out_of_memory;
+    for m: in modes {
+        long_block := b.flag();
+        if b.read(16) != 0 or b.read(16) != 0 {
+            return .{ .corrupt = "a Vorbis mode with an unknown window or transform"& };
+        }
+        mapping := usize.from(b.read(8));
+        if mapping >= mappings.len {
+            return .{ .corrupt = "a Vorbis mode with a mapping that isn't there"& };
+        }
+        m* = .{ .long = long_block, .mapping = mapping };
+    }
+    if !b.flag() or b*.ended {
+        return .{ .corrupt = "a Vorbis setup header without its end"& };
+    }
+    // the most partitions a residue reads
+    most: usize = 0;
+    for r: in residues {
+        size := long / 2 * (channels if r*.kind == 2 else 1);
+        end := math.min(r*.end, size);
+        begin := math.min(r*.begin, end);
+        most = math.max(most, (end - begin) / r*.partition_size + books[r*.classbook]*.dimensions);
+    }
+    d := Self{
+        .channels = channels,
+        .rate = rate,
+        .sizes = [short, long],
+        .books = books,
+        .floors = floors,
+        .residues = residues,
+        .mappings = mappings,
+        .modes = modes,
+        .mode_bits = ilog(u32.truncate(modes.len - 1)),
+        .transforms = [try Imdct.new(s, short), try Imdct.new(s, long)],
+        .slopes = [try slope(s, short / 2), try slope(s, long / 2)],
+        .spectrum = try floats(s, channels * long / 2),
+        .pcm = try floats(s, channels * long),
+        .previous = try floats(s, channels * long),
+        .previous_size = 0,
+        .ys = s.alloc(i32, channels * 65).ok orelse return .out_of_memory,
+        .coefficients = try floats(s, channels * 256),
+        .amplitudes = s.alloc(u32, channels).ok orelse return .out_of_memory,
+        .used = s.alloc(bool, channels).ok orelse return .out_of_memory,
+        .decoded = s.alloc(bool, channels).ok orelse return .out_of_memory,
+        .interleaved = try floats(s, channels * long / 2),
+        .classes = s.alloc(u8, channels * most).ok orelse return .out_of_memory,
+        .most_partitions = most,
+    };
+    return d;
+};
+
+// A header packet of `kind`, read up to its "vorbis".
+header := proc(packet: *[]u8, kind: u8) -> Result(SoundError, Bits) {
+    if packet.len < 7 or packet[0]* != kind or !packet[1..7].eq("vorbis"&) {
+        return .{ .corrupt = "a Vorbis header missing where it should be"& };
+    }
+    return Bits{ .bytes = packet, .at = 7 };
+};
+
+// The rising half of Vorbis's window, `n` values:
+// sin(pi/2 sin^2((i + 1/2) / n pi/2)).
+slope := proc(s: Allocator, n: usize) -> Result(SoundError, *mut []f32) {
+    w := try floats(s, n);
+    for x: in w, i: usize in 0.. {
+        t := math.sin((f64.from(i) + 0.5) / f64.from(n) * math.pi / 2.0);
+        x* = f32.from(math.sin(math.pi / 2.0 * t * t));
+    }
+    return w;
+};
+
+// The frames decoded so far, interleaved, in memory allocated with `a`.
+Out := struct {
+    samples: *mut []f32,
+    used: usize,
+    limit: usize,                   // the most samples (from the stream's length)
+};
+
+// One audio packet: its frames onto `out`.
+Decoder.packet := proc(this: *mut Self, a: Allocator, data: *[]u8, out: *mut Out) -> Result(SoundError) {
+    bits := Bits{ .bytes = data };
+    b := bits mut&;
+    if b.flag() {
+        return .ok;                     // not an audio packet: skipped
+    }
+    number := usize.from(b.read(this*.mode_bits));
+    if b*.ended or number >= this*.modes.len {
+        return .ok;
+    }
+    mode := this*.modes[number]*;
+    long := mode.long;
+    n := this*.sizes[1] if long else this*.sizes[0];
+    previous_long := false;
+    next_long := false;
+    if long {
+        previous_long = b.flag();
+        next_long = b.flag();
+    }
+    if b*.ended {
+        return .ok;
+    }
+    mapping := this*.mappings[mode.mapping];
+    channels := this*.channels;
+    half := n / 2;
+    stride := this*.sizes[1] / 2;
+    // the floors
+    for c: in 0..channels {
+        floor := this*.floors[usize.from(mapping*.floor[usize.from(mapping*.mux[c])])];
+        switch floor* {
+            .zero => f: do {
+                this*.used[c]* = floor0_decode(f&, this*.books, b, this*.coefficients[c * 256..c * 256 + 256], this*.amplitudes[c]);
+            }
+            .one => f: do {
+                this*.used[c]* = floor1_decode(f&, this*.books, b, this*.ys[c * 65..c * 65 + 65]);
+            }
+        }
+        this*.decoded[c]* = this*.used[c]*;
+    }
+    for k: in 0..mapping*.couplings {
+        m := usize.from(mapping*.magnitude[k]);
+        g := usize.from(mapping*.angle[k]);
+        if this*.decoded[m]* or this*.decoded[g]* {
+            this*.decoded[m]* = true;
+            this*.decoded[g]* = true;
+        }
+    }
+    // the residues
+    std.mem.set(this*.spectrum, 0.0);
+    for submap: in 0..mapping*.submaps {
+        members: [256]u8 = undefined;
+        count: usize = 0;
+        for c: in 0..channels {
+            if usize.from(mapping*.mux[c]) == submap {
+                members[count] = u8.truncate(c);
+                count += 1;
+            }
+        }
+        r := this*.residues[usize.from(mapping*.residue[submap])];
+        this.residue(r, b, members&[0..count], half);
+    }
+    // coupled channels back from magnitude and angle
+    k := mapping*.couplings;
+    while k > 0 {
+        k -= 1;
+        ms := this*.spectrum[usize.from(mapping*.magnitude[k]) * stride..];
+        gs := this*.spectrum[usize.from(mapping*.angle[k]) * stride..];
+        for i: in 0..half {
+            m := ms[i]*;
+            g := gs[i]*;
+            if m > 0.0 {
+                if g > 0.0 {
+                    gs[i]* = m - g;
+                } else {
+                    gs[i]* = m;
+                    ms[i]* = m + g;
+                }
+            } else {
+                if g > 0.0 {
+                    gs[i]* = m + g;
+                } else {
+                    gs[i]* = m;
+                    ms[i]* = m - g;
+                }
+            }
+        }
+    }
+    // floor times residue, into time, windowed
+    transform := this*.transforms[1 if long else 0]&;
+    for c: in 0..channels {
+        pcm := this*.pcm[c * this*.sizes[1]..c * this*.sizes[1] + n];
+        if !this*.used[c]* {
+            std.mem.set(pcm, 0.0);
+            continue;
+        }
+        spectrum := this*.spectrum[c * stride..c * stride + half];
+        floor := this*.floors[usize.from(mapping*.floor[usize.from(mapping*.mux[c])])];
+        switch floor* {
+            .zero => f: do { floor0_apply(f&, this*.coefficients[c * 256..c * 256 + 256], this*.amplitudes[c]*, spectrum) }
+            .one => f: do { floor1_apply(f&, this*.ys[c * 65..c * 65 + 65], spectrum) }
+        }
+        transform.run(spectrum, pcm);
+        this.window(pcm, long, previous_long, next_long);
+    }
+    // the overlap with the last block: from its middle to this one's
+    if this*.previous_size > 0 {
+        p := this*.previous_size;
+        frames := p / 4 + n / 4;
+        try out.grow(a, frames * channels);
+        start := i64.from(n / 4) - i64.from(p / 4);
+        for t: in 0..frames {
+            if out*.used >= out*.limit {
+                break;
+            }
+            for c: in 0..channels {
+                v: f32 = 0.0;
+                at := p / 2 + t;
+                if at < p {
+                    v += this*.previous[c * this*.sizes[1] + at]*;
+                }
+                here := start + i64.from(t);
+                if here >= 0 {
+                    v += this*.pcm[c * this*.sizes[1] + usize.from(u64.bitcast(here))]*;
+                }
+                out*.samples[out*.used]* = v;
+                out*.used += 1;
+            }
+        }
+    }
+    swap := this*.previous;
+    this*.previous = this*.pcm;
+    this*.pcm = swap;
+    this*.previous_size = n;
+    return .ok;
+};
+
+// Vorbis's window over a block of `n` = pcm.len: a long block's sides
+// are short slopes next to short blocks.
+Decoder.window := proc(this: *Self, pcm: *mut []f32, long: bool, previous_long: bool, next_long: bool) {
+    n := pcm.len;
+    short := this*.sizes[0];
+    left := this*.slopes[1 if long and previous_long else 0];
+    right := this*.slopes[1 if long and next_long else 0];
+    left_start := 0 if !long or previous_long else n / 4 - short / 4;
+    right_start := n / 2 if !long or next_long else n * 3 / 4 - short / 4;
+    for i: in 0..left_start {
+        pcm[i]* = 0.0;
+    }
+    for w: in left, i: usize in left_start.. {
+        pcm[i]* *= w*;
+    }
+    for i: in 0..right.len {
+        pcm[right_start + i]* *= right[right.len - 1 - i]*;
+    }
+    for i: in right_start + right.len..n {
+        pcm[i]* = 0.0;
+    }
+};
+
+// A submap's residue: into the spectrum of its `members` channels.
+Decoder.residue := proc(this: *mut Self, r: *Residue, b: *mut Bits, members: *[]u8, half: usize) {
+    stride := this*.sizes[1] / 2;
+    if r*.kind == 2 {
+        any := false;
+        for c: in members {
+            if this*.decoded[usize.from(c*)]* {
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        size := half * members.len;
+        vector := this*.interleaved[0..size];
+        std.mem.set(vector, 0.0);
+        vectors: [1]*mut []f32 = [vector];
+        this.partitions(r, b, vectors&[..], size, 1);
+        for i: in 0..half {
+            for c: in members, j: usize in 0.. {
+                this*.spectrum[usize.from(c*) * stride + i]* = vector[i * members.len + j]*;
+            }
+        }
+        return;
+    }
+    vectors: [256]*mut []f32 = undefined;
+    count: usize = 0;
+    for c: in members {
+        if this*.decoded[usize.from(c*)]* {
+            at := usize.from(c*) * stride;
+            vectors[count] = this*.spectrum[at..at + half];
+            count += 1;
+        }
+    }
+    this.partitions(r, b, vectors&[0..count], half, r*.kind);
+};
+
+// The partitions of each vector: their classes, then eight passes of
+// values (`kind` 0: interleaved by the codebook's dimensions, 1: in order).
+Decoder.partitions := proc(this: *mut Self, r: *Residue, b: *mut Bits, vectors: *[]*mut []f32, size: usize, kind: u32) {
+    end := math.min(r*.end, size);
+    begin := math.min(r*.begin, end);
+    psize := r*.partition_size;
+    count := (end - begin) / psize;
+    if count == 0 or vectors.len == 0 {
+        return;
+    }
+    classbook := this*.books[r*.classbook];
+    per_word := classbook*.dimensions;
+    most := this*.most_partitions;
+    for pass: in 0..8 {
+        p: usize = 0;
+        while p < count {
+            if pass == 0 {
+                for j: in 0..vectors.len {
+                    word := classbook.decode(b);
+                    if word == NONE {
+                        return;
+                    }
+                    i := per_word;
+                    while i > 0 {
+                        i -= 1;
+                        if p + i < count {
+                            this*.classes[j * most + p + i]* = u8.truncate(word % r*.classifications);
+                        }
+                        word /= r*.classifications;
+                    }
+                }
+            }
+            i: usize = 0;
+            while i < per_word and p < count {
+                for v: in vectors, j: usize in 0.. {
+                    book := r*.books[usize.from(this*.classes[j * most + p]*)][pass];
+                    if book == NONE {
+                        continue;
+                    }
+                    cb := this*.books[usize.from(book)];
+                    dims := cb*.dimensions;
+                    offset := begin + p * psize;
+                    if kind == 0 {
+                        step := psize / dims;
+                        for k: in 0..step {
+                            e := cb.decode(b);
+                            if e == NONE {
+                                return;
+                            }
+                            for x: in cb.vector(e), d: usize in 0.. {
+                                v*[offset + k + d * step]* += x*;
+                            }
+                        }
+                    } else {
+                        k: usize = 0;
+                        while k < psize {
+                            e := cb.decode(b);
+                            if e == NONE {
+                                return;
+                            }
+                            for x: in cb.vector(e) {
+                                if k < psize {
+                                    v*[offset + k]* += x*;
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+                p += 1;
+            }
+        }
+    }
+};
+
+Out.grow := proc(this: *mut Self, a: Allocator, more: usize) -> Result(SoundError) {
+    need := this*.used + more;
+    if need <= this*.samples.len {
+        return .ok;
+    }
+    size := math.max(need, this*.samples.len * 2);
+    if u64.from(size) > types.MAX_SAMPLES {
+        return .too_large;
+    }
+    this*.samples = a.realloc(this*.samples, size).ok orelse return .out_of_memory;
+    return .ok;
+};
+
+// The whole stream.
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    arena := std.heap.ArenaAllocator.new(a);
+    defer arena mut&.drop();
+    s := arena mut&.allocator();
+    stream := try ogg.packets(s, bytes);
+    d := try Decoder.new(s, stream.packets);
+    // the stream's length, if its last page says it
+    limit := usize.max;
+    first := 4096;
+    if stream.last_granule >= 0 and u64.bitcast(stream.last_granule) * u64.from(d.channels) <= types.MAX_SAMPLES {
+        limit = usize.from(u64.bitcast(stream.last_granule)) * d.channels;
+        first = math.max(limit, 1);
+    }
+    out := Out{ .samples = a.alloc(f32, first).ok orelse return .out_of_memory, .used = 0, .limit = limit };
+    for packet: in stream.packets[3..] {
+        switch d mut&.packet(a, packet*, out mut&) {
+            .ok do { }
+            .err => e: do {
+                a.free(out.samples);
+                return .{ .err = e };
+            }
+        }
+    }
+    // (exactly its length: what frees it gives that length back)
+    switch a.realloc(out.samples, out.used) {
+        .ok => samples: do { return Sound{ .rate = d.rate, .channels = u32.truncate(d.channels), .samples = samples } }
+        .err do {
+            a.free(out.samples);
+            return .out_of_memory;
+        }
+    }
+};
+
+// Floor 1's levels: 256 steps of about 0.5 dB, from -140 dB to 0 (the
+// specification's table).
+FROM_DB: [256]f32 = [
+    1.0649863e-07, 1.1341951e-07, 1.2079015e-07, 1.2863978e-07, 1.369995e-07, 1.459025e-07, 1.5538409e-07, 1.6548181e-07,
+    1.7623574e-07, 1.8768856e-07, 1.998856e-07, 2.128753e-07, 2.2670913e-07, 2.4144197e-07, 2.5713223e-07, 2.7384212e-07,
+    2.9163792e-07, 3.1059022e-07, 3.307741e-07, 3.5226967e-07, 3.7516213e-07, 3.995423e-07, 4.255068e-07, 4.5315863e-07,
+    4.8260745e-07, 5.1397e-07, 5.4737063e-07, 5.829419e-07, 6.208247e-07, 6.611694e-07, 7.041359e-07, 7.4989464e-07,
+    7.98627e-07, 8.505263e-07, 9.057983e-07, 9.646621e-07, 1.0273513e-06, 1.0941144e-06, 1.1652161e-06, 1.2409384e-06,
+    1.3215816e-06, 1.4074654e-06, 1.4989305e-06, 1.5963394e-06, 1.7000785e-06, 1.8105592e-06, 1.9282195e-06, 2.053526e-06,
+    2.1869757e-06, 2.3290977e-06, 2.4804558e-06, 2.6416496e-06, 2.813319e-06, 2.9961443e-06, 3.1908505e-06, 3.39821e-06,
+    3.619045e-06, 3.8542307e-06, 4.1047006e-06, 4.371447e-06, 4.6555283e-06, 4.958071e-06, 5.280274e-06, 5.623416e-06,
+    5.988857e-06, 6.3780467e-06, 6.7925284e-06, 7.2339453e-06, 7.704048e-06, 8.2047e-06, 8.737888e-06, 9.305725e-06,
+    9.910464e-06, 1.0554501e-05, 1.1240392e-05, 1.1970856e-05, 1.2748789e-05, 1.3577278e-05, 1.4459606e-05, 1.5399271e-05,
+    1.6400005e-05, 1.7465769e-05, 1.8600793e-05, 1.9809577e-05, 2.1096914e-05, 2.2467912e-05, 2.3928002e-05, 2.5482977e-05,
+    2.7139005e-05, 2.890265e-05, 3.078091e-05, 3.2781227e-05, 3.4911533e-05, 3.718028e-05, 3.9596467e-05, 4.2169668e-05,
+    4.491009e-05, 4.7828602e-05, 5.0936775e-05, 5.424693e-05, 5.7772202e-05, 6.152657e-05, 6.552491e-05, 6.9783084e-05,
+    7.4317984e-05, 7.914758e-05, 8.429104e-05, 8.976875e-05, 9.560242e-05, 0.00010181521, 0.00010843174, 0.00011547824,
+    0.00012298267, 0.00013097477, 0.00013948625, 0.00014855085, 0.00015820454, 0.00016848555, 0.00017943469, 0.00019109536,
+    0.00020351382, 0.0002167393, 0.00023082423, 0.00024582449, 0.00026179955, 0.00027881275, 0.00029693157, 0.00031622787,
+    0.00033677815, 0.00035866388, 0.00038197188, 0.00040679457, 0.00043323037, 0.0004613841, 0.0004913675, 0.00052329927,
+    0.0005573062, 0.0005935231, 0.0006320936, 0.0006731706, 0.000716917, 0.0007635063, 0.00081312325, 0.00086596457,
+    0.00092223985, 0.0009821722, 0.0010459992, 0.0011139743, 0.0011863665, 0.0012634633, 0.0013455702, 0.0014330129,
+    0.0015261382, 0.0016253153, 0.0017309374, 0.0018434235, 0.0019632196, 0.0020908006, 0.0022266726, 0.0023713743,
+    0.0025254795, 0.0026895993, 0.0028643848, 0.0030505287, 0.003248769, 0.0034598925, 0.0036847359, 0.0039241905,
+    0.0041792067, 0.004450795, 0.004740033, 0.005048067, 0.0053761187, 0.005725489, 0.0060975635, 0.0064938175,
+    0.0069158226, 0.0073652514, 0.007843887, 0.008353627, 0.008896492, 0.009474637, 0.010090352, 0.01074608,
+    0.011444421, 0.012188144, 0.012980198, 0.013823725, 0.014722068, 0.015678791, 0.016697686, 0.017782796,
+    0.018938422, 0.020169148, 0.021479854, 0.022875736, 0.02436233, 0.025945531, 0.027631618, 0.029427277,
+    0.031339627, 0.03337625, 0.035545226, 0.037855156, 0.0403152, 0.042935107, 0.045725275, 0.048696756,
+    0.05186135, 0.05523159, 0.05882085, 0.062643364, 0.06671428, 0.07104975, 0.075666964, 0.08058423,
+    0.08582105, 0.09139818, 0.097337745, 0.1036633, 0.11039993, 0.11757434, 0.12521498, 0.13335215,
+    0.14201812, 0.15124726, 0.16107617, 0.1715438, 0.18269168, 0.19456401, 0.20720787, 0.22067343,
+    0.23501402, 0.25028655, 0.26655158, 0.28387362, 0.3023213, 0.32196787, 0.34289113, 0.36517414,
+    0.3889052, 0.41417846, 0.44109413, 0.4697589, 0.50028646, 0.53279793, 0.5674221, 0.6042964,
+    0.64356697, 0.6853896, 0.72993004, 0.777365, 0.8278826, 0.88168305, 0.9389798, 1.0,
+];

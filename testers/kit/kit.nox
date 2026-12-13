@@ -1,0 +1,63 @@
+// The testers' kit: the shell (window, UI, frames), the canvas (shapes and
+// text for the pictures) and the pieces they share.
+canvas := import("canvas.nox");
+shell := import("shell.nox");
+parts := import("parts.nox");
+
+export {
+    Shell,
+    Rect,
+    Look,
+    LOOK,
+    Canvas,
+    Fonts,
+    Font,
+    Align,
+    Color,
+    rgb,
+    rgba,
+    sd_circle,
+    sd_box,
+    sd_segment,
+    sd_triangle,
+    smin,
+    length,
+    clamp01,
+    smooth,
+    Icon,
+    card,
+    icon_badge,
+    pill,
+    meter,
+    message,
+    maxf,
+    minf,
+}
+
+Shell := shell.Shell;
+Rect := shell.Rect;
+Look := shell.Look;
+LOOK := shell.LOOK;
+Canvas := canvas.Canvas;
+Fonts := canvas.Fonts;
+Font := canvas.Font;
+Align := canvas.Align;
+Color := canvas.Color;
+rgb := canvas.rgb;
+rgba := canvas.rgba;
+sd_circle := canvas.sd_circle;
+sd_box := canvas.sd_box;
+sd_segment := canvas.sd_segment;
+sd_triangle := canvas.sd_triangle;
+smin := canvas.smin;
+length := canvas.length;
+clamp01 := canvas.clamp01;
+smooth := canvas.smooth;
+Icon := parts.Icon;
+card := parts.card;
+icon_badge := parts.icon_badge;
+pill := parts.pill;
+meter := parts.meter;
+message := parts.message;
+maxf := parts.maxf;
+minf := parts.minf;

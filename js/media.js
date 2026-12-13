@@ -1,0 +1,515 @@
+// media.js: the page's half of the media library (platform/web.nox). It
+// gives a Nox program built for wasm32-freestanding a canvas, the page's
+// keyboard and mouse as media events, a clock, and sound through an
+// audio worklet (media-sound.js, next to this file).
+//
+//   import { load } from "./nox.js";
+//   import { Media } from "./media.js";
+//   const media = new Media(document.body);          // where canvases go
+//   const program = await load(fetch("app.wasm"), media.imports());
+//   await media.start(program);   // runs main, then its frames (media.run)
+//
+// Keys are numbered by where they are on the keyboard (USB HID usages, as
+// media.Key), from KeyboardEvent.code.
+
+const KEYS = (() => {
+    const k = {
+        Enter: 40, Escape: 41, Backspace: 42, Tab: 43, Space: 44, Minus: 45, Equal: 46,
+        BracketLeft: 47, BracketRight: 48, Backslash: 49, Semicolon: 51, Quote: 52,
+        Backquote: 53, Comma: 54, Period: 55, Slash: 56, CapsLock: 57,
+        PrintScreen: 70, ScrollLock: 71, Pause: 72, Insert: 73, Home: 74, PageUp: 75,
+        Delete: 76, End: 77, PageDown: 78, ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81,
+        ArrowUp: 82, NumLock: 83, NumpadDivide: 84, NumpadMultiply: 85, NumpadSubtract: 86,
+        NumpadAdd: 87, NumpadEnter: 88, NumpadDecimal: 99, IntlBackslash: 100,
+        ContextMenu: 101, NumpadEqual: 103,
+        ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, MetaLeft: 227,
+        ControlRight: 228, ShiftRight: 229, AltRight: 230, MetaRight: 231,
+    };
+    for (let i = 0; i < 26; i++) k["Key" + String.fromCharCode(65 + i)] = 4 + i;
+    for (let i = 1; i <= 9; i++) k["Digit" + i] = 29 + i;
+    k.Digit0 = 39;
+    for (let i = 1; i <= 12; i++) k["F" + i] = 57 + i;
+    for (let i = 13; i <= 24; i++) k["F" + i] = 104 + i - 13;
+    for (let i = 1; i <= 9; i++) k["Numpad" + i] = 88 + i;
+    k.Numpad0 = 98;
+    return k;
+})();
+
+// The browser's buttons 0..4 are media.Button's 1, 2, 3, 4, 5 (left,
+// middle, right, back, forward).
+const BUTTON = [1, 2, 3, 4, 5];
+
+const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9;
+
+// Gamepads, the Gamepad API's "standard" layout: its button i is
+// media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
+const PAD_BUTTON = [0, 1, 2, 3, 9, 10, -1, -1, 4, 6, 7, 8, 11, 12, 13, 14, 5, 15];
+const PAD_ADDED = 1, PAD_REMOVED = 2, PAD_BUTTON_EVENT = 3, PAD_AXIS = 4;
+
+function modsOf(e) {
+    return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0)
+        | (e.getModifierState?.("CapsLock") ? 16 : 0);
+}
+
+export class Media {
+    // `parent`: the element the program's canvases go in (they fill it).
+    constructor(parent = document.body, options = {}) {
+        this.parent = parent;
+        this.windows = [null];          // by id; 0 is none
+        this.program = null;
+        this.memory = null;
+        this.sound = null;              // { context, node, rate, channels, latency, sent, played }
+        this.soundWanted = null;
+        this.workletUrl = options.workletUrl ?? new URL("media-sound.js", import.meta.url);
+        this.running = false;
+        this.start0 = performance.now();
+        // a page may only start sound or lock the pointer after a click or
+        // a key: try again at each one
+        const gesture = () => this.gesture();
+        addEventListener("pointerdown", gesture, true);
+        addEventListener("keydown", gesture, true);
+        // A page reads the clipboard only when the user pastes: keep the
+        // text for Window.clipboard. The program sees the Ctrl+V key at its
+        // next frame, when the text is already here. (Line ends: \n, as on
+        // the other systems.)
+        this.clip = null;               // UTF-8 bytes
+        this.padsSeen = [];             // by the Gamepad API's index: what the program was told
+        addEventListener("paste", (e) => {
+            if (e.defaultPrevented || !this.windows.some((w) => w && w.canvas === document.activeElement)) return;
+            const text = e.clipboardData?.getData("text/plain");
+            if (text) this.clip = new TextEncoder().encode(text.replace(/\r\n?/g, "\n"));
+            e.preventDefault();
+        });
+    }
+
+    // The imports of the module "media", to pass to nox.js's `load`.
+    imports() {
+        const self = this;
+        const text = (address, length) => new TextDecoder().decode(new Uint8Array(self.memory.buffer, address >>> 0, length >>> 0));
+        return {
+            media: {
+                media_window_open(title, titleLen, width, height, resizable, scaled) {
+                    return self.openWindow(text(title, titleLen), width >>> 0, height >>> 0, Boolean(resizable), Boolean(scaled));
+                },
+                media_window_close(id) { self.closeWindow(id); },
+                media_window_title(id, title, titleLen) {
+                    const w = self.windows[id];
+                    if (w) w.title = document.title = text(title, titleLen);
+                },
+                media_window_size(id, out) {
+                    const w = self.windows[id];
+                    const o = new Uint32Array(self.memory.buffer, out >>> 0, 2);
+                    o[0] = w ? w.canvas.width : 0;
+                    o[1] = w ? w.canvas.height : 0;
+                },
+                media_window_capture(id, on) {
+                    const w = self.windows[id];
+                    if (!w) return;
+                    w.wantCapture = Boolean(on);
+                    if (w.wantCapture) w.canvas.requestPointerLock?.()?.catch?.(() => { });
+                    else if (document.pointerLockElement === w.canvas) document.exitPointerLock();
+                },
+                media_window_captured(id) {
+                    return self.windows[id]?.wantCapture ? 1 : 0;
+                },
+                media_window_fullscreen(id, on) {
+                    const w = self.windows[id];
+                    if (!w) return;
+                    w.wantFullscreen = Boolean(on);
+                    if (w.wantFullscreen) w.canvas.requestFullscreen?.()?.catch?.(() => { });
+                    else if (document.fullscreenElement) document.exitFullscreen();
+                },
+                media_window_present(id, pixels, width, height) {
+                    self.present(id, pixels >>> 0, width >>> 0, height >>> 0);
+                },
+                media_next_event(id, out) {
+                    const w = self.windows[id];
+                    w?.rescale();
+                    if (!w || w.events.length === 0) return 0;
+                    const e = w.events.shift();
+                    const o = new Float64Array(self.memory.buffer, out >>> 0, 6);
+                    o.fill(0);
+                    o.set(e);
+                    return 1;
+                },
+                media_sound_open(rate, channels, latency) {
+                    if (typeof AudioContext === "undefined") return 0;
+                    self.soundWanted = { rate: rate >>> 0, channels: channels >>> 0, latency };
+                    self.startSound();
+                    return 1;
+                },
+                media_sound_close() {
+                    self.soundWanted = null;
+                    self.sound?.context.close();
+                    self.sound = null;
+                },
+                media_now() { return performance.now() - self.start0; },
+                media_window_scale(id) { return self.windows[id]?.scale ?? devicePixelRatio; },
+                media_pads_poll() { self.updatePads(); },
+                media_pad_next(id, out) {
+                    const w = self.windows[id];
+                    if (!w || w.padRecords.length === 0) return 0;
+                    const o = new Float64Array(self.memory.buffer, out >>> 0, 4);
+                    o.fill(0);
+                    o.set(w.padRecords.shift());
+                    return 1;
+                },
+                media_pad_name(index, out, cap) {
+                    const bytes = new TextEncoder().encode(self.padsSeen[index]?.name ?? "");
+                    const n = Math.min(bytes.length, cap >>> 0);
+                    new Uint8Array(self.memory.buffer, out >>> 0, n).set(bytes.subarray(0, n));
+                    return n;
+                },
+                media_pad_rumble(index, low, high, ms) {
+                    const effect = { duration: Math.round(ms), strongMagnitude: Math.min(Math.max(low, 0), 1), weakMagnitude: Math.min(Math.max(high, 0), 1) };
+                    const actuator = self.padsSeen[index]?.pad?.vibrationActuator;
+                    if (!actuator?.playEffect) return 0;
+                    actuator.playEffect("dual-rumble", effect).catch(() => { });
+                    return 1;
+                },
+                media_clipboard_set(address, length) {
+                    const bytes = new Uint8Array(self.memory.buffer, address >>> 0, length >>> 0).slice();
+                    self.clip = bytes;
+                    navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).catch(() => { });
+                },
+                media_clipboard_length() { return self.clip ? self.clip.length : -1; },
+                media_clipboard_copy(out, length) {
+                    new Uint8Array(self.memory.buffer, out >>> 0, length >>> 0).set(self.clip.subarray(0, length >>> 0));
+                },
+            },
+        };
+    }
+
+    // Runs the program's main, then, if it called media.run, its frames.
+    // Both through nox.js's `suspending` calls where it has them, so that
+    // the program may wait (for the GPU, say) inside main and a frame; the
+    // next frame starts once the last has finished. Sound is asked for
+    // with plain calls, which nox.js allows while a frame waits. A promise
+    // of main's exit code.
+    async start(program) {
+        this.program = program;
+        this.memory = program.memory;
+        const call = program.suspending ?? program.exports;
+        let code;
+        try {
+            code = await (program.runMain ? program.runMain() : program.main());
+        } catch (e) {
+            console.error(e);
+            return 134;
+        }
+        if (code !== 0 || !program.exports.media_frame) return code;
+        this.running = true;
+        let last = performance.now();
+        const sound = (now) => {
+            if (!this.running) return;
+            this.feedSound((now - last) / 1000);
+            last = now;
+            requestAnimationFrame(sound);
+        };
+        requestAnimationFrame(sound);
+        const frame = async () => {
+            if (!this.running) return;
+            let going = false;
+            try {
+                going = Boolean(await call.media_frame());
+            } catch (e) {
+                console.error(e);
+            }
+            if (!going) {
+                this.running = false;
+                return;
+            }
+            requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+        return 0;
+    }
+
+    stop() { this.running = false; }
+
+    // What changed on the gamepads since the last look, as records for
+    // every window: [PAD_ADDED, index], [PAD_REMOVED, index],
+    // [PAD_BUTTON_EVENT, index, button, down], [PAD_AXIS, index, axis, value].
+    // (A page sees a gamepad only after one of its buttons is pressed.)
+    updatePads() {
+        const pads = navigator.getGamepads?.() ?? [];
+        const seen = this.padsSeen;
+        const records = [];
+        for (let i = 0; i < Math.max(pads.length, seen.length); i++) {
+            const p = pads[i]?.connected ? pads[i] : null;
+            let s = seen[i];
+            if (s && (!p || p.id !== s.name)) {
+                records.push([PAD_REMOVED, i]);
+                seen[i] = s = null;
+            }
+            if (!p) continue;
+            if (!s) {
+                s = seen[i] = { name: p.id, pad: p, buttons: new Array(16).fill(false), axes: new Array(6).fill(0) };
+                records.push([PAD_ADDED, i]);
+            }
+            s.pad = p;
+            const axes = [p.axes[0] ?? 0, p.axes[1] ?? 0, p.axes[2] ?? 0, p.axes[3] ?? 0, p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0];
+            p.buttons.forEach((b, j) => {
+                const to = PAD_BUTTON[j] ?? -1;
+                if (to >= 0 && b.pressed !== s.buttons[to]) {
+                    s.buttons[to] = b.pressed;
+                    records.push([PAD_BUTTON_EVENT, i, to, b.pressed ? 1 : 0]);
+                }
+            });
+            axes.forEach((v, j) => {
+                if (v !== s.axes[j]) {
+                    s.axes[j] = v;
+                    records.push([PAD_AXIS, i, j, v]);
+                }
+            });
+        }
+        if (records.length === 0) return;
+        for (const w of this.windows) {
+            if (w && w.padRecords.length < 4096) w.padRecords.push(...records);
+        }
+    }
+
+    // `scaled`: width and height are CSS pixels (else canvas pixels); a
+    // resizable canvas fills its parent either way.
+    openWindow(title, width, height, resizable, scaled = false) {
+        const canvas = document.createElement("canvas");
+        canvas.tabIndex = 0;            // takes the keyboard's focus
+        canvas.style.display = "block";
+        canvas.style.outline = "none";
+        canvas.style.touchAction = "none";
+        const ratio = scaled ? devicePixelRatio : 1;
+        canvas.width = Math.max(1, Math.round(width * ratio));
+        canvas.height = Math.max(1, Math.round(height * ratio));
+        if (resizable) {
+            canvas.style.width = "100%";
+            canvas.style.height = "100%";
+        } else {
+            canvas.style.width = `${scaled ? width : width / devicePixelRatio}px`;
+            canvas.style.height = `${scaled ? height : height / devicePixelRatio}px`;
+        }
+        this.parent.appendChild(canvas);
+        if (title) document.title = title;
+        const id = this.windows.length;
+        const w = { id, canvas, title, events: [], padRecords: [], wantCapture: false, wantFullscreen: false, image: null, last: null, held: new Set(), scale: devicePixelRatio, normal: scaled ? [width, height] : null };
+        this.windows.push(w);
+        this.listen(w, resizable);
+        canvas.focus();
+        return id;
+    }
+
+    closeWindow(id) {
+        const w = this.windows[id];
+        if (!w) return;
+        w.stop();
+        w.canvas.remove();
+        this.windows[id] = null;
+    }
+
+    listen(w, resizable) {
+        const c = w.canvas;
+        const push = (...e) => { if (w.events.length < 4096) w.events.push(e); };
+        const where = (e) => {
+            const r = c.getBoundingClientRect();
+            return [(e.clientX - r.left) * c.width / Math.max(r.width, 1), (e.clientY - r.top) * c.height / Math.max(r.height, 1)];
+        };
+        const handlers = [];
+        const on = (target, kind, f, options) => {
+            target.addEventListener(kind, f, options);
+            handlers.push(() => target.removeEventListener(kind, f, options));
+        };
+        on(c, "keydown", (e) => {
+            const code = KEYS[e.code] ?? 0;
+            push(KEY, code, 1, e.repeat ? 1 : 0, modsOf(e));
+            if (e.key.length >= 1 && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey) {
+                push(TEXT, e.key.codePointAt(0));
+            }
+            w.held.add(code);
+            // keys the page would act on (scrolling, the find bar, tabbing
+            // away) are the program's
+            if (!e.ctrlKey && !e.metaKey && !(e.code.startsWith("F") && e.code.length <= 3)) e.preventDefault();
+        });
+        on(c, "keyup", (e) => {
+            const code = KEYS[e.code] ?? 0;
+            w.held.delete(code);
+            push(KEY, code, 0, 0, modsOf(e));
+            e.preventDefault();
+        });
+        on(c, "pointermove", (e) => {
+            const [x, y] = where(e);
+            // where it comes back into the canvas moves it by 0
+            const fresh = !w.last && !w.locked;
+            const dx = fresh ? 0 : e.movementX * devicePixelRatio, dy = fresh ? 0 : e.movementY * devicePixelRatio;
+            if (dx === 0 && dy === 0 && w.last && w.last[0] === x && w.last[1] === y) return;
+            w.last = [x, y];
+            push(MOTION, x, y, dx, dy);
+        });
+        on(c, "pointerleave", () => { if (!w.locked) w.last = null; });
+        on(c, "pointerdown", (e) => {
+            c.focus();
+            const [x, y] = where(e);
+            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 1, x, y);
+            c.setPointerCapture?.(e.pointerId);
+            e.preventDefault();
+        });
+        on(c, "pointerup", (e) => {
+            const [x, y] = where(e);
+            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 0, x, y);
+        });
+        on(c, "contextmenu", (e) => e.preventDefault());
+        on(c, "wheel", (e) => {
+            // a notch is about 100 pixels, or 3 lines
+            const scale = e.deltaMode === 1 ? 1 / 3 : e.deltaMode === 2 ? 1 : 1 / 100;
+            push(WHEEL, -e.deltaX * scale + 0, -e.deltaY * scale + 0);
+            e.preventDefault();
+        }, { passive: false });
+        on(c, "focus", () => push(FOCUS, 1));
+        on(c, "blur", () => {
+            // keys held when the focus went stay down otherwise
+            for (const code of w.held) push(KEY, code, 0, 0, 0);
+            w.held.clear();
+            push(FOCUS, 0);
+        });
+        on(document, "pointerlockchange", () => {
+            // the lock ended (Escape, or the focus went): the program
+            // sees `captured` false, and captures again when it wants
+            if (document.pointerLockElement !== c && w.locked) w.wantCapture = false;
+            w.locked = document.pointerLockElement === c;
+        });
+        on(window, "pagehide", () => push(QUIT));
+        let fit = () => {
+            // a fixed size keeps its CSS pixels (scaled) or stays one
+            // canvas pixel a screen pixel
+            if (w.normal) {
+                const width = Math.max(1, Math.round(w.normal[0] * devicePixelRatio));
+                const height = Math.max(1, Math.round(w.normal[1] * devicePixelRatio));
+                if (width !== c.width || height !== c.height) {
+                    c.width = width;
+                    c.height = height;
+                    push(RESIZED, width, height);
+                }
+                c.style.width = `${w.normal[0]}px`;
+                c.style.height = `${w.normal[1]}px`;
+            } else {
+                c.style.width = `${c.width / devicePixelRatio}px`;
+                c.style.height = `${c.height / devicePixelRatio}px`;
+            }
+        };
+        // devicePixelRatio changes with the zoom and the monitor: a media
+        // query for the current one says when it stops matching, and each
+        // poll looks too (not every change fires the query)
+        w.rescale = () => {
+            if (devicePixelRatio === w.scale) return;
+            w.scale = devicePixelRatio;
+            push(SCALE, w.scale);
+            fit();
+        };
+        let query = null;
+        const watch = () => {
+            query?.removeEventListener("change", changed);
+            query = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+            query.addEventListener("change", changed);
+        };
+        const changed = () => {
+            watch();
+            w.rescale();
+        };
+        watch();
+        handlers.push(() => query?.removeEventListener("change", changed));
+        if (resizable) {
+            fit = () => {
+                const r = c.getBoundingClientRect();
+                const width = Math.max(1, Math.round(r.width * devicePixelRatio));
+                const height = Math.max(1, Math.round(r.height * devicePixelRatio));
+                if (width !== c.width || height !== c.height) {
+                    c.width = width;
+                    c.height = height;
+                    push(RESIZED, width, height);
+                }
+            };
+            if (typeof ResizeObserver !== "undefined") {
+                const observer = new ResizeObserver(fit);
+                observer.observe(c);
+                handlers.push(() => observer.disconnect());
+            }
+            on(window, "resize", fit);
+            queueMicrotask(fit);
+        }
+        w.stop = () => handlers.forEach((h) => h());
+    }
+
+    gesture() {
+        for (const w of this.windows) {
+            if (!w) continue;
+            if (w.wantCapture && document.pointerLockElement !== w.canvas) w.canvas.requestPointerLock?.()?.catch?.(() => { });
+            if (w.wantFullscreen && !document.fullscreenElement) w.canvas.requestFullscreen?.()?.catch?.(() => { });
+        }
+        this.startSound();
+    }
+
+    // Pixels 0xRRGGBB (little-endian: bytes B, G, R, x) to the canvas's RGBA.
+    present(id, address, width, height) {
+        const w = this.windows[id];
+        if (!w || width === 0 || height === 0) return;
+        const ctx = w.ctx ?? (w.ctx = w.canvas.getContext("2d"));
+        if (!ctx) return;
+        if (!w.image || w.image.width !== width || w.image.height !== height) {
+            w.image = ctx.createImageData(width, height);
+        }
+        const from = new Uint32Array(this.memory.buffer, address, width * height);
+        const to = new Uint32Array(w.image.data.buffer);
+        for (let i = 0; i < from.length; i++) {
+            const p = from[i];
+            // RGBA in memory is 0xAABBGGRR as a little-endian u32
+            to[i] = 0xff000000 | ((p & 0xff) << 16) | (p & 0xff00) | ((p >>> 16) & 0xff);
+        }
+        ctx.putImageData(w.image, 0, 0);
+    }
+
+    async startSound() {
+        const want = this.soundWanted;
+        if (!want) return;
+        if (this.sound) {
+            if (this.sound.context.state !== "running") await this.sound.context.resume().catch(() => { });
+            return;
+        }
+        if (this.startingSound) return;
+        this.startingSound = true;
+        try {
+            const context = new AudioContext({ sampleRate: want.rate, latencyHint: "interactive" });
+            await context.audioWorklet.addModule(this.workletUrl);
+            const node = new AudioWorkletNode(context, "media-sound", { numberOfInputs: 0, outputChannelCount: [2] });
+            const sound = { context, node, ...want, sent: 0, played: 0 };
+            node.port.onmessage = (e) => { sound.played = e.data; };
+            node.connect(context.destination);
+            this.sound = sound;
+            if (context.state !== "running") await context.resume().catch(() => { });
+        } catch (e) {
+            console.warn("media: no sound:", e);
+        } finally {
+            this.startingSound = false;
+        }
+    }
+
+    // Keeps the worklet `latency` + a frame ahead, asking the program for
+    // what it lacks.
+    feedSound(frameSeconds) {
+        const s = this.sound;
+        if (!s || s.context.state !== "running" || !this.program) return;
+        const want = Math.round(s.rate * (Math.max(s.latency, 0.05) + Math.min(frameSeconds, 0.25)));
+        let need = want - (s.sent - s.played);
+        if (need > s.rate) {
+            // far behind (the page slept): start again from now
+            s.node.port.postMessage("clear");
+            s.sent = s.played;
+            need = want;
+        }
+        while (need > 0) {
+            const n = Math.min(need, 8192);
+            const at = this.program.exports.media_sound(n) >>> 0;
+            const block = new Float32Array(this.memory.buffer, at, n * s.channels).slice();
+            s.node.port.postMessage({ channels: s.channels, block }, [block.buffer]);
+            s.sent += n;
+            need -= n;
+        }
+    }
+}

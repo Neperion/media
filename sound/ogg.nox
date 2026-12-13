@@ -1,0 +1,118 @@
+// Ogg: the pages that carry Vorbis (and Opus, FLAC...) in a file. This
+// gives the packets of the file's first logical stream (others in the
+// same file are skipped), each page's CRC checked.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Stream,
+    packets,
+}
+
+SoundError := types.SoundError;
+Allocator := std.mem.Allocator;
+
+// The packets of a logical stream, and the granule position of its last
+// page that has one (for Vorbis: how many frames the stream holds), -1 if
+// none has.
+Stream := struct {
+    packets: *mut []*[]u8,
+    last_granule: i64,
+};
+
+// The packets of the first logical stream in `bytes`. A packet inside one
+// page is a slice of `bytes`; one that goes on over pages is copied, with
+// `a` (an arena suits: nothing here is freed one by one).
+packets := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Stream) {
+    list := std.List(*[]u8){ };
+    pending := std.List(u8){ };         // a packet going on into the next page
+    serial: u32 = 0;
+    first := true;
+    last: i64 = -1;
+    at: usize = 0;
+    while at < bytes.len {
+        if bytes.len - at < 27 {
+            return .truncated;
+        }
+        if !bytes[at..at + 4].eq("OggS"&) {
+            return .{ .corrupt = "not an Ogg page where one should start"& };
+        }
+        if bytes[at + 4]* != 0 {
+            return .{ .unsupported = "an Ogg page of a version after 0"& };
+        }
+        segments := usize.from(bytes[at + 26]*);
+        if bytes.len - at < 27 + segments {
+            return .truncated;
+        }
+        size: usize = 0;
+        for l: in bytes[at + 27..at + 27 + segments] { size += usize.from(l*) }
+        end := at + 27 + segments + size;
+        if end > bytes.len {
+            return .truncated;
+        }
+        page := bytes[at..end];
+        at = end;
+        if crc(page) != le32(page, 22) {
+            return .{ .corrupt = "an Ogg page whose CRC doesn't match"& };
+        }
+        id := le32(page, 14);
+        if first {
+            serial = id;
+            first = false;
+        }
+        if id != serial {
+            continue;                   // another stream's page
+        }
+        data := 27 + segments;
+        for l: in page[27..27 + segments] {
+            piece := page[data..data + usize.from(l*)];
+            data += usize.from(l*);
+            if l* == 255 {
+                pending mut&.extend(a, piece).ok orelse return .out_of_memory;
+                continue;
+            }
+            if pending.elems.len == 0 {
+                list mut&.append(a, piece).ok orelse return .out_of_memory;
+            } else {
+                pending mut&.extend(a, piece).ok orelse return .out_of_memory;
+                list mut&.append(a, pending.elems).ok orelse return .out_of_memory;
+                pending = .{ };
+            }
+        }
+        granule := i64.bitcast(u64.from(le32(page, 6)) | u64.from(le32(page, 10)) << 32);
+        if granule != -1 {
+            last = granule;
+        }
+    }
+    return Stream{ .packets = list.elems, .last_granule = last };
+};
+
+le32 := proc(bytes: *[]u8, at: usize) -> u32 {
+    return u32.from(bytes[at]*) | u32.from(bytes[at + 1]*) << 8 | u32.from(bytes[at + 2]*) << 16 | u32.from(bytes[at + 3]*) << 24;
+};
+
+// CRC-32 of a page (polynomial 0x04c11db7, from the top bit, its own CRC
+// field read as zeros), its table made while compiling.
+CRC := crc_table();
+
+crc_table := proc() -> [256]u32 {
+    t: [256]u32 = [0].repeat(256);
+    for n: in 0..256 {
+        c := u64.from(n) << 24;
+        for _ in 0..8 {
+            c = ((c << 1) ^ 0x04c11db7 if c & 0x80000000 != 0 else c << 1) & 0xffffffff;
+        }
+        t[n] = u32.truncate(c);
+    }
+    return t;
+};
+
+crc := proc(page: *[]u8) -> u32 {
+    c: u32 = 0;
+    for x: in page, k: usize in 0.. {
+        b: u8 = 0 if k >= 22 and k < 26 else x*;
+        c = u32.truncate(u64.from(c) << 8) ^ CRC[usize.from((c >> 24) ^ u32.from(b))];
+    }
+    return c;
+};

@@ -1,0 +1,139 @@
+// A window with a picture drawn on the processor, the events printed as
+// they come, and a tone whose pitch follows the mouse. The same program
+// runs on the desktop and in a page (see examples/web/).
+//
+//     nox run examples/hello.nox       (Escape or the close button quits, C captures the mouse,
+//                                       Ctrl+C copies a line, Ctrl+V prints the clipboard,
+//                                       a gamepad's south button rumbles it)
+//     nox run examples/hello.nox -- 100   (stops after 100 frames)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+math := std.math;
+
+MAX_W := 1920;
+MAX_H := 1080;
+
+Tone := struct {
+    phase: f32 = 0.0,
+    pitch: std.atomic.Value(u32) = .{ .raw = 220 },       // in hertz
+};
+
+// Called for each block the speakers need (on the desktop, on the sound
+// thread: the pitch is shared through an atomic).
+Tone.render := proc(this: *mut Self, block: *mut []f32) {
+    step := f32.from(this*.pitch&.load(.relaxed)) / 48000.0;
+    for i: in 0..block.len / 2 {
+        v := f32.from(math.sin(this*.phase * 6.2831853) * 0.1);
+        block[2 * i]* = v;
+        block[2 * i + 1]* = v;
+        this*.phase += step;
+        if this*.phase >= 1.0 { this*.phase -= 1.0 }
+    }
+};
+
+App := struct {
+    win: media.Window,
+    speakers: ?media.Speakers = null,
+    tone: Tone = .{ },
+    start: f64,
+    frame: usize = 0,
+    stop_after: usize = 0,
+};
+
+// One frame: false to stop.
+App.step := proc(this: *mut Self) -> bool {
+    events: [64]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        println(f"{e*}");
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+                if k.down and !k.repeat and k.key == .c and !k.mods.ctrl { this*.win mut&.capture(!this*.win.captured) }
+                if k.down and k.key == .c and k.mods.ctrl {
+                    line: [64]u8 = undefined;
+                    switch f"Hello from Nox, frame {this*.frame}".write_to(line mut&[..]) {
+                        .ok => text: do { _ = this*.win mut&.set_clipboard(text) }
+                        .err do { }
+                    }
+                }
+                if k.down and k.key == .v and k.mods.ctrl { this.paste() }
+            }
+            .motion => m: do { this*.tone.pitch mut&.store(110 + u32.from(math.max(m.x, 0.0)), .relaxed) }
+            .pad_button => b: do {
+                if b.down and b.button == .south { _ = this*.win mut&.rumble(b.pad, 0.5, 0.25, 0.2) }
+            }
+            else { }
+        }
+    }
+    size := this*.win&.size();
+    w := math.min(size[0], MAX_W);
+    h := math.min(size[1], MAX_H);
+    t := f32.from(media.seconds() - this*.start);
+    b := u32.from((math.sin(t * 2.0) * 0.5 + 0.5) * 255.0);
+    for y: in 0..h {
+        g := y * 255 / math.max(h, 1);
+        row := pixels mut&[usize.from(y * w)..];
+        for x: in 0..w {
+            r := x * 255 / math.max(w, 1);
+            row[usize.from(x)]* = r << 16 | g << 8 | b;
+        }
+    }
+    this*.win mut&.present(pixels&[0..usize.from(w * h)], w, h);
+    this*.frame += 1;
+    if this*.stop_after > 0 and this*.frame >= this*.stop_after {
+        return this.finish();
+    }
+    return true;
+};
+
+// Prints what the clipboard holds.
+App.paste := proc(this: *mut Self) {
+    switch this*.win mut&.clipboard(std.heap.allocator) {
+        .ok => text: do {
+            if text? => t: {
+                println(f"clipboard: {t}");
+                std.heap.allocator.free(t);
+            } else {
+                println("clipboard: (no text)"&);
+            }
+        }
+        .err => why: do { println(f"clipboard: {why.describe()}") }
+    }
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    if this*.speakers? => s: {
+        s mut&.close();
+    }
+    this*.speakers = null;
+    this*.win mut&.close();
+    return false;
+};
+
+// The program's state lives as long as the program: in a page, `main`
+// returns before the first frame.
+static app: App = undefined;
+static pixels: [MAX_W * MAX_H]u32 = undefined;
+
+main := proc() -> i32 {
+    stop_after: usize = 0;
+    args := std.process.args();
+    if args.len >= 2 {
+        stop_after = usize.parse(args[1]*, 10).ok orelse 0;
+    }
+    switch media.Window.open(.{ .title = "Hello from Nox"&, .size = [640, 360] }) {
+        .ok => w: do { app = .{ .win = w, .start = media.seconds(), .stop_after = stop_after } }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    switch media.Speakers.open(media.SoundOptions{ }, app.tone mut&, Tone.render) {
+        .ok => s: do { app.speakers = s }
+        .err => why: do { println(f"no sound: {why.describe()}") }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

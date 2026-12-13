@@ -1,0 +1,450 @@
+// Mouse tester: a play area where the pointer leaves a trail and clicks
+// ripple out in each button's colour, a mouse drawn on the side that
+// lights up with its buttons and wheel, and the pointer captured: moves
+// then come as distances, shown by a cursor of its own.
+//
+//     nox run testers/mouse.nox            (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+ui := import("../../nox-ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+rgb := kit.rgb;
+rgba := kit.rgba;
+L := kit.LOOK;
+
+TRAIL := 96;
+RIPPLES := 24;
+SPEEDS := 120;
+
+Point := struct { x: f32 = 0.0, y: f32 = 0.0, t: f64 = -10.0 };
+
+Ripple := struct { x: f32 = 0.0, y: f32 = 0.0, t: f64 = -10.0, button: u8 = 1, down: bool = true };
+
+// left, middle, right, back, forward
+COLORS := [rgb(0x6d9cff), rgb(0x4fd18b), rgb(0xff7aa8), rgb(0xffc35a), rgb(0xb18cff)];
+
+PAD := rgb(0x181c25);       // the play area (kit.card's colour)
+
+color_of := proc(button: u8) -> Color {
+    if button >= 1 and button <= 5 { return COLORS[usize.from(button - 1)] }
+    return rgb(0xd5dae6);
+};
+
+App := struct {
+    shell: kit.Shell,
+    trail: [TRAIL]Point = [Point{ }].repeat(TRAIL),
+    trail_at: usize = 0,
+    ripples: [RIPPLES]Ripple = [Ripple{ }].repeat(RIPPLES),
+    ripple_at: usize = 0,
+    held: [6]bool = [false].repeat(6),
+    light: [6]f32 = [0.0].repeat(6),
+    press_at: [6][2]f32 = [[0.0, 0.0]].repeat(6),
+    pointer: [2]f32 = [-1.0, -1.0],     // in the window, pixels (-1: not seen yet)
+    inside: bool = false,               // over the play area
+    virtual: [2]f32 = [0.5, 0.5],       // the cursor while captured: a share of the area
+    moved: [2]f32 = [0.0, 0.0],         // this frame
+    last_delta: [2]f32 = [0.0, 0.0],
+    speeds: [SPEEDS]f32 = [0.0].repeat(SPEEDS),
+    speed: f32 = 0.0,                   // pixels a second, smoothed
+    speed_at: usize = 0,
+    wheel_turn: f32 = 0.0,              // notches turned, for the wheel's ridges
+    wheel_up: f64 = -10.0,              // when it last turned each way
+    wheel_down: f64 = -10.0,
+    wheel_left: f64 = -10.0,
+    wheel_right: f64 = -10.0,
+    clicks: [6]u32 = [0].repeat(6),
+    was_captured: bool = false,
+    // the pictures' boxes
+    title_box: u32 = 0,
+    pad_box: u32 = 0,
+    mouse_box: u32 = 0,
+    speed_box: u32 = 0,
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    this*.moved = [0.0, 0.0];
+    pad := s.rect_of(this*.pad_box);
+    for e: in s.poll() {
+        switch e* {
+            .motion => m: do {
+                this*.moved[0] += m.dx;
+                this*.moved[1] += m.dy;
+                if m.dx != 0.0 or m.dy != 0.0 { this*.last_delta = [m.dx, m.dy] }
+                if s*.win.captured {
+                    this*.virtual[0] = wrap(this*.virtual[0] + m.dx / kit.maxf(pad.w, 1.0));
+                    this*.virtual[1] = wrap(this*.virtual[1] + m.dy / kit.maxf(pad.h, 1.0));
+                    this.add_point(pad.x + this*.virtual[0] * pad.w, pad.y + this*.virtual[1] * pad.h, s*.now);
+                } else {
+                    this*.pointer = [m.x, m.y];
+                    this*.inside = pad.contains(m.x, m.y);
+                    if this*.inside { this.add_point(m.x, m.y, s*.now) }
+                }
+            }
+            .button => b: do {
+                n := media.Button.tag_of(b.button);
+                if n >= 1 and n <= 5 {
+                    this*.held[usize.from(n)] = b.down;
+                    if b.down { this*.clicks[usize.from(n)] += 1 }
+                }
+                x := b.x;
+                y := b.y;
+                if s*.win.captured {
+                    x = pad.x + this*.virtual[0] * pad.w;
+                    y = pad.y + this*.virtual[1] * pad.h;
+                }
+                if pad.contains(x, y) {
+                    this*.ripples[this*.ripple_at] = .{ .x = x, .y = y, .t = s*.now, .button = n, .down = b.down };
+                    this*.ripple_at = (this*.ripple_at + 1) % RIPPLES;
+                    if b.down and n <= 5 { this*.press_at[usize.from(n)] = [x, y] }
+                }
+            }
+            .wheel => w: do {
+                this*.wheel_turn += w.dy;
+                if w.dy > 0.0 { this*.wheel_up = s*.now }
+                if w.dy < 0.0 { this*.wheel_down = s*.now }
+                if w.dx > 0.0 { this*.wheel_right = s*.now }
+                if w.dx < 0.0 { this*.wheel_left = s*.now }
+            }
+            .key => k: do {
+                if k.down and !k.repeat and k.key == .c and !k.mods.ctrl { s*.win mut&.capture(!s*.win.captured) }
+                if k.down and k.key == .escape and s*.win.captured { s*.win mut&.capture(false) }
+            }
+            .focus => on: do {
+                if !on { this*.held = [false].repeat(6) }
+            }
+            else { }
+        }
+    }
+    if s*.demo { demo(this) }
+    if s*.win.captured != this*.was_captured {
+        this*.was_captured = s*.win.captured;
+        this*.virtual = [0.5, 0.5];
+        s.invalidate();
+    }
+    // the speed, pixels a second
+    speed := kit.length(this*.moved[0], this*.moved[1]) / kit.maxf(s*.dt, 0.001);
+    this*.speed += (speed - this*.speed) * kit.minf(1.0, s*.dt * 12.0);
+    if this*.speed < 1.0 { this*.speed = 0.0 }
+    this*.speeds[this*.speed_at] = this*.speed;
+    this*.speed_at = (this*.speed_at + 1) % SPEEDS;
+    // lights
+    moving := false;
+    for l: in this*.light mut&, i: usize in 0.. {
+        if this*.held[i] {
+            l* = 1.0;
+        } else if l* > 0.0 {
+            l* -= s*.dt * 5.0;
+            if l* < 0.0 { l* = 0.0 }
+            moving = true;
+        }
+    }
+    newest := this*.trail[(this*.trail_at + TRAIL - 1) % TRAIL].t;
+    last_ripple := this*.ripples[(this*.ripple_at + RIPPLES - 1) % RIPPLES].t;
+    last_wheel := kit.maxf(f32.from(kit.maxf(f32.from(this*.wheel_up), f32.from(this*.wheel_down))), f32.from(kit.maxf(f32.from(this*.wheel_left), f32.from(this*.wheel_right))));
+    if s*.now - newest < 0.8 or s*.now - last_ripple < 1.0 or s*.now - f64.from(last_wheel) < 0.6 or s*.win.captured { moving = true }
+    for v: in this*.speeds& {
+        if v* > 0.0 { moving = true }
+    }
+    s*.animate = moving;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+wrap := proc(v: f32) -> f32 {
+    if v < 0.0 { return v + 1.0 }
+    if v >= 1.0 { return v - 1.0 }
+    return v;
+};
+
+App.add_point := proc(this: *mut Self, x: f32, y: f32, t: f64) {
+    this*.trail[this*.trail_at] = .{ .x = x, .y = y, .t = t };
+    this*.trail_at = (this*.trail_at + 1) % TRAIL;
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            if s*.win.captured {
+                if u.button_primary("Release (Esc)") { s*.win mut&.capture(false) }
+            } else {
+                if u.button_primary("Capture (C)") { s*.win mut&.capture(true) }
+            }
+        });
+        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(1.0) }), proc() {
+                this*.pad_box = s.place("pad"&, .{ .width = .grow, .height = .grow });
+            });
+            u.column(.{ .width = .{ .fixed = 280.0 }, .height = .grow, .gap = 16.0 }, proc() {
+                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
+                    this*.mouse_box = s.place("mouse"&, .{ .width = .grow, .height = .grow });
+                });
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                    u.heading("Speed");
+                    this*.speed_box = s.place("speed"&, .{ .width = .grow, .height = .{ .fixed = 84.0 } });
+                });
+            });
+        });
+    });
+};
+
+// ---------------------------------------------------------------- pictures
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.icon_badge(t&, 0.0, 4.0, 48.0, .mouse);
+    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Mouse");
+    if s*.win.captured {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Captured: moves come as distances, without edges. Esc releases it.");
+    } else {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Move, click and scroll in the area. C captures the pointer.");
+    }
+    // the play area: a grid of dots
+    pr := s.rect_of(this*.pad_box);
+    p := c.view(pr.x, pr.y, k);
+    pw := pr.w / k;
+    ph := pr.h / k;
+    with gy: f32 = 24.0 while gy < ph {
+        with gx: f32 = 24.0 while gx < pw {
+            p&.circle(gx, gy, 1.2, rgba(0xffffff12));
+            gx += 24.0;
+        }
+        gy += 24.0;
+    }
+    // the mouse's shell
+    mr := s.rect_of(this*.mouse_box);
+    m := c.fit(mr, 220.0, 340.0);
+    m&.soft(30.0, 30.0, 190.0, 320.0, proc(x: f32, y: f32) -> f32 { return mouse_sd(x, y - 14.0) }, 22.0, rgba(0x000000a0));
+    m&.shape_fade(30.0, 20.0, 190.0, 300.0, mouse_sd, L.body_top, L.body_bottom);
+    m&.edge(30.0, 20.0, 190.0, 300.0, mouse_sd, 1.5, L.body_edge);
+};
+
+mouse_sd := proc(x: f32, y: f32) -> f32 {
+    return kit.sd_box(x, y, 110.0, 160.0, 72.0, 126.0, 72.0);
+};
+
+// Where the left (0) or right (1) button is: the top of the shell, on its side.
+button_sd := proc(x: f32, y: f32, side: u32) -> f32 {
+    half := (x - 112.0) if side == 0 else (108.0 - x);
+    return kit.maxf(kit.maxf(mouse_sd(x, y) + 1.0, y - 126.0), half);
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    now := s*.now;
+    pr := s.rect_of(this*.pad_box);
+    area := c.cut(pr.x, pr.y, pr.w, pr.h);
+    // the trail: newer parts brighter and wider
+    for i: in 1..TRAIL {
+        a := this*.trail[(this*.trail_at + i - 1) % TRAIL];
+        b := this*.trail[(this*.trail_at + i) % TRAIL];
+        age := f32.from(now - b.t);
+        if age > 0.8 or b.t - a.t > 0.15 { continue }
+        fade := 1.0 - age / 0.8;
+        // opaque (mixed with the area's colour): no brighter joints
+        area&.line(a.x, a.y, b.x, b.y, (1.5 + 3.0 * fade) * k, PAD.mix(L.accent, fade * 0.9));
+    }
+    // ripples: a ring growing from each press (a smaller one at each release)
+    for r: in this*.ripples& {
+        age := f32.from(now - r*.t);
+        if age > 1.0 { continue }
+        col := color_of(r*.button);
+        grow := kit.smooth(0.0, 1.0, age);
+        if r*.down {
+            area&.ring(r*.x, r*.y, (8.0 + 70.0 * grow) * k, 3.0 * k * (1.0 - grow) + 1.0, col.fade(1.0 - grow));
+            area&.glow(r*.x, r*.y, 6.0 * k, 10.0 * k, col.fade((1.0 - grow) * 0.6));
+        } else {
+            area&.ring(r*.x, r*.y, (6.0 + 30.0 * grow) * k, 2.0 * k, col.fade((1.0 - grow) * 0.7));
+        }
+    }
+    // a line from where each held button went down
+    for i: in 1..6 {
+        if this*.held[i] and !s*.win.captured {
+            p := this*.press_at[i];
+            if this*.inside {
+                area&.line(p[0], p[1], this*.pointer[0], this*.pointer[1], 2.0 * k, color_of(u8.from(i)).fade(0.5));
+                area&.circle(p[0], p[1], 4.0 * k, color_of(u8.from(i)));
+            }
+        }
+    }
+    // the pointer: a crosshair and where it is
+    pointer_at: ?[2]f32 = null;
+    if s*.win.captured {
+        pointer_at = [pr.x + this*.virtual[0] * pr.w, pr.y + this*.virtual[1] * pr.h];
+    } else if this*.inside {
+        pointer_at = this*.pointer;
+    }
+    if pointer_at? => at: {
+        x := at[0];
+        y := at[1];
+        col := L.accent if s*.win.captured else rgb(0xffffff);
+        area&.line(x - 14.0 * k, y, x - 5.0 * k, y, 1.5 * k, col.fade(0.8));
+        area&.line(x + 5.0 * k, y, x + 14.0 * k, y, 1.5 * k, col.fade(0.8));
+        area&.line(x, y - 14.0 * k, x, y - 5.0 * k, 1.5 * k, col.fade(0.8));
+        area&.line(x, y + 5.0 * k, x, y + 14.0 * k, 1.5 * k, col.fade(0.8));
+        if s*.win.captured { area&.ring(x, y, 9.0 * k, 2.0 * k, col) }
+        lx := (x - pr.x) / k;
+        ly := (y - pr.y) / k;
+        tag := area&.view(pr.x, pr.y, k);
+        label: [48]u8 = undefined;
+        text := f"{this*.last_delta[0]#+.0f}, {this*.last_delta[1]#+.0f}".write_to(label mut&[..]).ok orelse label&[0..0] if s*.win.captured
+            else f"{this*.pointer[0]#.0f}, {this*.pointer[1]#.0f}".write_to(label mut&[..]).ok orelse label&[0..0];
+        tw := tag&.measure(12.0, .bold, text) + 16.0;
+        tx := lx + 14.0;
+        ty := ly + 14.0;
+        if tx + tw > pr.w / k - 6.0 { tx = lx - 14.0 - tw }
+        if ty + 24.0 > pr.h / k - 6.0 { ty = ly - 38.0 }
+        tag&.rect(tx, ty, tw, 24.0, 12.0, rgba(0x0e1118e0));
+        tag&.frame(tx, ty, tw, 24.0, 12.0, 1.0, L.card_edge);
+        _ = tag&.bytes(tx + 8.0, ty + 16.5, 12.0, .bold, L.text, text);
+    } else {
+        hint := area&.view(pr.x, pr.y, k);
+        hint&.label(pr.w / k / 2.0, pr.h / k / 2.0, 15.0, .regular, L.faint, .center, "Move the pointer here");
+    }
+    mouse(this, c);
+    speed_plot(this, c);
+};
+
+// The drawn mouse: its buttons and wheel lit as they are used.
+mouse := proc(this: *App, c: *Canvas) {
+    s := this*.shell&;
+    now := s*.now;
+    m := c.fit(s.rect_of(this*.mouse_box), 220.0, 340.0);
+    // the left and right buttons, and the line between them
+    for side: u32 in 0..2 {
+        n: usize = 1 if side == 0 else 3;
+        l := this*.light[n];
+        if l > 0.0 {
+            col := color_of(u8.from(n));
+            m&.shape_fade(30.0, 20.0, 190.0, 130.0, proc(x: f32, y: f32) -> f32 { return button_sd(x, y, side) }, col.fade(0.9 * l), col.mix(rgb(0x000000), 0.3).fade(0.8 * l));
+        }
+    }
+    m&.line(110.0, 36.0, 110.0, 126.0, 2.0, rgba(0x00000070));
+    m&.line(42.0, 126.0, 178.0, 126.0, 2.0, rgba(0x00000050));
+    // the wheel: its slot, its ridges moving as it turns
+    lm := this*.light[2];
+    m&.rect(98.0, 56.0, 24.0, 52.0, 12.0, rgba(0x00000090));
+    m&.rect_fade(101.0, 59.0, 18.0, 46.0, 9.0, rgb(0x3a4150).mix(color_of(2), lm), rgb(0x262b35).mix(color_of(2), lm * 0.7));
+    phase := this*.wheel_turn * 6.0;
+    phase = phase - 9.0 * f32.from(i32.from(phase / 9.0));
+    wheel := m&.cut(101.0, 59.0, 18.0, 46.0);
+    for i: i32 in -1..7 {
+        y := 59.0 - phase + f32.from(i) * 9.0;
+        wheel&.line(104.0, y, 116.0, y, 2.0, rgba(0x00000060));
+    }
+    // arrows by the wheel as it turns
+    up := kit.clamp01(1.0 - f32.from(now - this*.wheel_up) / 0.5);
+    down := kit.clamp01(1.0 - f32.from(now - this*.wheel_down) / 0.5);
+    left := kit.clamp01(1.0 - f32.from(now - this*.wheel_left) / 0.5);
+    right := kit.clamp01(1.0 - f32.from(now - this*.wheel_right) / 0.5);
+    green := color_of(2);
+    if up > 0.0 { m&.triangle(110.0, 30.0 - 6.0 * up, 102.0, 42.0 - 6.0 * up, 118.0, 42.0 - 6.0 * up, green.fade(up)) }
+    if down > 0.0 { m&.triangle(110.0, 134.0 + 6.0 * down, 102.0, 122.0 + 6.0 * down, 118.0, 122.0 + 6.0 * down, green.fade(down)) }
+    if left > 0.0 { m&.triangle(80.0 - 6.0 * left, 82.0, 92.0 - 6.0 * left, 74.0, 92.0 - 6.0 * left, 90.0, green.fade(left)) }
+    if right > 0.0 { m&.triangle(140.0 + 6.0 * right, 82.0, 128.0 + 6.0 * right, 74.0, 128.0 + 6.0 * right, 90.0, green.fade(right)) }
+    // the side buttons: forward above, back below
+    for i: in 0..2 {
+        n: usize = 5 if i == 0 else 4;
+        l := this*.light[n];
+        y := 150.0 + f32.from(i) * 40.0;
+        col := color_of(u8.from(n));
+        if l > 0.0 { m&.shadow(34.0, y, 12.0, 32.0, 6.0, 10.0, col.fade(0.6 * l)) }
+        m&.rect(34.0, y, 12.0, 32.0, 6.0, L.part.mix(col, l));
+        m&.frame(34.0, y, 12.0, 32.0, 6.0, 1.0, L.part_edge.mix(col, l));
+    }
+    // the clicks of each button so far
+    row_y: f32 = 318.0;
+    xs: [5]f32 = [18.0, 64.0, 110.0, 156.0, 202.0];
+    names := ["Left"&, "Middle"&, "Right"&, "Back"&, "Fwd"&];
+    for x: in xs&, n: in 1..6, name: in names& {
+        col := color_of(u8.from(n));
+        on := this*.held[n];
+        m&.circle(x*, row_y - 18.0, 4.0, col if on or this*.clicks[n] > 0 else L.faint);
+        m&.label(x*, row_y - 2.0, 10.5, .regular, L.dim, .center, name**);
+        m&.label(x*, row_y + 13.0, 12.0, .bold, L.text if this*.clicks[n] > 0 else L.faint, .center, f"{this*.clicks[n]}");
+    }
+};
+
+// How fast the pointer went over the last two seconds.
+speed_plot := proc(this: *App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    r := s.rect_of(this*.speed_box);
+    p := c.fit(r, r.w / k, r.h / k);
+    w := r.w / k;
+    h := r.h / k;
+    p&.rect(0.0, 0.0, w, h, 10.0, L.well);
+    top: f32 = 400.0;
+    for v: in this*.speeds& {
+        if v* > top { top = v* }
+    }
+    step := w / f32.from(SPEEDS - 1);
+    for i: in 1..SPEEDS {
+        a := this*.speeds[(this*.speed_at + i - 1) % SPEEDS];
+        b := this*.speeds[(this*.speed_at + i) % SPEEDS];
+        x0 := f32.from(i - 1) * step;
+        x1 := f32.from(i) * step;
+        y0 := h - 8.0 - (h - 34.0) * a / top;
+        y1 := h - 8.0 - (h - 34.0) * b / top;
+        p&.line(x0, y0, x1, y1, 2.0, L.accent.fade(0.35 + 0.65 * f32.from(i) / f32.from(SPEEDS)));
+    }
+    now := this*.speeds[(this*.speed_at + SPEEDS - 1) % SPEEDS];
+    p&.label(w - 10.0, 13.0, 12.0, .bold, L.text, .right, f"{now#.0f} px/s");
+};
+
+// What `-- N picture.png demo` shows: a stroke, clicks, the wheel turning.
+demo := proc(this: *mut App) {
+    s := this*.shell&;
+    pr := s.rect_of(this*.pad_box);
+    if pr.w == 0.0 { return }
+    now := s*.now;
+    for i: in 0..TRAIL {
+        t := f32.from(i) / f32.from(TRAIL - 1);
+        a := t * 5.5;
+        r := 40.0 + 150.0 * t;
+        this*.trail[i] = .{ .x = pr.x + pr.w * 0.45 + r * f32.from(std.math.cos(f64.from(a))), .y = pr.y + pr.h * 0.5 + r * 0.8 * f32.from(std.math.sin(f64.from(a))), .t = now - 0.75 + f64.from(t) * 0.75 };
+    }
+    this*.trail_at = 0;
+    last := this*.trail[TRAIL - 1];
+    this*.pointer = [last.x, last.y];
+    this*.inside = true;
+    this*.ripples[0] = .{ .x = pr.x + pr.w * 0.2, .y = pr.y + pr.h * 0.3, .t = now - 0.25, .button = 1, .down = true };
+    this*.ripples[1] = .{ .x = pr.x + pr.w * 0.75, .y = pr.y + pr.h * 0.7, .t = now - 0.12, .button = 3, .down = true };
+    this*.ripples[2] = .{ .x = pr.x + pr.w * 0.7, .y = pr.y + pr.h * 0.25, .t = now - 0.4, .button = 2, .down = true };
+    this*.held[1] = true;
+    this*.press_at[1] = [this*.trail[40].x, this*.trail[40].y];
+    this*.clicks = [0, 14, 3, 6, 1, 0];
+    this*.wheel_up = now - 0.1;
+    this*.wheel_turn = f32.from(now) * 3.0;
+    this*.moved = [12.0, 7.0];
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Mouse"&, [1080, 660])? orelse return 1 };
+    media.run(app mut&, App.step);
+    return 0;
+};

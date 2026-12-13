@@ -1,0 +1,20 @@
+// Seconds on a clock that only goes forward, for timing frames.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+
+export {
+    seconds,
+}
+
+// Seconds since some moment before the program started (not the time of
+// day): subtract two of them.
+seconds := proc() -> f64 {
+    t := Timespec{ .seconds = 0, .nanoseconds = 0 };
+    _ = clock_gettime(CLOCK_MONOTONIC, t mut&);
+    return f64.from(t.seconds) + f64.from(t.nanoseconds) * 1.0e-9;
+};
+
+Timespec := struct.ordered { seconds: i64, nanoseconds: c.long };
+CLOCK_MONOTONIC: c.int = 1;
+extern clock_gettime: proc(clock: c.int, time: *mut Timespec) -> c.int;

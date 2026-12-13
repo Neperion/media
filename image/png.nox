@@ -1,0 +1,358 @@
+// PNG: every colour type and bit depth, palettes and their transparency
+// (tRNS), interlaced pictures; read into 8-bit RGBA (16-bit samples keep
+// their high byte). Written with stored DEFLATE blocks until std has a
+// compressor: valid, but as large as the pixels.
+std := import("std.nox");
+using std.prelude;
+compress := std.compress;
+types := import("types.nox");
+
+export {
+    decode,
+    encode,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+SIGNATURE := "\x89PNG\r\n\x1a\n";
+
+big32 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) << 24 | u32.from(b[at + 1]*) << 16 | u32.from(b[at + 2]*) << 8 | u32.from(b[at + 3]*);
+};
+
+Header := struct {
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    interlaced: bool,
+};
+
+depth_allowed := proc(color: u8, depth: u8) -> bool {
+    small := depth == 1 or depth == 2 or depth == 4 or depth == 8;
+    switch color {
+        0 do { return small or depth == 16 }
+        3 do { return small }
+        else { return depth == 8 or depth == 16 }
+    }
+};
+
+// Samples a pixel has, for each colour type.
+channels_of := proc(color: u8) -> usize {
+    switch color {
+        0 do { return 1 }
+        2 do { return 3 }
+        3 do { return 1 }
+        4 do { return 2 }
+        6 do { return 4 }
+        else { return 0 }
+    }
+};
+
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    if !bytes.starts_with(SIGNATURE&) {
+        return .unknown_format;
+    }
+    header: ?Header = null;
+    palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256);
+    palette_size: usize = 0;
+    key: ?[3]u16 = null;                // tRNS for grey and RGB: the colour that is see-through
+    data := std.List(u8){ };
+    defer data mut&.drop(a);
+    at := SIGNATURE.len;
+    ended := false;
+    while !ended {
+        if at + 12 > bytes.len {
+            return .truncated;
+        }
+        len := usize.from(big32(bytes, at));
+        kind := bytes[at + 4..at + 8];
+        if len > bytes.len - at - 12 {
+            return .truncated;
+        }
+        body := bytes[at + 8..at + 8 + len];
+        crc: compress.Crc32 = .{ };
+        crc mut&.update(bytes[at + 4..at + 8 + len]);
+        if crc&.value() != big32(bytes, at + 8 + len) {
+            return .{ .corrupt = "a PNG chunk whose CRC doesn't match"& };
+        }
+        at += 12 + len;
+        if kind.eq("IHDR"&) {
+            if len != 13 {
+                return .{ .corrupt = "a PNG header of the wrong size"& };
+            }
+            h := Header{
+                .width = big32(body, 0),
+                .height = big32(body, 4),
+                .depth = body[8]*,
+                .color = body[9]*,
+                .interlaced = body[12]* == 1,
+            };
+            if h.width == 0 or h.height == 0 or channels_of(h.color) == 0 or body[10]* != 0 or body[11]* != 0 {
+                return .{ .corrupt = "a PNG header this library can't read"& };
+            }
+            if !depth_allowed(h.color, h.depth) {
+                return .{ .corrupt = "a PNG bit depth its colour type doesn't allow"& };
+            }
+            header = h;
+        } else if kind.eq("PLTE"&) {
+            palette_size = std.math.min(len / 3, 256);
+            for i: in 0..palette_size {
+                palette[i] = .{ .r = body[i * 3]*, .g = body[i * 3 + 1]*, .b = body[i * 3 + 2]*, .a = 255 };
+            }
+        } else if kind.eq("tRNS"&) {
+            if header? => h: {
+                if h.color == 3 {
+                    for i: in 0..std.math.min(len, 256) { palette[i].a = body[i]* }
+                } else if h.color == 0 and len >= 2 {
+                    v := u16.from(body[0]*) << 8 | u16.from(body[1]*);
+                    key = [v, v, v];
+                } else if h.color == 2 and len >= 6 {
+                    key = [u16.from(body[0]*) << 8 | u16.from(body[1]*), u16.from(body[2]*) << 8 | u16.from(body[3]*), u16.from(body[4]*) << 8 | u16.from(body[5]*)];
+                }
+            }
+        } else if kind.eq("IDAT"&) {
+            data mut&.extend(a, body).ok orelse return .out_of_memory;
+        } else if kind.eq("IEND"&) {
+            ended = true;
+        } else if kind[0]* & 0x20 == 0 {
+            return .{ .unsupported = "a PNG chunk it must understand and doesn't"& };
+        }
+    }
+    h := header? orelse return .{ .corrupt = "a PNG without a header"& };
+    if h.color == 3 and palette_size == 0 {
+        return .{ .corrupt = "a paletted PNG without a palette"& };
+    }
+    raw := compress.zlib.decompress(a, data.elems).ok orelse return .{ .corrupt = "a PNG whose image data doesn't decompress"& };
+    defer a.free(raw);
+    image := try Image.new(a, h.width, h.height);
+    channels := channels_of(h.color);
+    bits := channels * usize.from(h.depth);
+    step := std.math.max(bits / 8, 1);              // bytes between a byte and the same one of the pixel before
+    // a row's bytes, and the row before it (zeros above the first)
+    widest := (usize.from(h.width) * bits + 7) / 8;
+    rows := a.alloc(u8, widest * 2).ok orelse return dropped(a, image mut&, .out_of_memory);
+    defer a.free(rows);
+    // Adam7's seven passes, or one pass over every pixel
+    PASSES: [7][4]u32 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
+    passes: usize = 7 if h.interlaced else 1;
+    at = 0;
+    for pass: usize in 0..passes {
+        p: [4]u32 = PASSES[pass] if h.interlaced else [0, 0, 1, 1];
+        if p[0] >= h.width or p[1] >= h.height {
+            continue;
+        }
+        pw := (h.width - p[0] + p[2] - 1) / p[2];
+        ph := (h.height - p[1] + p[3] - 1) / p[3];
+        row_bytes := (usize.from(pw) * bits + 7) / 8;
+        prev := rows[widest..widest + row_bytes];
+        cur := rows[0..row_bytes];
+        std.mem.set(prev, 0);
+        for y: in 0..ph {
+            if at + 1 + row_bytes > raw.len {
+                return dropped(a, image mut&, .truncated);
+            }
+            filter := raw[at]*;
+            line := raw[at + 1..at + 1 + row_bytes];
+            at += 1 + row_bytes;
+            if !unfilter(filter, line, prev, cur, step) {
+                return dropped(a, image mut&, .{ .corrupt = "a PNG row with an unknown filter"& });
+            }
+            yy := p[1] + y * p[3];
+            for x: in 0..pw {
+                xx := p[0] + x * p[2];
+                image.pixels[usize.from(yy) * usize.from(h.width) + usize.from(xx)]* = pixel(cur, usize.from(x), h, palette&, key);
+            }
+            std.mem.copy(prev, cur);
+        }
+    }
+    return image;
+};
+
+dropped := proc(a: Allocator, image: *mut Image, e: ImageError) -> ImageError {
+    image.drop(a);
+    return e;
+};
+
+// Undoes a row's filter into `cur`; false for a filter that doesn't exist.
+unfilter := proc(filter: u8, line: *[]u8, prev: *[]u8, cur: *mut []u8, step: usize) -> bool {
+    using u8.wrapping;
+    switch filter {
+        0 do { std.mem.copy(cur, line) }
+        1 do {
+            for i: in 0..line.len {
+                left := cur[i - step]* if i >= step else 0;
+                cur[i]* = add(line[i]*, left);
+            }
+        }
+        2 do {
+            for i: in 0..line.len { cur[i]* = add(line[i]*, prev[i]*) }
+        }
+        3 do {
+            for i: in 0..line.len {
+                left := u16.from(cur[i - step]*) if i >= step else 0;
+                cur[i]* = add(line[i]*, u8.truncate((left + u16.from(prev[i]*)) / 2));
+            }
+        }
+        4 do {
+            for i: in 0..line.len {
+                left := i16.from(cur[i - step]*) if i >= step else 0;
+                up := i16.from(prev[i]*);
+                corner := i16.from(prev[i - step]*) if i >= step else 0;
+                guess := left + up - corner;
+                pa := std.math.abs(guess - left);
+                pb := std.math.abs(guess - up);
+                pc := std.math.abs(guess - corner);
+                pick := left if pa <= pb and pa <= pc else up if pb <= pc else corner;
+                cur[i]* = add(line[i]*, u8.truncate(u16.bitcast(pick)));
+            }
+        }
+        else { return false }
+    }
+    return true;
+};
+
+// Sample `i` of a row (of `depth` bits), scaled to 16 bits.
+sample := proc(row: *[]u8, i: usize, depth: u8) -> u16 {
+    switch depth {
+        16 do { return u16.from(row[i * 2]*) << 8 | u16.from(row[i * 2 + 1]*) }
+        8 do { return u16.from(row[i]*) * 257 }
+        else {
+            d := usize.from(depth);
+            bit := i * d;
+            v := (row[bit / 8]* >> u8.from(8 - d - bit % 8)) & u8.truncate((usize.from(1) << d) - 1);
+            max := (u16.from(1) << u16.from(depth)) - 1;
+            return u16.from(v) * (65535 / max);
+        }
+    }
+};
+
+// The raw index or value (not scaled), for palettes and the tRNS key.
+raw_sample := proc(row: *[]u8, i: usize, depth: u8) -> u16 {
+    switch depth {
+        16 do { return u16.from(row[i * 2]*) << 8 | u16.from(row[i * 2 + 1]*) }
+        8 do { return u16.from(row[i]*) }
+        else {
+            d := usize.from(depth);
+            bit := i * d;
+            return u16.from((row[bit / 8]* >> u8.from(8 - d - bit % 8)) & u8.truncate((usize.from(1) << d) - 1));
+        }
+    }
+};
+
+pixel := proc(row: *[]u8, x: usize, h: Header, palette: *[256]Rgba, key: ?[3]u16) -> Rgba {
+    hi := proc(v: u16) -> u8 { return u8.truncate(v >> 8); };
+    switch h.color {
+        0 do {
+            g := sample(row, x, h.depth);
+            alpha: u8 = 255;
+            if key? => k: {
+                if raw_sample(row, x, h.depth) == k[0] { alpha = 0 }
+            }
+            return .{ .r = hi(g), .g = hi(g), .b = hi(g), .a = alpha };
+        }
+        2 do {
+            alpha: u8 = 255;
+            if key? => k: {
+                if raw_sample(row, x * 3, h.depth) == k[0] and raw_sample(row, x * 3 + 1, h.depth) == k[1] and raw_sample(row, x * 3 + 2, h.depth) == k[2] {
+                    alpha = 0;
+                }
+            }
+            return .{ .r = hi(sample(row, x * 3, h.depth)), .g = hi(sample(row, x * 3 + 1, h.depth)), .b = hi(sample(row, x * 3 + 2, h.depth)), .a = alpha };
+        }
+        3 do { return palette*[usize.from(raw_sample(row, x, h.depth))] }
+        4 do {
+            g := hi(sample(row, x * 2, h.depth));
+            return .{ .r = g, .g = g, .b = g, .a = hi(sample(row, x * 2 + 1, h.depth)) };
+        }
+        else {
+            return .{ .r = hi(sample(row, x * 4, h.depth)), .g = hi(sample(row, x * 4 + 1, h.depth)), .b = hi(sample(row, x * 4 + 2, h.depth)), .a = hi(sample(row, x * 4 + 3, h.depth)) };
+        }
+    }
+};
+
+// Bytes written one after the other into `buf`.
+Out := struct { buf: *mut []u8, at: usize = 0 };
+
+Out.put := proc(this: *mut Self, b: u8) {
+    this*.buf[this*.at]* = b;
+    this*.at += 1;
+};
+
+Out.put32 := proc(this: *mut Self, v: u32) {
+    this.put(u8.truncate(v >> 24));
+    this.put(u8.truncate(v >> 16));
+    this.put(u8.truncate(v >> 8));
+    this.put(u8.truncate(v));
+};
+
+// A chunk: its length, then its kind and body (under the CRC), then the CRC.
+Out.begin := proc(this: *mut Self, len: usize, kind: *str) -> usize {
+    this.put32(u32.from(len));
+    start := this*.at;
+    for b: in kind { this.put(b*) }
+    return start;
+};
+
+Out.finish := proc(this: *mut Self, start: usize) {
+    crc: compress.Crc32 = .{ };
+    crc mut&.update(this*.buf[start..this*.at]);
+    this.put32(crc&.value());
+};
+
+// The picture as an RGBA PNG, allocated with `a` (stored, not compressed).
+encode := proc(a: Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
+    row_bytes := usize.from(image*.width) * 4 + 1;
+    raw_size := row_bytes * usize.from(image*.height);
+    blocks := (raw_size + 65534) / 65535;
+    data_size := 2 + raw_size + blocks * 5 + 4;
+    total := 8 + 25 + data_size + 12 + 12;
+    o := Out{ .buf = a.alloc(u8, total).ok orelse return .out_of_memory };
+    for b: in SIGNATURE& { o mut&.put(b*) }
+    s := o mut&.begin(13, "IHDR"&);
+    o mut&.put32(image*.width);
+    o mut&.put32(image*.height);
+    for b: u8 in [8, 6, 0, 0, 0] { o mut&.put(b) }      // 8 bits, RGBA, DEFLATE, no filter choice, no interlacing
+    o mut&.finish(s);
+    s = o mut&.begin(data_size, "IDAT"&);
+    o mut&.put(0x78);
+    o mut&.put(0x01);
+    adler: compress.Adler32 = .{ };
+    // the rows, each after its filter byte (0), cut into stored blocks
+    left := raw_size;
+    row: usize = 0;
+    column: usize = 0;          // bytes of the current row given (0: its filter byte comes)
+    while left > 0 {
+        n := std.math.min(left, 65535);
+        left -= n;
+        o mut&.put(1 if left == 0 else 0);
+        o mut&.put(u8.truncate(n));
+        o mut&.put(u8.truncate(n >> 8));
+        o mut&.put(u8.truncate(~n));
+        o mut&.put(u8.truncate(~n >> 8));
+        start := o.at;
+        for _ in 0..n {
+            if column == 0 {
+                o mut&.put(0);
+            } else {
+                p := image*.pixels[row * usize.from(image*.width) + (column - 1) / 4]*;
+                c := (column - 1) % 4;
+                o mut&.put(p.r if c == 0 else p.g if c == 1 else p.b if c == 2 else p.a);
+            }
+            column += 1;
+            if column == row_bytes {
+                column = 0;
+                row += 1;
+            }
+        }
+        adler mut&.update(o.buf[start..o.at]);
+    }
+    o mut&.put32(adler&.value());
+    o mut&.finish(s);
+    s = o mut&.begin(0, "IEND"&);
+    o mut&.finish(s);
+    return o.buf;
+};

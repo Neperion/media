@@ -1,0 +1,622 @@
+// Sound tester: a test sound in the left speaker, the right one or both,
+// a tone generator (sine, square, saw, triangle, noise; pitch and volume),
+// a two-octave piano (the mouse or the keyboard: A W S E D F T G ...), and
+// what the speakers get, live: a scope and a level for each channel.
+//
+//     nox run testers/sound.nox            (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+ui := import("../../nox-ui/ui.nox");
+kit := import("kit/kit.nox");
+math := std.math;
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+rgb := kit.rgb;
+rgba := kit.rgba;
+L := kit.LOOK;
+Atomic := std.atomic.Value;
+
+RATE: f32 = 48000.0;
+SCOPE := 4096;          // frames kept for the scope
+COMMANDS := 64;
+VOICES := 12;
+LEFT_COLOR := rgb(0x6d9cff);
+RIGHT_COLOR := rgb(0xff7aa8);
+
+// ---------------------------------------------------------------- the synth
+//
+// It runs on the sound thread (on the desktop): the window's thread talks
+// to it through atomics only: commands in a ring, settings, and the scope's
+// samples back.
+
+// A command: what (bits 24 to 31), its number (a note, a speaker).
+NOTE_ON: u32 = 1;
+NOTE_OFF: u32 = 2;
+TEST: u32 = 3;          // a test sound: 0 left, 1 both, 2 right
+
+Voice := struct {
+    on: bool = false,
+    note: u32 = 0,
+    phase: f32 = 0.0,
+    step: f32 = 0.0,
+    level: f32 = 0.0,           // the envelope
+    held: bool = false,
+    age: f32 = 0.0,             // seconds
+    pan: u32 = 1,               // 0 left, 1 both, 2 right
+    test: bool = false,         // a test sound: two notes, then off
+};
+
+Synth := struct {
+    commands: [COMMANDS]Atomic(u32) = [Atomic(u32){ .raw = 0 }].repeat(COMMANDS),
+    written: Atomic(u32) = .{ .raw = 0 },
+    read: u32 = 0,
+    // settings, from the window's thread
+    tone_on: Atomic(u32) = .{ .raw = 0 },
+    wave: Atomic(u32) = .{ .raw = 0 },
+    pitch: Atomic(u32) = .{ .raw = 440 * 16 },    // hertz × 16
+    volume: Atomic(u32) = .{ .raw = 500 },        // thousandths
+    // the sound thread's own
+    voices: [VOICES]Voice = [Voice{ }].repeat(VOICES),
+    tone_phase: f32 = 0.0,
+    tone_level: f32 = 0.0,
+    noise: u32 = 0x12345678,
+    // what was played, for the scope (f32 bits)
+    scope: [SCOPE][2]Atomic(u32) = [[Atomic(u32){ .raw = 0 }, Atomic(u32){ .raw = 0 }]].repeat(SCOPE),
+    scope_at: Atomic(u32) = .{ .raw = 0 },
+};
+
+// From the window's thread.
+Synth.send := proc(this: *mut Self, what: u32, n: u32) {
+    at := this*.written&.load(.relaxed);
+    this*.commands[usize.from(at % COMMANDS)] mut&.store(what << 24 | n, .relaxed);
+    this*.written mut&.store(at + 1, .release);
+};
+
+freq_of := proc(note: u32) -> f32 {
+    return 440.0 * f32.from(math.pow(2.0, (f64.from(note) - 69.0) / 12.0));
+};
+
+Synth.start := proc(this: *mut Self, note: u32, pan: u32, test: bool) {
+    // a free voice, or the oldest
+    pick: usize = 0;
+    oldest: f32 = -1.0;
+    for v: in this*.voices&, i: usize in 0.. {
+        if !v*.on {
+            pick = i;
+            break;
+        }
+        if v*.age > oldest {
+            oldest = v*.age;
+            pick = i;
+        }
+    }
+    this*.voices[pick] = .{ .on = true, .note = note, .step = freq_of(note) / RATE, .held = true, .pan = pan, .test = test };
+};
+
+Synth.render := proc(this: *mut Self, block: *mut []f32) {
+    // the commands sent since the last block
+    written := this*.written&.load(.acquire);
+    while this*.read != written {
+        c := this*.commands[usize.from(this*.read % COMMANDS)]&.load(.relaxed);
+        this*.read += 1;
+        what := c >> 24;
+        n := c & 0xffffff;
+        if what == NOTE_ON { this.start(n, 1, false) }
+        if what == NOTE_OFF {
+            for v: in this*.voices mut& {
+                if v*.on and v*.note == n and !v*.test { v*.held = false }
+            }
+        }
+        if what == TEST {
+            this.start(76, n, true);        // E5, then B5 a little later
+        }
+    }
+    tone_on := this*.tone_on&.load(.relaxed) != 0;
+    wave := this*.wave&.load(.relaxed);
+    pitch := f32.from(this*.pitch&.load(.relaxed)) / 16.0;
+    volume := f32.from(this*.volume&.load(.relaxed)) / 1000.0;
+    dt := 1.0 / RATE;
+    at := this*.scope_at&.load(.relaxed);
+    frames := block.len / 2;
+    for i: in 0..frames {
+        left: f32 = 0.0;
+        right: f32 = 0.0;
+        // the voices: a soft electric piano (a sine and its octave, fading)
+        for v: in this*.voices mut& {
+            if !v*.on { continue }
+            v*.age += dt;
+            if v*.test and v*.age > 0.16 and v*.note == 76 {
+                // the test sound's second note
+                v*.note = 83;
+                v*.step = freq_of(83) / RATE;
+            }
+            if v*.test and v*.age > 0.55 { v*.held = false }
+            target := 1.0 if v*.held else 0.0;
+            if v*.held {
+                // attack, then a slow fall
+                if v*.age < 0.005 { v*.level = v*.age / 0.005 } else { v*.level *= 0.99996 }
+            } else {
+                v*.level *= 0.9993;
+                if v*.level < 0.0005 { v*.on = false }
+            }
+            _ = target;
+            p := v*.phase * 6.2831853;
+            s := (f32.from(math.sin(f64.from(p))) + 0.35 * f32.from(math.sin(f64.from(2.0 * p))) * v*.level) * v*.level * 0.22;
+            v*.phase += v*.step;
+            if v*.phase >= 1.0 { v*.phase -= 1.0 }
+            if v*.pan != 2 { left += s }
+            if v*.pan != 0 { right += s }
+        }
+        // the tone
+        goal := volume if tone_on else 0.0;
+        this*.tone_level += (goal - this*.tone_level) * 0.002;
+        if this*.tone_level > 0.0001 {
+            ph := this*.tone_phase;
+            t: f32 = 0.0;
+            switch wave {
+                0 do { t = f32.from(math.sin(f64.from(ph * 6.2831853))) }
+                1 do { t = 0.6 if ph < 0.5 else -0.6 }
+                2 do { t = (ph * 2.0 - 1.0) * 0.7 }
+                3 do { t = (4.0 * ph - 1.0) if ph < 0.5 else (3.0 - 4.0 * ph) }
+                else {
+                    this*.noise ^= this*.noise << 13;
+                    this*.noise ^= this*.noise >> 17;
+                    this*.noise ^= this*.noise << 5;
+                    t = (f32.from(this*.noise & 0xffff) / 32768.0 - 1.0) * 0.5;
+                }
+            }
+            this*.tone_phase += pitch / RATE;
+            if this*.tone_phase >= 1.0 { this*.tone_phase -= 1.0 }
+            left += t * this*.tone_level * 0.5;
+            right += t * this*.tone_level * 0.5;
+        }
+        if left > 1.0 { left = 1.0 }
+        if left < -1.0 { left = -1.0 }
+        if right > 1.0 { right = 1.0 }
+        if right < -1.0 { right = -1.0 }
+        block[2 * i]* = left;
+        block[2 * i + 1]* = right;
+        slot := usize.from((at + u32.from(i)) % SCOPE);
+        this*.scope[slot][0] mut&.store(u32.bitcast(left), .relaxed);
+        this*.scope[slot][1] mut&.store(u32.bitcast(right), .relaxed);
+    }
+    this*.scope_at mut&.store(at + u32.from(frames), .release);
+};
+
+// ---------------------------------------------------------------- the app
+
+WAVES := ["Sine"&, "Square"&, "Saw"&, "Triangle"&, "Noise"&];
+FIRST_NOTE: u32 = 60;       // C4
+NOTES := 24;
+
+// The piano's keys on the keyboard (by position): the row of A for white
+// keys, the row of Q for black ones, from C4.
+KEYMAP := [
+    [4, 60], [26, 61], [22, 62], [8, 63], [7, 64], [9, 65], [23, 66], [10, 67], [28, 68], [11, 69], [24, 70], [13, 71],
+    [14, 72], [18, 73], [15, 74], [19, 75], [51, 76], [52, 77],
+];
+
+App := struct {
+    shell: kit.Shell,
+    synth: Synth = .{ },
+    speakers: ?media.Speakers = null,
+    problem: [128]u8 = [0].repeat(128),
+    problem_len: usize = 0,
+    tone: bool = false,
+    wave: usize = 0,
+    pitch: f32 = 0.5,           // 0 to 1: 55 Hz to 1760 Hz
+    volume: f32 = 0.5,
+    keys_down: [NOTES]bool = [false].repeat(NOTES),     // the mouse's and the keyboard's
+    key_light: [NOTES]f32 = [0.0].repeat(NOTES),
+    mouse_note: ?u32 = null,
+    tested: [3]f64 = [-10.0, -10.0, -10.0],
+    peak: [2]f32 = [0.0, 0.0],
+    // the pictures' boxes
+    title_box: u32 = 0,
+    scope_box: u32 = 0,
+    speaker_box: [3]u32 = [0, 0, 0],
+    piano_box: u32 = 0,
+};
+
+App.hz := proc(this: *Self) -> f32 {
+    return 55.0 * f32.from(math.pow(2.0, f64.from(this*.pitch) * 5.0));
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    piano := s.rect_of(this*.piano_box);
+    for e: in s.poll() {
+        switch e* {
+            .key => k: do {
+                if k.repeat { continue }
+                n := media.Key.tag_of(k.key);
+                for m: in KEYMAP& {
+                    if u16.from(m[0]*) == n { this.note(u32.from(m[1]*), k.down) }
+                }
+            }
+            .button => b: do {
+                if b.button != .left { continue }
+                if b.down {
+                    if piano_hit(this, piano, b.x, b.y)? => n: {
+                        this*.mouse_note = n;
+                        this.note(n, true);
+                    }
+                } else if this*.mouse_note? => n: {
+                    this.note(n, false);
+                    this*.mouse_note = null;
+                }
+            }
+            .motion => m: do {
+                // a held mouse slides along the keys
+                if this*.mouse_note? => held: {
+                    if piano_hit(this, piano, m.x, m.y)? => n: {
+                        if n != held {
+                            this.note(held, false);
+                            this.note(n, true);
+                            this*.mouse_note = n;
+                        }
+                    }
+                }
+            }
+            .focus => on: do {
+                if !on {
+                    for i: in 0..NOTES {
+                        if this*.keys_down[i] { this.note(FIRST_NOTE + u32.from(i), false) }
+                    }
+                    this*.mouse_note = null;
+                }
+            }
+            else { }
+        }
+    }
+    if s*.demo { demo(this) }
+    // settings to the synth
+    sy := this*.synth mut&;
+    sy*.tone_on mut&.store(1 if this*.tone else 0, .relaxed);
+    sy*.wave mut&.store(u32.from(this*.wave), .relaxed);
+    sy*.pitch mut&.store(u32.from(this.hz() * 16.0), .relaxed);
+    sy*.volume mut&.store(u32.from(this*.volume * 1000.0), .relaxed);
+    for l: in this*.key_light mut&, i: usize in 0.. {
+        if this*.keys_down[i] {
+            l* = 1.0;
+        } else if l* > 0.0 {
+            l* -= s*.dt * 4.0;
+            if l* < 0.0 { l* = 0.0 }
+        }
+    }
+    s*.animate = this*.speakers != null or s*.demo;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    if !s*.running and this*.speakers? => sp: {
+        sp mut&.close();
+        this*.speakers = null;
+    }
+    return s.next();
+};
+
+App.note := proc(this: *mut Self, note: u32, down: bool) {
+    if note < FIRST_NOTE or note >= FIRST_NOTE + NOTES { return }
+    i := usize.from(note - FIRST_NOTE);
+    if this*.keys_down[i] == down { return }
+    this*.keys_down[i] = down;
+    this*.synth mut&.send(NOTE_ON if down else NOTE_OFF, note);
+};
+
+App.test := proc(this: *mut Self, pan: usize) {
+    this*.synth mut&.send(TEST, u32.from(pan));
+    this*.tested[pan] = this*.shell.now;
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+        });
+        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
+            this*.scope_box = s.place("scope"&, .{ .width = .grow, .height = .grow });
+        });
+        u.row(.{ .width = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .{ .fixed = 430.0 }, .height = .{ .fixed = 176.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.heading("Speakers");
+                u.row(.{ .width = .grow, .height = .grow, .gap = 10.0 }, proc() {
+                    names := ["left"&, "both"&, "right"&];
+                    for n: in names&, i: usize in 0.. {
+                        box := s.place(n*, .{ .width = .grow, .height = .grow });
+                        this*.speaker_box[i] = box;
+                        if u.press(box).clicked { this.test(i) }
+                    }
+                });
+            });
+            u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 176.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() {
+                    u.heading("Tone");
+                    u.spacer();
+                    _ = u.checkbox("Playing", this*.tone mut&);
+                });
+                _ = u.tabs("wave"&, WAVES&[..], this*.wave mut&);
+                u.row(.{ .width = .grow, .gap = 10.0, .align_y = .center }, proc() {
+                    u.box(.{ .width = .{ .fixed = 60.0 } }, proc() { u.label("Pitch") });
+                    _ = u.slider("pitch"&, this*.pitch mut&, 0.0, 1.0);
+                    hz := this.hz();
+                    u.box(.{ .width = .{ .fixed = 70.0 }, .align_x = .end }, proc() { u.label(f"{hz#.0f} Hz") });
+                });
+                u.row(.{ .width = .grow, .gap = 10.0, .align_y = .center }, proc() {
+                    u.box(.{ .width = .{ .fixed = 60.0 } }, proc() { u.label("Volume") });
+                    _ = u.slider("volume"&, this*.volume mut&, 0.0, 1.0);
+                    pct := u32.from(this*.volume * 100.0 + 0.5);
+                    u.box(.{ .width = .{ .fixed = 70.0 }, .align_x = .end }, proc() { u.label(f"{pct}%") });
+                });
+            });
+        });
+        u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(14.0) }), proc() {
+            this*.piano_box = s.place("piano"&, .{ .width = .grow, .height = .grow });
+        });
+    });
+};
+
+// ---------------------------------------------------------------- the piano
+
+WHITE: [7]usize = [0, 2, 4, 5, 7, 9, 11];                    // semitones of the white keys
+BLACK_AFTER := [true, true, false, true, true, true, false];   // a black key after this white one
+
+// The piano's layout in its box: white key width, and the left edge.
+App.piano_view := proc(this: *Self, r: kit.Rect) -> (f32, f32, f32) {
+    whites: f32 = 14.0;
+    w := kit.minf(r.w / whites, r.h * 0.42);
+    x0 := r.x + (r.w - w * whites) / 2.0;
+    return (x0, w, r.h);
+};
+
+piano_hit := proc(this: *App, r: kit.Rect, x: f32, y: f32) -> ?u32 {
+    if !r.contains(x, y) { return null }
+    (x0:, w:, h:) = this.piano_view(r);
+    // black keys first: they are on top
+    if y < r.y + h * 0.6 {
+        for i: in 0..14 {
+            if !BLACK_AFTER[i % 7] { continue }
+            bx := x0 + w * (f32.from(i) + 1.0) - w * 0.3;
+            if x >= bx and x < bx + w * 0.6 {
+                return FIRST_NOTE + u32.from(12 * (i / 7) + WHITE[i % 7] + 1);
+            }
+        }
+    }
+    i := i32.from((x - x0) / w);
+    if i < 0 or i >= 14 { return null }
+    k := usize.from(i);
+    return FIRST_NOTE + u32.from(12 * (k / 7) + WHITE[k % 7]);
+};
+
+KEY_LABELS := ["A"&, "S"&, "D"&, "F"&, "G"&, "H"&, "J"&, "K"&, "L"&, ";"&, "'"&];
+BLACK_LABELS := ["W"&, "E"&, "T"&, "Y"&, "U"&, "O"&, "P"&];
+
+draw_piano := proc(this: *App, c: *Canvas) {
+    s := this*.shell&;
+    r := s.rect_of(this*.piano_box);
+    k := s*.u.scale;
+    (x0:, w:, h:) = this.piano_view(r);
+    // white keys
+    for i: in 0..14 {
+        n := 12 * (i / 7) + WHITE[i % 7];
+        l := this*.key_light[n];
+        x := x0 + w * f32.from(i);
+        c.rect(x + 1.5 * k, r.y, w - 3.0 * k, h, 6.0 * k, rgb(0xb9c0cc).mix(rgb(0x4f7df0), l));
+        c.rect_fade(x + 1.5 * k, r.y, w - 3.0 * k, h - 5.0 * k + 3.0 * k * l, 6.0 * k, rgb(0xf3f5f9).mix(rgb(0x9fbcff), l), rgb(0xdfe3ea).mix(L.accent, l));
+        if i == 0 or i == 7 {
+            c.label(x + w / 2.0, r.y + h - 34.0 * k, 10.0 * k, .regular, rgb(0x8a92a3), .center, f"C{4 + i / 7}");
+        }
+        if i < KEY_LABELS.len {
+            c.label(x + w / 2.0, r.y + h - 16.0 * k, 11.0 * k, .bold, rgb(0x5a6274).mix(rgb(0xffffff), l), .center, KEY_LABELS[i]*);
+        }
+    }
+    // black keys
+    bi: usize = 0;
+    for i: in 0..14 {
+        if !BLACK_AFTER[i % 7] { continue }
+        n := 12 * (i / 7) + WHITE[i % 7] + 1;
+        l := this*.key_light[n];
+        bx := x0 + w * (f32.from(i) + 1.0) - w * 0.3;
+        bw := w * 0.6;
+        bh := h * 0.6;
+        c.shadow(bx, r.y, bw, bh, 5.0 * k, 6.0 * k, rgba(0x00000080));
+        c.rect(bx, r.y, bw, bh, 5.0 * k, rgb(0x0d0f14).mix(rgb(0x2a4fb0), l));
+        c.rect_fade(bx + 2.0 * k, r.y, bw - 4.0 * k, bh - 6.0 * k + 3.0 * k * l, 4.0 * k, rgb(0x343a47).mix(rgb(0x8db3ff), l), rgb(0x1c2028).mix(L.accent, l));
+        if bi < BLACK_LABELS.len {
+            c.label(bx + bw / 2.0, r.y + bh - 14.0 * k, 10.0 * k, .bold, rgb(0x9aa3b5).mix(rgb(0xffffff), l), .center, BLACK_LABELS[bi]*);
+        }
+        bi += 1;
+    }
+};
+
+// ---------------------------------------------------------------- pictures
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.icon_badge(t&, 0.0, 4.0, 48.0, .sound);
+    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Sound");
+    if this*.speakers != null {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "48,000 samples a second, two channels. Play the piano with the mouse or the keys A to ' (and W, E, T... for black keys).");
+        kit.pill(t&, tr.w / k - 4.0, 28.0, "Speakers ready"&, L.good, 0.0);
+    } else {
+        _ = t&.bytes(64.0, 47.0, 13.0, .regular, L.bad, this*.problem&[0..this*.problem_len]);
+        kit.pill(t&, tr.w / k - 4.0, 28.0, "No sound"&, L.bad, 0.0);
+    }
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    scope(this, c);
+    // the speakers' tiles
+    names := ["Left"&, "Both"&, "Right"&];
+    for i: in 0..3 {
+        r := s.rect_of(this*.speaker_box[i]);
+        if r.w == 0.0 { continue }
+        tc := c.fit(r, r.w / k, r.h / k);
+        w := r.w / k;
+        h := r.h / k;
+        age := f32.from(s*.now - this*.tested[i]);
+        on := kit.clamp01(1.0 - age / 0.8);
+        hover := this*.shell.u&.hovering(this*.shell.u&.element(this*.speaker_box[i])*.id);
+        tc&.rect(0.0, 0.0, w, h, 12.0, rgb(0x1f2430).mix(rgb(0x263250), 0.6 if hover else 0.0).mix(rgb(0x2a4280), on));
+        tc&.frame(0.0, 0.0, w, h, 12.0, 1.0, L.card_edge.mix(L.accent, on));
+        col := LEFT_COLOR if i == 0 else RIGHT_COLOR if i == 2 else rgb(0xb18cff);
+        speaker(tc&, w / 2.0, h / 2.0 - 10.0, i, col, on, age);
+        tc&.label(w / 2.0, h - 16.0, 13.0, .bold, L.text.mix(rgb(0xffffff), on), .center, names[i]*);
+    }
+    draw_piano(this, c);
+};
+
+// A speaker (two for "both"), with waves going out while it plays.
+speaker := proc(c: *Canvas, cx: f32, cy: f32, which: usize, col: Color, on: f32, age: f32) {
+    draw_one := proc(x: f32, flip: bool) {
+        d: f32 = -1.0 if flip else 1.0;
+        c.shape(x - 16.0, cy - 16.0, x + 16.0, cy + 16.0, proc(px: f32, py: f32) -> f32 {
+            qx := (px - x) * d;
+            box := kit.sd_box(qx, py, -7.0, cy, 4.0, 6.0, 1.5);
+            cone := kit.sd_triangle(qx, py, -7.0, cy, 5.0, cy - 13.0, 5.0, cy + 13.0);
+            return kit.minf(box, cone);
+        }, L.dim.mix(col, 0.3 + 0.7 * on));
+        for j: in 0..2 {
+            r := 10.0 + f32.from(j) * 7.0;
+            a0: f32 = -0.8 if !flip else 2.34;
+            c.arc(x + 4.0 * d, cy, r, a0, a0 + 1.6, 2.2, L.faint.mix(col, on).fade(0.5 + 0.5 * on));
+        }
+    };
+    if which == 1 {
+        draw_one(cx - 22.0, true);
+        draw_one(cx + 22.0, false);
+    } else {
+        draw_one(cx, which == 0);
+    }
+    _ = age;
+};
+
+// What the speakers got: both channels, steadied on a rising edge, and
+// their levels.
+scope := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    r := s.rect_of(this*.scope_box);
+    p := c.fit(r, r.w / k, r.h / k);
+    w := r.w / k;
+    h := r.h / k;
+    meters: f32 = 70.0;
+    sw := w - meters - 16.0;
+    p&.rect(0.0, 0.0, sw, h, 10.0, L.well);
+    // a grid
+    for i: in 1..8 {
+        x := sw * f32.from(i) / 8.0;
+        p&.line(x, 8.0, x, h - 8.0, 1.0, rgba(0xffffff0a));
+    }
+    // a lane for each channel
+    p&.line(8.0, h * 0.25, sw - 8.0, h * 0.25, 1.0, rgba(0xffffff18));
+    p&.line(8.0, h * 0.75, sw - 8.0, h * 0.75, 1.0, rgba(0xffffff18));
+    p&.line(8.0, h * 0.5, sw - 8.0, h * 0.5, 1.0, rgba(0xffffff0c));
+    p&.label(16.0, 18.0, 11.0, .bold, LEFT_COLOR.fade(0.8), .left, "Left");
+    p&.label(16.0, h * 0.5 + 18.0, 11.0, .bold, RIGHT_COLOR.fade(0.8), .left, "Right");
+    sy := this*.synth&;
+    at := sy*.scope_at&.load(.acquire);
+    shown: u32 = 960;           // 20 ms
+    // a rising edge of the left channel in the older half
+    start := at - shown - 1200;
+    with i: u32 = 0 while i < 1200 {
+        a := sample(sy, start + i, 0);
+        b := sample(sy, start + i + 1, 0);
+        if a < 0.0 and b >= 0.0 {
+            start += i;
+            break;
+        }
+        i += 1;
+    }
+    area := p&.cut(0.0, 0.0, sw, h);
+    peaks: [2]f32 = [0.0, 0.0];
+    for ch: in 0..2 {
+        col := LEFT_COLOR if ch == 0 else RIGHT_COLOR;
+        step := (sw - 16.0) / f32.from(shown);
+        // every other sample: enough for a line a pixel apart
+        mid := h * (0.25 if ch == 0 else 0.75);
+        prev_x: f32 = 8.0;
+        prev_y := mid - sample(sy, start, ch) * (h * 0.22);
+        with i: u32 = 2 while i <= shown {
+            v := sample(sy, start + i, ch);
+            if kit.maxf(v, -v) > peaks[ch] { peaks[ch] = kit.maxf(v, -v) }
+            x := 8.0 + f32.from(i) * step;
+            y := mid - v * (h * 0.22);
+            area&.line(prev_x, prev_y, x, y, 2.0, col.fade(0.9));
+            prev_x = x;
+            prev_y = y;
+            i += 2;
+        }
+    }
+    // the levels, with a peak that falls slowly
+    for ch: in 0..2 {
+        this*.peak[ch] = kit.maxf(peaks[ch], this*.peak[ch] - s*.dt * 0.6);
+        col := LEFT_COLOR if ch == 0 else RIGHT_COLOR;
+        x := sw + 16.0 + f32.from(ch) * 36.0;
+        bh := h - 28.0;
+        p&.rect(x, 0.0, 26.0, bh, 8.0, L.well);
+        level := kit.clamp01(peaks[ch]);
+        if level > 0.0 {
+            fh := kit.maxf(bh * level, 8.0);
+            p&.rect_fade(x, bh - fh, 26.0, fh, 8.0, col.mix(rgb(0xffffff), 0.25), col);
+        }
+        ph := bh * kit.clamp01(this*.peak[ch]);
+        if ph > 4.0 { p&.rect(x + 3.0, bh - ph - 1.5, 20.0, 3.0, 1.5, rgb(0xffffff).fade(0.8)) }
+        p&.label(x + 13.0, h - 9.0, 12.0, .bold, L.dim, .center, "L" if ch == 0 else "R");
+    }
+};
+
+sample := proc(sy: *Synth, at: u32, ch: usize) -> f32 {
+    return f32.bitcast(sy*.scope[usize.from(at % SCOPE)][ch]&.load(.relaxed));
+};
+
+// What `-- N picture.png demo` shows: a chord held, the tone playing.
+demo := proc(this: *mut App) {
+    if this*.shell.frames == 0 {
+        this.note(60, true);
+        this.note(64, true);
+        this.note(67, true);
+        this*.tone = true;
+        this*.wave = 0;
+        this*.pitch = 0.42;
+        this*.volume = 0.35;
+        this.test(2);
+    }
+    if this*.speakers == null {
+        // no sound device: the synth runs here, for the picture
+        block: [1600]f32 = undefined;
+        this*.synth mut&.render(block mut&[..]);
+    }
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Sound"&, [1080, 720])? orelse return 1 };
+    switch media.Speakers.open(media.SoundOptions{ }, app.synth mut&, Synth.render) {
+        .ok => sp: do { app.speakers = sp }
+        .err => why: do {
+            text := f"No sound: {why.describe()}".write_to(app.problem mut&[..]).ok orelse app.problem&[0..0];
+            app.problem_len = text.len;
+        }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

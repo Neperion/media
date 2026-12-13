@@ -1,0 +1,160 @@
+// Gamepads as every backend keeps them. A backend says what the system
+// reports (`button`, `axis`, `add`, `remove`); the program is told the
+// differences as events while the window has the focus, and the buttons
+// let go and the sticks centre when it loses it (as with keys).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Pads,
+    MAX_PADS,
+}
+
+Event := types.Event;
+Gamepad := types.Gamepad;
+PadId := types.PadId;
+PadButton := types.PadButton;
+PadAxis := types.PadAxis;
+PAD_BUTTONS := types.PAD_BUTTONS;
+PAD_AXES := types.PAD_AXES;
+
+MAX_PADS := 8;
+QUEUE := 256;
+
+// (No `undefined` defaults here: a Result(MediaError, Window) may keep
+// its tag in a bool of these, notes/media-repros/niche_undefined.)
+Pads := struct {
+    list: [MAX_PADS]Gamepad = [Gamepad{ .id = 0 }].repeat(MAX_PADS),
+    count: usize = 0,
+    next_id: PadId = 1,
+    focused: bool = true,
+    queue: [QUEUE]Event = [Event{ .quit }].repeat(QUEUE),
+    head: usize = 0,
+    queued: usize = 0,
+};
+
+Pads.push := proc(this: *mut Self, e: Event) {
+    if this*.queued == QUEUE {
+        return;                 // full: the program hasn't polled for long
+    }
+    this*.queue[(this*.head + this*.queued) % QUEUE] = e;
+    this*.queued += 1;
+};
+
+// The events waiting, into `events[n..]`; returns how far `events` is filled.
+Pads.take := proc(this: *mut Self, events: *mut []Event, n: usize) -> usize {
+    at := n;
+    while at < events.len and this*.queued > 0 {
+        events[at]* = this*.queue[this*.head];
+        this*.head = (this*.head + 1) % QUEUE;
+        this*.queued -= 1;
+        at += 1;
+    }
+    return at;
+};
+
+// The gamepads plugged in.
+Pads.gamepads := proc(this: *Self) -> *[]Gamepad {
+    return this*.list&[0..this*.count];
+};
+
+Pads.find := proc(this: *mut Self, id: PadId) -> ?*mut Gamepad {
+    for g: in this*.list mut&[0..this*.count] {
+        if g*.id == id {
+            return g;
+        }
+    }
+    return null;
+};
+
+// A gamepad plugged in: its id, null when there are already MAX_PADS.
+Pads.add := proc(this: *mut Self, name: *[]u8) -> ?PadId {
+    if this*.count == MAX_PADS {
+        return null;
+    }
+    id := this*.next_id;
+    this*.next_id += 1;
+    g := this*.list mut&[this*.count];
+    g* = Gamepad{ .id = id };
+    n := std.math.min(name.len, g*.name_bytes.len);
+    while n > 0 and n < name.len and name[n]* & 0xc0 == 0x80 {
+        n -= 1;                 // (not in the middle of a character)
+    }
+    for i: in 0..n {
+        g*.name_bytes[i] = name[i]*;
+    }
+    g*.name_len = n;
+    this*.count += 1;
+    this.push(.{ .pad_added = id });
+    return id;
+};
+
+Pads.remove := proc(this: *mut Self, id: PadId) {
+    for i: in 0..this*.count {
+        if this*.list[i].id == id {
+            for j: in i + 1..this*.count {
+                this*.list[j - 1] = this*.list[j];
+            }
+            this*.count -= 1;
+            this.push(.{ .pad_removed = id });
+            return;
+        }
+    }
+};
+
+// What the system says of a button (by PadButton's number).
+Pads.button := proc(this: *mut Self, id: PadId, button: usize, down: bool) {
+    g := this.find(id)? orelse return;
+    if button >= PAD_BUTTONS {
+        return;
+    }
+    g*.held[button] = down;
+    if this*.focused {
+        this.tell_button(g, button, down);
+    }
+};
+
+// What the system says of an axis (by PadAxis's number).
+Pads.axis := proc(this: *mut Self, id: PadId, axis: usize, value: f32) {
+    g := this.find(id)? orelse return;
+    if axis >= PAD_AXES {
+        return;
+    }
+    g*.position[axis] = value;
+    if this*.focused {
+        this.tell_axis(g, axis, value);
+    }
+};
+
+Pads.tell_button := proc(this: *mut Self, g: *mut Gamepad, button: usize, down: bool) {
+    if g*.buttons[button] != down {
+        g*.buttons[button] = down;
+        this.push(.{ .pad_button = .{ .pad = g*.id, .button = PadButton.from(u8.from(button)), .down = down } });
+    }
+};
+
+Pads.tell_axis := proc(this: *mut Self, g: *mut Gamepad, axis: usize, value: f32) {
+    if g*.axes[axis] != value {
+        g*.axes[axis] = value;
+        this.push(.{ .pad_axis = .{ .pad = g*.id, .axis = PadAxis.from(u8.from(axis)), .value = value } });
+    }
+};
+
+// The window got or lost the focus: without it the buttons are up and the
+// sticks and triggers at rest; with it again, as they are.
+Pads.focus := proc(this: *mut Self, on: bool) {
+    if on == this*.focused {
+        return;
+    }
+    this*.focused = on;
+    for i: in 0..this*.count {
+        g := this*.list mut&[i];
+        for b: in 0..PAD_BUTTONS {
+            this.tell_button(g, b, g*.held[b] if on else false);
+        }
+        for a: in 0..PAD_AXES {
+            this.tell_axis(g, a, g*.position[a] if on else 0.0);
+        }
+    }
+};

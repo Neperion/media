@@ -1,0 +1,181 @@
+// QOI, "the Quite OK Image format" (qoiformat.org): lossless, simple and
+// fast. Both ways.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    decode,
+    encode,
+}
+
+add := proc(a: u8, b: u8) -> u8 { return u8.wrapping.add(a, b); };
+sub := proc(a: u8, b: u8) -> u8 { return u8.wrapping.sub(a, b); };
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+
+OP_INDEX: u8 = 0x00;
+OP_DIFF: u8 = 0x40;
+OP_LUMA: u8 = 0x80;
+OP_RUN: u8 = 0xc0;
+OP_RGB: u8 = 0xfe;
+OP_RGBA: u8 = 0xff;
+MASK: u8 = 0xc0;
+END: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 1];
+
+hash := proc(p: Rgba) -> usize {
+    return (usize.from(p.r) * 3 + usize.from(p.g) * 5 + usize.from(p.b) * 7 + usize.from(p.a) * 11) % 64;
+};
+
+big32 := proc(b: *[]u8) -> u32 {
+    return u32.from(b[0]*) << 24 | u32.from(b[1]*) << 16 | u32.from(b[2]*) << 8 | u32.from(b[3]*);
+};
+
+decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    if bytes.len < 14 + 8 {
+        return .truncated;
+    }
+    if !bytes.starts_with("qoif"&) {
+        return .unknown_format;
+    }
+    width := big32(bytes[4..8]);
+    height := big32(bytes[8..12]);
+    channels := bytes[12]*;
+    if width == 0 or height == 0 or (channels != 3 and channels != 4) {
+        return .{ .corrupt = "a QOI header with no pixels or a wrong channel count"& };
+    }
+    image := try Image.new(a, width, height);
+    seen: [64]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 0 }].repeat(64);
+    p := Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    at: usize = 14;
+    end := bytes.len - 8;
+    run: u32 = 0;
+    for out: in image.pixels {
+        if run > 0 {
+            run -= 1;
+        } else {
+            if at >= end {
+                a.free(image.pixels);
+                return .truncated;
+            }
+            op := bytes[at]*;
+            at += 1;
+            if op == OP_RGB {
+                if at + 3 > end { a.free(image.pixels); return .truncated }
+                p.r = bytes[at]*; p.g = bytes[at + 1]*; p.b = bytes[at + 2]*;
+                at += 3;
+            } else if op == OP_RGBA {
+                if at + 4 > end { a.free(image.pixels); return .truncated }
+                p = .{ .r = bytes[at]*, .g = bytes[at + 1]*, .b = bytes[at + 2]*, .a = bytes[at + 3]* };
+                at += 4;
+            } else if op & MASK == OP_INDEX {
+                p = seen[usize.from(op)];
+            } else if op & MASK == OP_DIFF {
+                p.r = sub(add(p.r, (op >> 4) & 3), 2);
+                p.g = sub(add(p.g, (op >> 2) & 3), 2);
+                p.b = sub(add(p.b, op & 3), 2);
+            } else if op & MASK == OP_LUMA {
+                if at >= end { a.free(image.pixels); return .truncated }
+                second := bytes[at]*;
+                at += 1;
+                dg := sub(op & 0x3f, 32);
+                p.r = add(sub(add(p.r, dg), 8), (second >> 4) & 0x0f);
+                p.g = add(p.g, dg);
+                p.b = add(sub(add(p.b, dg), 8), second & 0x0f);
+            } else {
+                run = u32.from(op & 0x3f);
+            }
+            seen[hash(p)] = p;
+        }
+        out* = p;
+    }
+    return image;
+};
+
+// The picture as a QOI file, allocated with `a`.
+encode := proc(a: std.mem.Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
+    n := image*.pixels.len;
+    // the worst case: every pixel as OP_RGBA
+    out := a.alloc(u8, 14 + n * 5 + 8).ok orelse return .out_of_memory;
+    put32 := proc(at: usize, v: u32) {
+        out[at]* = u8.truncate(v >> 24);
+        out[at + 1]* = u8.truncate(v >> 16);
+        out[at + 2]* = u8.truncate(v >> 8);
+        out[at + 3]* = u8.truncate(v);
+    };
+    std.mem.copy(out[0..4], "qoif"&);
+    put32(4, image*.width);
+    put32(8, image*.height);
+    out[12]* = 4;
+    out[13]* = 0;           // sRGB with linear alpha
+    at: usize = 14;
+    seen: [64]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 0 }].repeat(64);
+    prev := Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    run: u8 = 0;
+    for px: in image*.pixels, i: in 0.. {
+        p := px*;
+        same := p.r == prev.r and p.g == prev.g and p.b == prev.b and p.a == prev.a;
+        if same {
+            run += 1;
+            if run == 62 or i + 1 == n {
+                out[at]* = OP_RUN | (run - 1);
+                at += 1;
+                run = 0;
+            }
+            continue;
+        }
+        if run > 0 {
+            out[at]* = OP_RUN | (run - 1);
+            at += 1;
+            run = 0;
+        }
+        h := hash(p);
+        s := seen[h];
+        if s.r == p.r and s.g == p.g and s.b == p.b and s.a == p.a {
+            out[at]* = OP_INDEX | u8.from(h);
+            at += 1;
+        } else {
+            seen[h] = p;
+            if p.a == prev.a {
+                dr := i32.from(i8.bitcast(sub(p.r, prev.r)));
+                dg := i32.from(i8.bitcast(sub(p.g, prev.g)));
+                db := i32.from(i8.bitcast(sub(p.b, prev.b)));
+                dr_dg := dr - dg;
+                db_dg := db - dg;
+                if dr >= -2 and dr <= 1 and dg >= -2 and dg <= 1 and db >= -2 and db <= 1 {
+                    out[at]* = OP_DIFF | u8.from((dr + 2) << 4 | (dg + 2) << 2 | (db + 2));
+                    at += 1;
+                } else if dg >= -32 and dg <= 31 and dr_dg >= -8 and dr_dg <= 7 and db_dg >= -8 and db_dg <= 7 {
+                    out[at]* = OP_LUMA | u8.from(dg + 32);
+                    out[at + 1]* = u8.from((dr_dg + 8) << 4 | (db_dg + 8));
+                    at += 2;
+                } else {
+                    out[at]* = OP_RGB;
+                    out[at + 1]* = p.r;
+                    out[at + 2]* = p.g;
+                    out[at + 3]* = p.b;
+                    at += 4;
+                }
+            } else {
+                out[at]* = OP_RGBA;
+                out[at + 1]* = p.r;
+                out[at + 2]* = p.g;
+                out[at + 3]* = p.b;
+                out[at + 4]* = p.a;
+                at += 5;
+            }
+        }
+        prev = p;
+    }
+    std.mem.copy(out[at..at + 8], END&);
+    at += 8;
+    // (exactly its length: what frees it gives that length back)
+    switch a.realloc(out, at) {
+        .ok => exact: do { return exact }
+        .err do {
+            a.free(out);
+            return .out_of_memory;
+        }
+    }
+};

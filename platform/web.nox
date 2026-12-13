@@ -1,0 +1,310 @@
+// The window, sound and clock in a page (--target wasm32-freestanding):
+// a canvas, the page's keyboard and mouse events, and an audio worklet.
+// js/media.js is the other half: it gives these imports (module "media")
+// and calls the exports below.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+pads := import("pads.nox");
+
+export {
+    Window,
+    Speakers,
+    seconds,
+    register_frame,
+}
+
+Event := types.Event;
+Key := types.Key;
+Mods := types.Mods;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+SoundOptions := types.SoundOptions;
+
+extern "media" media_window_open: proc(title: [*]u8, title_len: u32, width: u32, height: u32, resizable: bool, scaled: bool) -> u32;
+extern "media" media_window_close: proc(id: u32);
+extern "media" media_window_title: proc(id: u32, title: [*]u8, title_len: u32);
+extern "media" media_window_size: proc(id: u32, out: [*mut]u32);
+extern "media" media_window_capture: proc(id: u32, on: bool);
+extern "media" media_window_captured: proc(id: u32) -> bool;
+extern "media" media_window_fullscreen: proc(id: u32, on: bool);
+extern "media" media_window_present: proc(id: u32, pixels: [*]u32, width: u32, height: u32);
+extern "media" media_next_event: proc(id: u32, out: [*mut]f64) -> bool;
+extern "media" media_sound_open: proc(rate: u32, channels: u32, latency: f32) -> bool;
+extern "media" media_sound_close: proc();
+extern "media" media_now: proc() -> f64;
+extern "media" media_window_scale: proc(id: u32) -> f64;
+extern "media" media_pads_poll: proc();
+extern "media" media_pad_next: proc(id: u32, out: [*mut]f64) -> bool;
+extern "media" media_pad_name: proc(index: u32, out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_pad_rumble: proc(index: u32, low: f32, high: f32, ms: f64) -> bool;
+extern "media" media_clipboard_set: proc(text: [*]u8, len: u32);
+extern "media" media_clipboard_length: proc() -> i32;
+extern "media" media_clipboard_copy: proc(out: [*mut]u8, len: u32);
+
+// Seconds since the page started (performance.now()).
+seconds := proc() -> f64 {
+    return media_now() * 0.001;
+};
+
+// ---- the window: a canvas
+
+Window := struct {
+    id: u32,
+    captured: bool = false,
+    pads: pads.Pads = .{ },
+    pad_ids: [16]types.PadId = [0].repeat(16),        // by the Gamepad API's index
+};
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    id := media_window_open(options.title.ptr, u32.from(options.title.len), options.size[0], options.size[1], options.resizable, options.scaled);
+    if id == 0 {
+        return .{ .window = "the page has no place for a canvas"& };
+    }
+    this := Self{ .id = id };
+    if options.fullscreen {
+        this&.fullscreen(true);
+    }
+    return this;
+};
+
+Window.close := proc(this: *mut Self) {
+    media_window_close(this*.id);
+    this* = undefined;
+};
+
+Window.set_title := proc(this: *Self, title: *str) {
+    media_window_title(this*.id, title.ptr, u32.from(title.len));
+};
+
+// The size of the drawable area (the canvas's pixels).
+Window.size := proc(this: *Self) -> [2]u32 {
+    out: [2]u32 = [0, 0];
+    media_window_size(this*.id, out mut&[0..].ptr);
+    return out;
+};
+
+// How many of the canvas's pixels a CSS pixel takes: devicePixelRatio,
+// the screen's scale times the page's zoom. A `.scale` event says when it
+// changes (zoom, or the browser moved to another monitor).
+Window.scale := proc(this: *Self) -> f32 {
+    return f32.from(media_window_scale(this*.id));
+};
+
+// Pointer lock. A page may only lock the pointer after a click or a key:
+// asked for before, it happens at the next one.
+Window.capture := proc(this: *mut Self, on: bool) {
+    media_window_capture(this*.id, on);
+    this*.captured = on;
+};
+
+// Fullscreen, which a page too gets only after a click or a key.
+Window.fullscreen := proc(this: *Self, on: bool) {
+    media_window_fullscreen(this*.id, on);
+};
+
+Window.handle := proc(this: *Self) -> WindowHandle {
+    return .{ .canvas = this*.id };
+};
+
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
+    media_window_present(this*.id, pixels.ptr, width, height);
+};
+
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    n: usize = 0;
+    record: [6]f64 = [0.0].repeat(6);
+    this*.captured = media_window_captured(this*.id);     // Escape or a loss of focus ends it
+    while n < events.len and media_next_event(this*.id, record mut&[0..].ptr) {
+        if decode(record&)? => e: {
+            events[n]* = e;
+            n += 1;
+            switch e {
+                .focus => on: do { this*.pads mut&.focus(on) }
+                else { }
+            }
+        }
+    }
+    this.read_pads();
+    n = this*.pads mut&.take(events, n);
+    return events[0..n];
+};
+
+// The gamepads' changes, from media.js, into `pads`.
+Window.read_pads := proc(this: *mut Self) {
+    media_pads_poll();
+    r: [4]f64 = [0.0].repeat(4);
+    while media_pad_next(this*.id, r mut&[0..].ptr) {
+        index := usize.from(r[1]);
+        if index >= this*.pad_ids.len {
+            continue;
+        }
+        id := this*.pad_ids[index];
+        switch u32.from(r[0]) {
+            1 do {
+                name: [64]u8 = undefined;
+                len := media_pad_name(u32.from(index), name mut&[0..].ptr, 64);
+                this*.pad_ids[index] = this*.pads mut&.add(name&[0..usize.from(len)])? orelse 0;
+            }
+            2 do {
+                this*.pads mut&.remove(id);
+                this*.pad_ids[index] = 0;
+            }
+            3 do { this*.pads mut&.button(id, usize.from(r[2]), r[3] != 0.0) }
+            4 do { this*.pads mut&.axis(id, usize.from(r[2]), f32.from(r[3])) }
+            else { }
+        }
+    }
+};
+
+// The gamepads plugged in, as the events so far said.
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    return this*.pads&.gamepads();
+};
+
+// Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small
+// one, from 0 to 1, for `duration` seconds. False when it can't.
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    for id: in this*.pad_ids&, index: in 0.. {
+        if pad != 0 and id* == pad {
+            return media_pad_rumble(u32.from(index), low, high, f64.from(duration) * 1000.0);
+        }
+    }
+    return false;
+};
+
+// ---- the clipboard (as text)
+
+// Puts `text` (UTF-8) on the clipboard, through navigator.clipboard. The
+// browser lets a page write it only shortly after a click or a key, so
+// call this when the user asks for a copy (Ctrl+C, a button).
+Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError) {
+    media_clipboard_set(text.ptr, u32.from(text.len));
+    return .ok;
+};
+
+// The clipboard's text (UTF-8, allocated with `a`), null if it holds none.
+// A page can't read the clipboard when it likes: this is the text the user
+// last pasted into the page, or else the last set_clipboard's. The text of
+// a paste is here by the time the program sees its Ctrl+V key event.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut []u8) {
+    length := media_clipboard_length();
+    if length < 0 {
+        return null;
+    }
+    out := a.alloc(u8, usize.from(length)).ok orelse return .out_of_memory;
+    media_clipboard_copy(out[0..].ptr, u32.from(out.len));
+    return out;
+};
+
+// A page can't wait: the same as `poll`.
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.poll(events);
+};
+
+// An event as media.js writes it: its kind, then up to five numbers.
+decode := proc(r: *[6]f64) -> ?Event {
+    switch u32.from(r*[0]) {
+        1 do { return .quit }
+        2 do {
+            bits := u8.from(r*[4]);
+            mods := Mods{
+                .shift = bits & 1 != 0,
+                .ctrl = bits & 2 != 0,
+                .alt = bits & 4 != 0,
+                .super = bits & 8 != 0,
+                .caps_lock = bits & 16 != 0,
+                ._5 = 0,
+            };
+            return Event{ .key = .{ .key = Key.from(u16.from(r*[1])), .down = r*[2] != 0.0, .repeat = r*[3] != 0.0, .mods = mods } };
+        }
+        3 do { return Event{ .text = u32.from(r*[1]) } }
+        4 do { return Event{ .motion = .{ .x = f32.from(r*[1]), .y = f32.from(r*[2]), .dx = f32.from(r*[3]), .dy = f32.from(r*[4]) } } }
+        5 do { return Event{ .button = .{ .button = types.Button.from(u8.from(r*[1])), .down = r*[2] != 0.0, .x = f32.from(r*[3]), .y = f32.from(r*[4]) } } }
+        6 do { return Event{ .wheel = .{ .dx = f32.from(r*[1]), .dy = f32.from(r*[2]) } } }
+        7 do { return Event{ .resized = [u32.from(r*[1]), u32.from(r*[2])] } }
+        8 do { return Event{ .focus = r*[1] != 0.0 } }
+        9 do { return Event{ .scale = f32.from(r*[1]) } }
+        else { return null }
+    }
+};
+
+// ---- the frame loop: the page calls media_frame at each animation frame
+
+static frame_state: usize = 0;
+static frame_step: ?*proc(usize) -> bool = null;
+
+with T: type {
+    register_frame := proc(state: *mut T, frame: proc(*mut T) -> bool) {
+        step := proc(at: usize) -> bool {
+            return frame((*mut T).from(at));
+        };
+        frame_state = usize.from(state);
+        frame_step = step&;
+    };
+}
+
+// One frame; false when the program is done (the page stops calling).
+extern media_frame := proc() -> bool {
+    if frame_step? => step: {
+        if !step*(frame_state) {
+            frame_step = null;
+            return false;
+        }
+        return true;
+    }
+    return false;
+};
+
+// ---- sound: the page asks for blocks between frames and sends them to
+// its audio worklet
+
+MAX_FRAMES := 8192;
+static sound_state: usize = 0;
+static sound_render: ?*proc(usize, *mut []f32) = null;
+static sound_channels: usize = 2;
+static sound_block: [MAX_FRAMES * 2]f32 = undefined;
+
+Speakers := struct {
+    rate: u32,
+    channels: u32,
+};
+
+with T: type {
+    Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
+        if options.channels < 1 or options.channels > 2 {
+            return .{ .sound = "a page plays one or two channels"& };
+        }
+        if !media_sound_open(options.rate, options.channels, options.latency) {
+            return .{ .sound = "the page has no sound"& };
+        }
+        each := proc(at: usize, block: *mut []f32) {
+            render((*mut T).from(at), block);
+        };
+        sound_state = usize.from(state);
+        sound_render = each&;
+        sound_channels = usize.from(options.channels);
+        return Self{ .rate = options.rate, .channels = options.channels };
+    };
+}
+
+Speakers.close := proc(this: *mut Self) {
+    media_sound_close();
+    sound_render = null;
+    this* = undefined;
+};
+
+// `frames` frames of sound (at most MAX_FRAMES), interleaved; their
+// address in memory.
+extern media_sound := proc(frames: u32) -> [*]f32 {
+    n := std.math.min(usize.from(frames), MAX_FRAMES) * sound_channels;
+    block := sound_block mut&[0..n];
+    if sound_render? => render: {
+        render*(sound_state, block);
+    } else {
+        std.mem.set(block, 0.0);
+    }
+    return block.ptr;
+};

@@ -1,0 +1,59 @@
+// The clipboard from the command line, through a window (the window
+// system's clipboard belongs to windows):
+//
+//     nox run examples/clipboard.nox -- copy "some text" 5    (keeps it 5 s)
+//     nox run examples/clipboard.nox -- paste
+//     nox run examples/clipboard.nox -- both "some text"      (copies, pastes)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    args := std.process.args();
+    if args.len < 2 {
+        eprintln("use: clipboard copy TEXT [SECONDS] | paste | both TEXT"&);
+        return 2;
+    }
+    win: media.Window = undefined;
+    switch media.Window.open(.{ .title = "clipboard"&, .size = [64, 64] }) {
+        .ok => w: do { win = w }
+        .err => e: do {
+            eprintln(f"no window: {e.describe()}");
+            return 1;
+        }
+    }
+    defer win mut&.close();
+    what := args[1]*;
+    if what.eq("copy"&) or what.eq("both"&) {
+        if args.len < 3 {
+            return 2;
+        }
+        _ = win mut&.set_clipboard(args[2]*).ok orelse return 1;
+    }
+    if what.eq("copy"&) {
+        // the text stays on the clipboard while the window is open
+        seconds := usize.parse(args[3]*, 10).ok orelse 5 if args.len >= 4 else 5;
+        events: [16]media.Event = undefined;
+        start := media.seconds();
+        while media.seconds() - start < f64.from(seconds) {
+            _ = win mut&.poll(events mut&[..]);
+            _ = std.Stream.blocking().sleep(10_000_000);
+        }
+        return 0;
+    }
+    switch win mut&.clipboard(a) {
+        .ok => text: do {
+            if text? => t: {
+                print(f"{t}");
+                return 0;
+            }
+            eprintln("(the clipboard holds no text)"&);
+            return 3;
+        }
+        .err => e: do {
+            eprintln(f"{e.describe()}");
+            return 1;
+        }
+    }
+};

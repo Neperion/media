@@ -1,0 +1,568 @@
+// CFF outlines: the 'CFF ' table of OpenType fonts (.otf), whose glyphs
+// are Type 2 charstrings, small programs drawing cubic curves, sharing
+// subroutines. Read: the INDEXes, the top and private DICTs (and the font
+// DICTs of CID-keyed fonts), every drawing operator, subroutines, flex.
+// Hints are skipped (glyphs are drawn without hinting); the old arithmetic
+// operators and `seac` accents are not read. CFF2 (variable fonts) isn't
+// either.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+TextError := types.TextError;
+Builder := types.Builder;
+
+export {
+    Cff,
+}
+
+// Reads past the end give 0: a damaged font draws wrong, never reads out of bounds.
+u16_at := proc(b: *[]u8, at: usize) -> u32 {
+    if at >= b.len or b.len - at < 2 { return 0 }
+    return u32.from(b[at]*) << 8 | u32.from(b[at + 1]*);
+};
+
+corrupt := proc(why: *str) -> TextError {
+    return .{ .corrupt = why };
+};
+
+// A CFF INDEX: `count` items; item i runs from base + offset(i) to
+// base + offset(i + 1), base being the byte before the first item.
+Index := struct {
+    count: u32 = 0,
+    off_size: usize = 0,
+    offsets: usize = 0,
+    base: usize = 0,
+    end: usize = 0,         // just past the index
+};
+
+read_index := proc(b: *[]u8, at: usize) -> Result(TextError, Index) {
+    if at + 2 > b.len { return .truncated }
+    count := u16_at(b, at);
+    if count == 0 { return Index{ .end = at + 2 } }
+    if at + 3 > b.len { return .truncated }
+    off_size := usize.from(b[at + 2]*);
+    if off_size < 1 or off_size > 4 { return corrupt("a CFF index's offset size is wrong"&) }
+    offsets := at + 3;
+    base := offsets + usize.from(count + 1) * off_size - 1;
+    if base + 1 > b.len { return .truncated }
+    index := Index{ .count = count, .off_size = off_size, .offsets = offsets, .base = base };
+    index.end = base + index.offset(b, count);
+    if index.end > b.len { return .truncated }
+    return index;
+};
+
+Index.offset := proc(self: Self, b: *[]u8, i: u32) -> usize {
+    at := self.offsets + usize.from(i) * self.off_size;
+    v: usize = 0;
+    for k: in 0..self.off_size { v = v << 8 | usize.from(b[at + k]*) }
+    return v;
+};
+
+// Where item `i` is: (start, end).
+Index.item := proc(self: Self, b: *[]u8, i: u32) -> Result(TextError, (usize, usize)) {
+    if i >= self.count { return corrupt("a CFF index has no such item"&) }
+    start := self.offset(b, i);
+    end := self.offset(b, i + 1);
+    if start < 1 or end < start or self.base + end > self.end { return corrupt("a CFF index's offsets are wrong"&) }
+    return (self.base + start, self.base + end);
+};
+
+// The number added to a subroutine's number in a charstring.
+Index.bias := proc(self: Self) -> i32 {
+    if self.count < 1240 { return 107 }
+    if self.count < 33900 { return 1131 }
+    return 32768;
+};
+
+// ---------------------------------------------------------------- DICTs
+
+MAX_OPERANDS := 48;
+
+// Calls `each(operator, operands)` for each entry of the DICT in
+// b[start..end]. Two-byte operators are 1200 + their second byte.
+read_dict := proc(b: *[]u8, start: usize, end: usize, each: proc(u32, *[]f64)) -> Result(TextError) {
+    if end > b.len or start > end { return .truncated }
+    operands: [MAX_OPERANDS]f64 = undefined;
+    n: usize = 0;
+    p := start;
+    while p < end {
+        b0 := u32.from(b[p]*);
+        if b0 <= 21 {
+            op := b0;
+            p += 1;
+            if b0 == 12 {
+                if p >= end { return .truncated }
+                op = 1200 + u32.from(b[p]*);
+                p += 1;
+            }
+            each(op, operands&[0..n]);
+            n = 0;
+            continue;
+        }
+        v: f64 = 0.0;
+        if b0 == 28 {
+            if p + 3 > end { return .truncated }
+            v = f64.from(i16.bitcast(u16.truncate(u16_at(b, p + 1))));
+            p += 3;
+        } else if b0 == 29 {
+            if p + 5 > end { return .truncated }
+            v = f64.from(i32.bitcast(u16_at(b, p + 1) << 16 | u16_at(b, p + 3)));
+            p += 5;
+        } else if b0 == 30 {
+            (value:, next:) = try read_real(b, p + 1, end);
+            v = value;
+            p = next;
+        } else if b0 >= 32 and b0 <= 246 {
+            v = f64.from(i32.from(b0) - 139);
+            p += 1;
+        } else if b0 >= 247 and b0 <= 254 {
+            if p + 2 > end { return .truncated }
+            w := i32.from((b0 - 247 if b0 <= 250 else b0 - 251) * 256 + u32.from(b[p + 1]*) + 108);
+            v = f64.from(w if b0 <= 250 else -w);
+            p += 2;
+        } else {
+            return corrupt("a CFF DICT holds a byte it shouldn't"&);
+        }
+        if n == MAX_OPERANDS { return corrupt("a CFF DICT entry has too many operands"&) }
+        operands[n] = v;
+        n += 1;
+    }
+    return .ok;
+};
+
+// A real number: decimal digits, a nibble each (a point, an exponent, a minus).
+read_real := proc(b: *[]u8, from: usize, end: usize) -> Result(TextError, (f64, usize)) {
+    mantissa: f64 = 0.0;
+    scale: f64 = 1.0;
+    point := false;
+    negative := false;
+    exponent: i32 = 0;
+    exp_sign: i32 = 0;      // 0: no exponent yet
+    p := from;
+    while true {
+        if p >= end { return .truncated }
+        byte := b[p]*;
+        p += 1;
+        for half: in 0..2 {
+            nib := byte >> 4 if half == 0 else byte & 15;
+            if nib == 15 {
+                v := mantissa / scale;
+                if negative { v = -v }
+                if exp_sign != 0 {
+                    k := exponent * exp_sign;
+                    while k > 0 { v *= 10.0; k -= 1 }
+                    while k < 0 { v /= 10.0; k += 1 }
+                }
+                return (v, p);
+            }
+            if nib <= 9 {
+                if exp_sign != 0 {
+                    if exponent < 1000 { exponent = exponent * 10 + i32.from(nib) }
+                } else {
+                    mantissa = mantissa * 10.0 + f64.from(nib);
+                    if point { scale *= 10.0 }
+                }
+            } else if nib == 10 {
+                point = true;
+            } else if nib == 11 {
+                exp_sign = 1;
+            } else if nib == 12 {
+                exp_sign = -1;
+            } else if nib == 14 {
+                negative = true;
+            }
+        }
+    }
+    return .truncated;
+};
+
+// ---------------------------------------------------------------- the table
+
+// A DICT's offset or size (0 when it can't be one).
+dict_offset := proc(v: f64) -> usize {
+    if !(v >= 0.0 and v < 2147483648.0) { return 0 }
+    return usize.from(i64.from(v));
+};
+
+// The parts of a 'CFF ' table a glyph's outline needs. Offsets are into
+// the font's bytes.
+Cff := struct {
+    charstrings: Index,
+    global: Index,                  // the global subroutines
+    local: Index,                   // the font's own (not CID-keyed)
+    fd_array: Index = .{ },         // CID-keyed: the font DICTs
+    fd_select: usize = 0,           // CID-keyed: which font DICT a glyph uses (0: not CID-keyed)
+    table: usize,                   // where the table starts
+    table_end: usize,
+};
+
+Cff.parse := proc(b: *[]u8, at: usize, len: usize) -> Result(TextError, Self) {
+    end := at + len;
+    if len < 4 or end > b.len { return .truncated }
+    if b[at]* != 1 { return .{ .unsupported = "CFF tables of a version other than 1 (CFF2) are not read"& } }
+    names := try read_index(b, at + usize.from(b[at + 2]*));
+    tops := try read_index(b, names.end);
+    strings := try read_index(b, tops.end);
+    global := try read_index(b, strings.end);
+    if tops.count < 1 { return corrupt("a CFF table without a top DICT"&) }
+    (top_start:, top_end:) = try tops.item(b, 0);
+    charstrings: usize = 0;
+    private_size: usize = 0;
+    private_at: usize = 0;
+    fd_array: usize = 0;
+    fd_select: usize = 0;
+    type2 := true;
+    try read_dict(b, top_start, top_end, proc(op: u32, v: *[]f64) {
+        if v.len == 0 { return }
+        if op == 17 { charstrings = dict_offset(v[0]*) }
+        if op == 18 and v.len >= 2 {
+            private_size = dict_offset(v[0]*);
+            private_at = dict_offset(v[1]*);
+        }
+        if op == 1236 { fd_array = dict_offset(v[0]*) }
+        if op == 1237 { fd_select = dict_offset(v[0]*) }
+        if op == 1206 and v[0]* != 2.0 { type2 = false }
+    });
+    if !type2 { return .{ .unsupported = "CFF fonts with Type 1 charstrings are not read"& } }
+    if charstrings == 0 { return corrupt("a CFF table without charstrings"&) }
+    cff := Self{
+        .charstrings = try read_index(b, at + charstrings),
+        .global = global,
+        .local = .{ },
+        .table = at,
+        .table_end = end,
+    };
+    if fd_select != 0 and fd_array != 0 {
+        cff.fd_array = try read_index(b, at + fd_array);
+        cff.fd_select = at + fd_select;
+    } else if private_at != 0 {
+        cff.local = try private_subrs(b, at, private_at, private_size);
+    }
+    return cff;
+};
+
+// The subroutines of the private DICT at `table + offset`.
+private_subrs := proc(b: *[]u8, table: usize, offset: usize, size: usize) -> Result(TextError, Index) {
+    start := table + offset;
+    subrs: usize = 0;
+    try read_dict(b, start, start + size, proc(op: u32, v: *[]f64) {
+        if op == 19 and v.len > 0 { subrs = dict_offset(v[0]*) }
+    });
+    if subrs == 0 { return Index{ } }
+    return read_index(b, start + subrs);
+};
+
+// The local subroutines glyph `glyph` uses.
+Cff.local_subrs := proc(this: *Self, b: *[]u8, glyph: u32) -> Result(TextError, Index) {
+    if this*.fd_select == 0 { return this*.local }
+    fd := try fd_of(b, this*.fd_select, this*.table_end, glyph);
+    (start:, end:) = try this*.fd_array.item(b, fd);
+    private_size: usize = 0;
+    private_at: usize = 0;
+    try read_dict(b, start, end, proc(op: u32, v: *[]f64) {
+        if op == 18 and v.len >= 2 {
+            private_size = dict_offset(v[0]*);
+            private_at = dict_offset(v[1]*);
+        }
+    });
+    if private_at == 0 { return Index{ } }
+    return private_subrs(b, this*.table, private_at, private_size);
+};
+
+// FDSelect, formats 0 (a byte a glyph) and 3 (ranges).
+fd_of := proc(b: *[]u8, at: usize, end: usize, glyph: u32) -> Result(TextError, u32) {
+    if at + 1 > end { return .truncated }
+    format := b[at]*;
+    if format == 0 {
+        if at + 1 + usize.from(glyph) >= end { return .truncated }
+        return u32.from(b[at + 1 + usize.from(glyph)]*);
+    }
+    if format == 3 {
+        if at + 3 > end { return .truncated }
+        ranges := usize.from(u16_at(b, at + 1));
+        if at + 3 + ranges * 3 + 2 > end { return .truncated }
+        for i: in 0..ranges {
+            r := at + 3 + i * 3;
+            first := u16_at(b, r);
+            next := u16_at(b, r + 3);       // the next range's first, or the sentinel
+            if glyph >= first and glyph < next { return u32.from(b[r + 2]*) }
+        }
+        return corrupt("a glyph no FDSelect range holds"&);
+    }
+    return .{ .unsupported = "an FDSelect format other than 0 and 3"& };
+};
+
+// Adds glyph `glyph`'s outline to `out`.
+Cff.outline := proc(this: *Self, b: *[]u8, glyph: u32, out: *mut Builder) -> Result(TextError) {
+    if glyph >= this*.charstrings.count { return corrupt("a glyph number past the font's last glyph"&) }
+    (start:, end:) = try this*.charstrings.item(b, glyph);
+    m := Machine{ .out = out, .b = b, .global = this*.global, .local = try this.local_subrs(b, glyph) };
+    _ = try m mut&.run(start, end, 0);
+    try m mut&.close();
+    return .ok;
+};
+
+// ---------------------------------------------------------------- charstrings
+
+MAX_STACK := 48;
+
+// What a Type 2 charstring runs on.
+Machine := struct {
+    out: *mut Builder,
+    b: *[]u8,
+    global: Index,
+    local: Index,
+    stack: [MAX_STACK]f32 = undefined,
+    n: usize = 0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    first: [2]f32 = [0.0, 0.0],     // where the open contour began
+    open: bool = false,
+    stems: u32 = 0,
+    width_seen: bool = false,       // the advance width that may lead the first operator
+};
+
+Machine.push := proc(this: *mut Self, v: f32) -> Result(TextError) {
+    if this*.n == MAX_STACK { return corrupt("a charstring's stack overflows"&) }
+    this*.stack[this*.n] = v;
+    this*.n += 1;
+    return .ok;
+};
+
+Machine.close := proc(this: *mut Self) -> Result(TextError) {
+    if this*.open {
+        if this*.x != this*.first[0] or this*.y != this*.first[1] {
+            try this*.out.add(.{ .line = this*.first });
+        }
+        this*.open = false;
+    }
+    return .ok;
+};
+
+Machine.move := proc(this: *mut Self, dx: f32, dy: f32) -> Result(TextError) {
+    try this.close();
+    this*.x += dx;
+    this*.y += dy;
+    this*.first = [this*.x, this*.y];
+    this*.open = true;
+    return this*.out.add(.{ .move = this*.first });
+};
+
+Machine.line := proc(this: *mut Self, dx: f32, dy: f32) -> Result(TextError) {
+    this*.x += dx;
+    this*.y += dy;
+    return this*.out.add(.{ .line = [this*.x, this*.y] });
+};
+
+// A curve, each point relative to the one before.
+Machine.curve := proc(this: *mut Self, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) -> Result(TextError) {
+    x1 := this*.x + dx1;
+    y1 := this*.y + dy1;
+    x2 := x1 + dx2;
+    y2 := y1 + dy2;
+    this*.x = x2 + dx3;
+    this*.y = y2 + dy3;
+    return this*.out.add(.{ .cubic = [x1, y1, x2, y2, this*.x, this*.y] });
+};
+
+// The operators that may start with the glyph's width drop it: `expected`
+// operands are theirs (for stems: even counts).
+Machine.skip_width := proc(this: *mut Self, odd: bool) -> usize {
+    if this*.width_seen { return 0 }
+    this*.width_seen = true;
+    return 1 if odd else 0;
+};
+
+// Runs the charstring in b[start..end]; true once it has ended (endchar).
+Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Result(TextError, bool) {
+    if depth > 10 { return corrupt("charstring subroutines nest too deep"&) }
+    b := this*.b;
+    s := this*.stack mut&;
+    p := start;
+    while p < end {
+        b0 := u32.from(b[p]*);
+        p += 1;
+        // numbers
+        if b0 >= 32 {
+            v: f32 = 0.0;
+            if b0 <= 246 {
+                v = f32.from(i32.from(b0) - 139);
+            } else if b0 <= 254 {
+                if p >= end { return .truncated }
+                w := i32.from((b0 - 247 if b0 <= 250 else b0 - 251) * 256 + u32.from(b[p]*) + 108);
+                v = f32.from(w if b0 <= 250 else -w);
+                p += 1;
+            } else {
+                if p + 4 > end { return .truncated }
+                fixed := i32.bitcast(u16_at(b, p) << 16 | u16_at(b, p + 2));
+                v = f32.from(fixed) / 65536.0;
+                p += 4;
+            }
+            try this.push(v);
+            continue;
+        }
+        if b0 == 28 {
+            if p + 2 > end { return .truncated }
+            try this.push(f32.from(i16.bitcast(u16.truncate(u16_at(b, p)))));
+            p += 2;
+            continue;
+        }
+        n := this*.n;
+        i: usize = 0;
+        switch b0 {
+            1, 3, 18, 23 do {          // hstem, vstem, hstemhm, vstemhm
+                i = this.skip_width(n % 2 == 1);
+                this*.stems += u32.from((n - i) / 2);
+            }
+            19, 20 do {                // hintmask, cntrmask: (vstems first, then) the mask
+                i = this.skip_width(n % 2 == 1);
+                this*.stems += u32.from((n - i) / 2);
+                p += usize.from((this*.stems + 7) / 8);
+            }
+            21 do {                    // rmoveto
+                i = this.skip_width(n > 2);
+                if n - i < 2 { return corrupt("rmoveto without its operands"&) }
+                try this.move(s[i]*, s[i + 1]*);
+            }
+            22 do {                    // hmoveto
+                i = this.skip_width(n > 1);
+                if n - i < 1 { return corrupt("hmoveto without its operand"&) }
+                try this.move(s[i]*, 0.0);
+            }
+            4 do {                     // vmoveto
+                i = this.skip_width(n > 1);
+                if n - i < 1 { return corrupt("vmoveto without its operand"&) }
+                try this.move(0.0, s[i]*);
+            }
+            5 do {                     // rlineto
+                while i + 1 < n {
+                    try this.line(s[i]*, s[i + 1]*);
+                    i += 2;
+                }
+            }
+            6, 7 do {                  // hlineto, vlineto: alternating
+                horizontal := b0 == 6;
+                while i < n {
+                    if horizontal { try this.line(s[i]*, 0.0) } else { try this.line(0.0, s[i]*) }
+                    horizontal = !horizontal;
+                    i += 1;
+                }
+            }
+            8 do {                     // rrcurveto
+                while i + 5 < n {
+                    try this.curve(s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, s[i + 4]*, s[i + 5]*);
+                    i += 6;
+                }
+            }
+            24 do {                    // rcurveline
+                while i + 8 <= n {
+                    try this.curve(s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, s[i + 4]*, s[i + 5]*);
+                    i += 6;
+                }
+                if i + 2 <= n { try this.line(s[i]*, s[i + 1]*) }
+            }
+            25 do {                    // rlinecurve
+                while i + 8 <= n {
+                    try this.line(s[i]*, s[i + 1]*);
+                    i += 2;
+                }
+                if i + 6 <= n { try this.curve(s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, s[i + 4]*, s[i + 5]*) }
+            }
+            26, 27 do {                // vvcurveto, hhcurveto
+                f: f32 = 0.0;
+                if n % 2 == 1 {
+                    f = s[0]*;
+                    i = 1;
+                }
+                while i + 3 < n {
+                    if b0 == 27 {
+                        try this.curve(s[i]*, f, s[i + 1]*, s[i + 2]*, s[i + 3]*, 0.0);
+                    } else {
+                        try this.curve(f, s[i]*, s[i + 1]*, s[i + 2]*, 0.0, s[i + 3]*);
+                    }
+                    f = 0.0;
+                    i += 4;
+                }
+            }
+            30, 31 do {                // vhcurveto, hvcurveto: alternating
+                horizontal := b0 == 31;
+                while i + 3 < n {
+                    last: f32 = s[i + 4]* if n - i == 5 else 0.0;
+                    if horizontal {
+                        try this.curve(s[i]*, 0.0, s[i + 1]*, s[i + 2]*, last, s[i + 3]*);
+                    } else {
+                        try this.curve(0.0, s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, last);
+                    }
+                    horizontal = !horizontal;
+                    i += 4;
+                }
+            }
+            10, 29 do {                // callsubr, callgsubr
+                if n < 1 { return corrupt("a subroutine call without its number"&) }
+                subrs := this*.local if b0 == 10 else this*.global;
+                k := i32.from(s[n - 1]*) + subrs.bias();
+                this*.n = n - 1;
+                if k < 0 { return corrupt("a subroutine number below 0"&) }
+                (from:, to:) = try subrs.item(b, u32.from(k));
+                if try this.run(from, to, depth + 1) { return true }
+                continue;       // the stack is the subroutine's now
+            }
+            11 do {                    // return
+                return false;
+            }
+            14 do {                    // endchar
+                i = this.skip_width(n == 1 or n == 5);
+                if n - i >= 4 { return .{ .unsupported = "accented glyphs made by endchar (seac)"& } }
+                try this.close();
+                this*.n = 0;
+                return true;
+            }
+            12 do {                    // two-byte operators: the flexes
+                if p >= end { return .truncated }
+                b1 := b[p]*;
+                p += 1;
+                switch b1 {
+                    35 do {            // flex
+                        if n < 13 { return corrupt("flex without its operands"&) }
+                        try this.curve(s[0]*, s[1]*, s[2]*, s[3]*, s[4]*, s[5]*);
+                        try this.curve(s[6]*, s[7]*, s[8]*, s[9]*, s[10]*, s[11]*);
+                    }
+                    34 do {            // hflex
+                        if n < 7 { return corrupt("hflex without its operands"&) }
+                        try this.curve(s[0]*, 0.0, s[1]*, s[2]*, s[3]*, 0.0);
+                        try this.curve(s[4]*, 0.0, s[5]*, -s[2]*, s[6]*, 0.0);
+                    }
+                    36 do {            // hflex1
+                        if n < 9 { return corrupt("hflex1 without its operands"&) }
+                        try this.curve(s[0]*, s[1]*, s[2]*, s[3]*, s[4]*, 0.0);
+                        try this.curve(s[5]*, 0.0, s[6]*, s[7]*, s[8]*, -(s[1]* + s[3]* + s[7]*));
+                    }
+                    37 do {            // flex1
+                        if n < 11 { return corrupt("flex1 without its operands"&) }
+                        dx := s[0]* + s[2]* + s[4]* + s[6]* + s[8]*;
+                        dy := s[1]* + s[3]* + s[5]* + s[7]* + s[9]*;
+                        try this.curve(s[0]*, s[1]*, s[2]*, s[3]*, s[4]*, s[5]*);
+                        if absf(dx) > absf(dy) {
+                            try this.curve(s[6]*, s[7]*, s[8]*, s[9]*, s[10]*, -dy);
+                        } else {
+                            try this.curve(s[6]*, s[7]*, s[8]*, s[9]*, -dx, s[10]*);
+                        }
+                    }
+                    else {
+                        return .{ .unsupported = "a charstring operator of the old arithmetic kind"& };
+                    }
+                }
+            }
+            else {
+                return corrupt("a charstring holds an unknown operator"&);
+            }
+        }
+        this*.n = 0;
+    }
+    return false;
+};
+
+absf := proc(v: f32) -> f32 {
+    return -v if v < 0.0 else v;
+};

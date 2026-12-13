@@ -1,0 +1,80 @@
+// What the parts of media.text share: errors, outlines, bitmaps.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    TextError,
+    PathCmd,
+    Outline,
+    Bitmap,
+    Builder,
+}
+
+TextError := union {
+    unknown_format:,
+    truncated:,
+    corrupt: *str,
+    unsupported: *str,
+    atlas_full:,
+    out_of_memory:,
+};
+
+TextError.describe := proc(self: Self) -> *str {
+    switch self {
+        .unknown_format do { return "not a font format this library knows"& }
+        .truncated do { return "the font's file ends too soon"& }
+        .corrupt => why: do { return why }
+        .unsupported => why: do { return why }
+        .atlas_full do { return "the glyph atlas is full"& }
+        .out_of_memory do { return "out of memory"& }
+    }
+};
+
+// A step of a glyph's outline, in font units, y up.
+PathCmd := union {
+    move: [2]f32,           // starts a contour here
+    line: [2]f32,           // a straight line to here
+    quad: [4]f32,           // a quadratic curve: control x, y, then end x, y
+    cubic: [6]f32,          // a cubic curve: two controls, then the end
+};
+
+// A glyph's shape: closed contours, in font units, y up, and its bounds.
+Outline := struct {
+    cmds: *mut []PathCmd,
+    x_min: f32,
+    y_min: f32,
+    x_max: f32,
+    y_max: f32,
+};
+
+Outline.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.cmds.len > 0 { a.free(this*.cmds) }
+    this* = undefined;
+};
+
+// Coverage of a glyph drawn at some size: 0 (empty) to 255 (covered), rows
+// from the top. Its top left pixel sits at (pen x + left, baseline + top),
+// y down: `top` is negative for what rises above the baseline.
+Bitmap := struct {
+    width: u32,
+    height: u32,
+    left: i32,
+    top: i32,
+    pixels: *mut []u8,
+};
+
+Bitmap.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.pixels.len > 0 { a.free(this*.pixels) }
+    this* = undefined;
+};
+
+// Collects an outline's steps (for the font readers).
+Builder := struct {
+    a: Allocator,
+    cmds: List(PathCmd) = .{ },
+};
+
+Builder.add := proc(this: *mut Self, c: PathCmd) -> Result(TextError) {
+    if this*.cmds mut&.append(this*.a, c) == .err { return .out_of_memory }
+    return .ok;
+};

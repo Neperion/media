@@ -1,0 +1,992 @@
+// The window on X11, through xcb: libxcb is the X protocol's own C
+// library, on every Linux and BSD desktop (Wayland desktops run X11
+// programs through XWayland). Declared here by hand, so no header and no
+// -dev package is needed, and linked by name (`extern "xcb"`).
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("types.nox");
+pads := import("pads.nox");
+evdev := import("evdev.nox");
+keymap := import("keymap.nox");
+
+export {
+    Window,
+}
+
+Event := types.Event;
+Key := types.Key;
+Mods := types.Mods;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+
+// ---- the part of xcb used here
+
+Connection := struct.opaque;
+Cookie := struct.ordered { sequence: c.uint };
+
+Setup := struct.ordered {
+    status: u8,
+    pad0: u8,
+    protocol_major_version: u16,
+    protocol_minor_version: u16,
+    length: u16,
+    release_number: u32,
+    resource_id_base: u32,
+    resource_id_mask: u32,
+    motion_buffer_size: u32,
+    vendor_len: u16,
+    maximum_request_length: u16,
+    roots_len: u8,
+    pixmap_formats_len: u8,
+    image_byte_order: u8,
+    bitmap_format_bit_order: u8,
+    bitmap_format_scanline_unit: u8,
+    bitmap_format_scanline_pad: u8,
+    min_keycode: u8,
+    max_keycode: u8,
+    pad1: [4]u8,
+};
+
+Screen := struct.ordered {
+    root: u32,
+    default_colormap: u32,
+    white_pixel: u32,
+    black_pixel: u32,
+    current_input_masks: u32,
+    width_in_pixels: u16,
+    height_in_pixels: u16,
+    width_in_millimeters: u16,
+    height_in_millimeters: u16,
+    min_installed_maps: u16,
+    max_installed_maps: u16,
+    root_visual: u32,
+    backing_stores: u8,
+    save_unders: u8,
+    root_depth: u8,
+    allowed_depths_len: u8,
+};
+
+ScreenIterator := struct.ordered { data: ?*mut Screen, rem: c.int, index: c.int };
+
+// Every event is 32 bytes; its kind is the first byte (without bit 7,
+// set when another client sent it).
+GenericEvent := struct.ordered { response_type: u8, pad0: u8, sequence: u16, pad: [7]u32, full_sequence: u32 };
+
+// Key, button and motion events share this layout.
+InputEvent := struct.ordered {
+    response_type: u8,
+    detail: u8,             // the key code or the button
+    sequence: u16,
+    time: u32,
+    root: u32,
+    event: u32,
+    child: u32,
+    root_x: i16,
+    root_y: i16,
+    event_x: i16,
+    event_y: i16,
+    state: u16,
+    same_screen: u8,
+    pad0: u8,
+};
+
+FocusEvent := struct.ordered { response_type: u8, detail: u8, sequence: u16, event: u32, mode: u8, pad0: [3]u8 };
+
+ConfigureEvent := struct.ordered {
+    response_type: u8,
+    pad0: u8,
+    sequence: u16,
+    event: u32,
+    window: u32,
+    above_sibling: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border_width: u16,
+    override_redirect: u8,
+    pad1: u8,
+};
+
+ClientMessage := struct.ordered { response_type: u8, format: u8, sequence: u16, window: u32, kind: u32, data: [5]u32 };
+
+AtomReply := struct.ordered { response_type: u8, pad0: u8, sequence: u16, length: u32, atom: u32 };
+
+KeyboardMapping := struct.ordered { response_type: u8, keysyms_per_keycode: u8, sequence: u16, length: u32, pad0: [24]u8 };
+
+SelectionRequest := struct.ordered { response_type: u8, pad0: u8, sequence: u16, time: u32, owner: u32, requestor: u32, selection: u32, target: u32, property: u32 };
+
+SelectionNotify := struct.ordered { response_type: u8, pad0: u8, sequence: u16, time: u32, requestor: u32, selection: u32, target: u32, property: u32, pad1: [8]u8 };
+
+SelectionClear := struct.ordered { response_type: u8, pad0: u8, sequence: u16, time: u32, owner: u32, selection: u32 };
+
+PropertyNotify := struct.ordered { response_type: u8, pad0: u8, sequence: u16, window: u32, atom: u32, time: u32, state: u8, pad1: [3]u8 };
+
+PropertyReply := struct.ordered { response_type: u8, format: u8, sequence: u16, length: u32, kind: u32, bytes_after: u32, value_len: u32, pad0: [12]u8 };
+
+extern free: proc(p: ?[*mut]u8);
+extern "xcb" xcb_connect: proc(display: ?[*]u8, screen: ?*mut c.int) -> *mut Connection;
+extern "xcb" xcb_connection_has_error: proc(conn: *mut Connection) -> c.int;
+extern "xcb" xcb_disconnect: proc(conn: *mut Connection);
+extern "xcb" xcb_get_setup: proc(conn: *mut Connection) -> *Setup;
+extern "xcb" xcb_setup_roots_iterator: proc(setup: *Setup) -> ScreenIterator;
+extern "xcb" xcb_screen_next: proc(it: *mut ScreenIterator);
+extern "xcb" xcb_generate_id: proc(conn: *mut Connection) -> u32;
+extern "xcb" xcb_flush: proc(conn: *mut Connection) -> c.int;
+extern "xcb" xcb_get_maximum_request_length: proc(conn: *mut Connection) -> u32;
+extern "xcb" xcb_poll_for_event: proc(conn: *mut Connection) -> ?*mut GenericEvent;
+extern "xcb" xcb_poll_for_queued_event: proc(conn: *mut Connection) -> ?*mut GenericEvent;
+extern "xcb" xcb_wait_for_event: proc(conn: *mut Connection) -> ?*mut GenericEvent;
+extern "xcb" xcb_get_file_descriptor: proc(conn: *mut Connection) -> c.int;
+extern "xcb" xcb_discard_reply: proc(conn: *mut Connection, sequence: c.uint);
+extern "xcb" xcb_create_window: proc(conn: *mut Connection, depth: u8, wid: u32, parent: u32, x: i16, y: i16, width: u16, height: u16, border_width: u16, class: u16, visual: u32, value_mask: u32, values: [*]u32) -> Cookie;
+extern "xcb" xcb_configure_window: proc(conn: *mut Connection, window: u32, value_mask: u16, values: [*]u32) -> Cookie;
+extern "xcb" xcb_change_window_attributes: proc(conn: *mut Connection, window: u32, value_mask: u32, values: [*]u32) -> Cookie;
+extern "xcb" xcb_map_window: proc(conn: *mut Connection, window: u32) -> Cookie;
+extern "xcb" xcb_destroy_window: proc(conn: *mut Connection, window: u32) -> Cookie;
+extern "xcb" xcb_intern_atom: proc(conn: *mut Connection, only_if_exists: u8, name_len: u16, name: [*]u8) -> Cookie;
+extern "xcb" xcb_intern_atom_reply: proc(conn: *mut Connection, cookie: Cookie, err: ?*mut ?[*mut]u8) -> ?*mut AtomReply;
+extern "xcb" xcb_change_property: proc(conn: *mut Connection, mode: u8, window: u32, property: u32, kind: u32, format: u8, data_len: u32, data: [*]u8) -> Cookie;
+extern "xcb" xcb_send_event: proc(conn: *mut Connection, propagate: u8, destination: u32, event_mask: u32, event: [*]u8) -> Cookie;
+extern "xcb" xcb_warp_pointer: proc(conn: *mut Connection, src_window: u32, dst_window: u32, src_x: i16, src_y: i16, src_width: u16, src_height: u16, dst_x: i16, dst_y: i16) -> Cookie;
+extern "xcb" xcb_grab_pointer: proc(conn: *mut Connection, owner_events: u8, grab_window: u32, event_mask: u16, pointer_mode: u8, keyboard_mode: u8, confine_to: u32, cursor: u32, time: u32) -> Cookie;
+extern "xcb" xcb_ungrab_pointer: proc(conn: *mut Connection, time: u32) -> Cookie;
+extern "xcb" xcb_create_pixmap: proc(conn: *mut Connection, depth: u8, pid: u32, drawable: u32, width: u16, height: u16) -> Cookie;
+extern "xcb" xcb_free_pixmap: proc(conn: *mut Connection, pixmap: u32) -> Cookie;
+extern "xcb" xcb_create_cursor: proc(conn: *mut Connection, cid: u32, source: u32, mask: u32, fore_red: u16, fore_green: u16, fore_blue: u16, back_red: u16, back_green: u16, back_blue: u16, x: u16, y: u16) -> Cookie;
+extern "xcb" xcb_create_gc: proc(conn: *mut Connection, cid: u32, drawable: u32, value_mask: u32, values: ?[*]u32) -> Cookie;
+extern "xcb" xcb_put_image: proc(conn: *mut Connection, format: u8, drawable: u32, gc: u32, width: u16, height: u16, dst_x: i16, dst_y: i16, left_pad: u8, depth: u8, data_len: u32, data: [*]u8) -> Cookie;
+extern "xcb" xcb_get_keyboard_mapping: proc(conn: *mut Connection, first_keycode: u8, count: u8) -> Cookie;
+extern "xcb" xcb_get_keyboard_mapping_reply: proc(conn: *mut Connection, cookie: Cookie, err: ?*mut ?[*mut]u8) -> ?*mut KeyboardMapping;
+extern "xcb" xcb_get_keyboard_mapping_keysyms: proc(reply: *KeyboardMapping) -> [*]u32;
+extern "xcb" xcb_set_selection_owner: proc(conn: *mut Connection, owner: u32, selection: u32, time: u32) -> Cookie;
+extern "xcb" xcb_convert_selection: proc(conn: *mut Connection, requestor: u32, selection: u32, target: u32, property: u32, time: u32) -> Cookie;
+extern "xcb" xcb_get_property: proc(conn: *mut Connection, delete: u8, window: u32, property: u32, kind: u32, long_offset: u32, long_length: u32) -> Cookie;
+extern "xcb" xcb_get_property_reply: proc(conn: *mut Connection, cookie: Cookie, err: ?*mut ?[*mut]u8) -> ?*mut PropertyReply;
+extern "xcb" xcb_get_property_value: proc(reply: *PropertyReply) -> [*]u8;
+
+KEY_PRESS: u8 = 2;
+KEY_RELEASE: u8 = 3;
+BUTTON_PRESS: u8 = 4;
+BUTTON_RELEASE: u8 = 5;
+MOTION_NOTIFY: u8 = 6;
+LEAVE_NOTIFY: u8 = 8;
+FOCUS_IN: u8 = 9;
+FOCUS_OUT: u8 = 10;
+CONFIGURE_NOTIFY: u8 = 22;
+PROPERTY_NOTIFY: u8 = 28;
+SELECTION_CLEAR: u8 = 29;
+SELECTION_REQUEST: u8 = 30;
+SELECTION_NOTIFY: u8 = 31;
+CLIENT_MESSAGE: u8 = 33;
+MAPPING_NOTIFY: u8 = 34;
+
+EVENT_MASK: u32 = 1 | 2 | 4 | 8 | 32 | 64 | 32768 | 131072 | 2097152 | 4194304;     // keys, buttons, leaving, motion, exposure, structure, focus, properties
+POINTER_EVENTS: u16 = 4 | 8 | 64;                                       // what a pointer grab reports
+CW_BACK_PIXEL: u32 = 2;
+CW_EVENT_MASK: u32 = 2048;
+CW_CURSOR: u32 = 16384;
+ATOM_ATOM: u32 = 4;
+ATOM_STRING: u32 = 31;
+ATOM_RESOURCE_MANAGER: u32 = 23;
+PROPERTY_CHANGE_MASK: u32 = 4194304;
+ATOM_WM_NAME: u32 = 39;
+ATOM_WM_NORMAL_HINTS: u32 = 40;
+ATOM_WM_SIZE_HINTS: u32 = 41;
+ATOM_WM_CLASS: u32 = 67;
+
+// ---- the window
+
+Atoms := struct {
+    protocols: u32,
+    delete_window: u32,
+    net_wm_name: u32,
+    utf8_string: u32,
+    net_wm_state: u32,
+    net_wm_state_fullscreen: u32,
+    clipboard: u32,
+    targets: u32,
+    incr: u32,
+    paste: u32,                     // the property a paste comes in
+};
+
+Window := struct {
+    conn: *mut Connection,
+    screen: *mut Screen,
+    id: u32,
+    gc: u32 = 0,
+    blank_cursor: u32 = 0,
+    atoms: Atoms,
+    area: [2]u32,           // the drawable area's size
+    captured: bool = false,
+    focused: bool = true,
+    pointer: [2]f32 = [0.0, 0.0],
+    pointer_known: bool = false,
+    mods: Mods = Mods{ .shift = false, .ctrl = false, .alt = false, .super = false, .caps_lock = false, ._5 = 0 },
+    pending: ?*mut GenericEvent = null,
+    held: [256]bool = [false].repeat(256),       // by Key, to let them go when the focus goes
+    releasing: bool = false,         // read ahead, to tell a held key's repeats
+    keysyms: ?*mut KeyboardMapping = null,
+    min_keycode: u8,
+    max_keycode: u8,
+    copied: ?*mut []u8 = null,      // the clipboard's text while it is ours
+    stash: [64]?*mut GenericEvent = [null].repeat(64),     // events that came while waiting for a paste
+    stash_first: usize = 0,
+    stash_count: usize = 0,
+    dpi_scale: f32 = 1.0,           // Xft.dpi / 96
+    scaled: bool,                   // keeps its size in normal pixels (WindowOptions.scaled)
+    resizable: bool,
+    is_fullscreen: bool = false,    // as the window manager says (_NET_WM_STATE)
+    pads: pads.Pads = .{ },
+    evdev: evdev.Evdev = .{ },
+};
+
+intern := proc(conn: *mut Connection, name: *str) -> u32 {
+    cookie := xcb_intern_atom(conn, 0, u16.from(name.len), name.ptr);
+    reply := xcb_intern_atom_reply(conn, cookie, null)? orelse return 0;
+    defer free(([*mut]u8).from(reply));
+    return reply*.atom;
+};
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    conn := xcb_connect(null, null);
+    if xcb_connection_has_error(conn) != 0 {
+        xcb_disconnect(conn);
+        return .{ .no_display = "can't connect to the X server (is DISPLAY set?)"& };
+    }
+    setup := xcb_get_setup(conn);
+    screen: *mut Screen = undefined;
+    if xcb_setup_roots_iterator(setup).data? => s: {
+        screen = s;
+    } else {
+        xcb_disconnect(conn);
+        return .{ .no_display = "the X server has no screen"& };
+    }
+    id := xcb_generate_id(conn);
+    values := [screen*.black_pixel, EVENT_MASK];
+    // the screen's scale: Xft.dpi in the root window's resources, which
+    // desktops change while programs run
+    root_mask := [PROPERTY_CHANGE_MASK];
+    _ = xcb_change_window_attributes(conn, screen*.root, CW_EVENT_MASK, root_mask[&]);
+    dpi_scale := read_scale(conn, screen*.root);
+    width := scaled_size(options.size[0], dpi_scale if options.scaled else 1.0);
+    height := scaled_size(options.size[1], dpi_scale if options.scaled else 1.0);
+    _ = xcb_create_window(conn, 0, id, screen*.root, 0, 0, u16.from(width), u16.from(height), 0, 1, screen*.root_visual, CW_BACK_PIXEL | CW_EVENT_MASK, values[&]);
+    this := Self{
+        .conn = conn,
+        .screen = screen,
+        .id = id,
+        .atoms = .{
+            .protocols = intern(conn, "WM_PROTOCOLS"&),
+            .delete_window = intern(conn, "WM_DELETE_WINDOW"&),
+            .net_wm_name = intern(conn, "_NET_WM_NAME"&),
+            .utf8_string = intern(conn, "UTF8_STRING"&),
+            .net_wm_state = intern(conn, "_NET_WM_STATE"&),
+            .net_wm_state_fullscreen = intern(conn, "_NET_WM_STATE_FULLSCREEN"&),
+            .clipboard = intern(conn, "CLIPBOARD"&),
+            .targets = intern(conn, "TARGETS"&),
+            .incr = intern(conn, "INCR"&),
+            .paste = intern(conn, "NOX_MEDIA_PASTE"&),
+        },
+        .area = [width, height],
+        .min_keycode = setup*.min_keycode,
+        .max_keycode = setup*.max_keycode,
+        .dpi_scale = dpi_scale,
+        .scaled = options.scaled,
+        .resizable = options.resizable,
+    };
+    // the close button asks instead of killing the connection
+    delete := this.atoms.delete_window;
+    _ = xcb_change_property(conn, 0, id, this.atoms.protocols, ATOM_ATOM, 32, 1, ([*]u8).from(delete&));
+    _ = xcb_change_property(conn, 0, id, ATOM_WM_CLASS, ATOM_STRING, 8, 8, "nox\x00Nox\x00"&.ptr);
+    if !options.resizable {
+        fixed_size(conn, id, [width, height]);
+    }
+    this&.set_title(options.title);
+    this mut&.load_keymap();
+    _ = xcb_map_window(conn, id);
+    if options.fullscreen {
+        this&.fullscreen(true);
+    }
+    _ = xcb_flush(conn);
+    return this;
+};
+
+Window.close := proc(this: *mut Self) {
+    if this*.captured {
+        this.capture(false);
+    }
+    if this*.pending? => e: {
+        free(([*mut]u8).from(e));
+    }
+    if this*.keysyms? => k: {
+        free(([*mut]u8).from(k));
+    }
+    if this*.copied? => text: {
+        std.heap.allocator.free(text);
+    }
+    while this*.stash_count > 0 {
+        free(([*mut]u8).from(this.unstash()));
+    }
+    this*.evdev mut&.close_all();
+    _ = xcb_destroy_window(this*.conn, this*.id);
+    xcb_disconnect(this*.conn);
+    this* = undefined;
+};
+
+Window.set_title := proc(this: *Self, title: *str) {
+    _ = xcb_change_property(this*.conn, 0, this*.id, this*.atoms.net_wm_name, this*.atoms.utf8_string, 8, u32.from(title.len), title.ptr);
+    _ = xcb_change_property(this*.conn, 0, this*.id, ATOM_WM_NAME, this*.atoms.utf8_string, 8, u32.from(title.len), title.ptr);
+    _ = xcb_flush(this*.conn);
+};
+
+// The size of the drawable area, in pixels.
+Window.size := proc(this: *Self) -> [2]u32 {
+    return this*.area;
+};
+
+// How many of the window's pixels a normal (96 dpi) pixel takes: Xft.dpi
+// / 96, the setting desktops scale by, else 1. A `.scale` event says when
+// it changes.
+Window.scale := proc(this: *Self) -> f32 {
+    return this*.dpi_scale;
+};
+
+// WM_SIZE_HINTS (flags: min and max size; 4 unused; min; max; ...): a
+// window the user can't resize.
+fixed_size := proc(conn: *mut Connection, id: u32, size: [2]u32) {
+    hints: [18]u32 = [0].repeat(18);
+    hints[0] = 16 | 32;
+    hints[5] = size[0];
+    hints[6] = size[1];
+    hints[7] = size[0];
+    hints[8] = size[1];
+    _ = xcb_change_property(conn, 0, id, ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS, 32, 18, ([*]u8).from(hints[&]));
+};
+
+// `n` normal pixels in pixels at `scale`.
+scaled_size := proc(n: u32, scale: f32) -> u32 {
+    return std.math.max(u32.from(f32.from(n) * scale + 0.5), 1);
+};
+
+// After a change of scale, a `scaled` window keeps its size in normal
+// pixels (the `.resized` comes when the X server has done it).
+Window.rescale := proc(this: *mut Self, old: f32, new: f32) {
+    if !this*.scaled or this*.is_fullscreen {
+        return;
+    }
+    size := [
+        std.math.max(u32.from(f32.from(this*.area[0]) / old * new + 0.5), 1),
+        std.math.max(u32.from(f32.from(this*.area[1]) / old * new + 0.5), 1),
+    ];
+    if !this*.resizable {
+        fixed_size(this*.conn, this*.id, size);
+    }
+    _ = xcb_configure_window(this*.conn, this*.id, 4 | 8, size[&]);
+    _ = xcb_flush(this*.conn);
+};
+
+// Whether the window manager shows the window fullscreen: _NET_WM_STATE
+// holds _NET_WM_STATE_FULLSCREEN.
+Window.read_fullscreen := proc(this: *Self) -> bool {
+    cookie := xcb_get_property(this*.conn, 0, this*.id, this*.atoms.net_wm_state, ATOM_ATOM, 0, 64);
+    reply := xcb_get_property_reply(this*.conn, cookie, null)? orelse return false;
+    defer free(([*mut]u8).from(reply));
+    count := usize.from(reply*.value_len);
+    if reply*.format != 32 {
+        return false;
+    }
+    atoms := ([*]u32).from(xcb_get_property_value(reply));
+    for i: in 0..count {
+        if atoms[i]* == this*.atoms.net_wm_state_fullscreen {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Xft.dpi / 96 from the RESOURCE_MANAGER property, 1 without it.
+read_scale := proc(conn: *mut Connection, root: u32) -> f32 {
+    cookie := xcb_get_property(conn, 0, root, ATOM_RESOURCE_MANAGER, ATOM_STRING, 0, 0x10_0000);
+    reply := xcb_get_property_reply(conn, cookie, null)? orelse return 1.0;
+    defer free(([*mut]u8).from(reply));
+    dpi := xft_dpi(xcb_get_property_value(reply)[0..usize.from(reply*.value_len)]);
+    if dpi < 24.0 or dpi > 960.0 {
+        return 1.0;
+    }
+    return f32.from(dpi / 96.0);
+};
+
+// The value of the `Xft.dpi:` line in X resources, 0 without one.
+xft_dpi := proc(resources: *[]u8) -> f64 {
+    name := "Xft.dpi:"&;
+    at: usize = 0;
+    while at < resources.len {
+        end := at;
+        while end < resources.len and resources[end]* != '\n' { end += 1 }
+        line := resources[at..end];
+        if line.starts_with(name) {
+            from := name.len;
+            while from < line.len and (line[from]* == ' ' or line[from]* == '\t') { from += 1 }
+            to := line.len;
+            while to > from and (line[to - 1]* == ' ' or line[to - 1]* == '\t' or line[to - 1]* == '\r') { to -= 1 }
+            return f64.parse(line[from..to]).ok orelse 0.0;
+        }
+        at = end + 1;
+    }
+    return 0.0;
+};
+
+// Fills the whole screen (or stops).
+Window.fullscreen := proc(this: *Self, on: bool) {
+    // _NET_WM_STATE: a ClientMessage to the root window, as the window
+    // manager's spec asks (format 32: action, property, property, source)
+    message := ClientMessage{
+        .response_type = CLIENT_MESSAGE,
+        .format = 32,
+        .sequence = 0,
+        .window = this*.id,
+        .kind = this*.atoms.net_wm_state,
+        .data = [1 if on else 0, this*.atoms.net_wm_state_fullscreen, 0, 1, 0],
+    };
+    _ = xcb_send_event(this*.conn, 0, this*.screen*.root, 0x80000 | 0x100000, ([*]u8).from(message&));
+    _ = xcb_flush(this*.conn);
+};
+
+// Hides the pointer and keeps it in the window, reporting only how far
+// it moves (`.motion`'s `dx`, `dy`): for looking around in a game.
+Window.capture := proc(this: *mut Self, on: bool) {
+    conn := this*.conn;
+    if on == this*.captured {
+        return;
+    }
+    if on {
+        if this*.blank_cursor == 0 {
+            pixmap := xcb_generate_id(conn);
+            _ = xcb_create_pixmap(conn, 1, pixmap, this*.id, 1, 1);
+            cursor := xcb_generate_id(conn);
+            _ = xcb_create_cursor(conn, cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0);
+            _ = xcb_free_pixmap(conn, pixmap);
+            this*.blank_cursor = cursor;
+        }
+        values := [this*.blank_cursor];
+        _ = xcb_change_window_attributes(conn, this*.id, CW_CURSOR, values[&]);
+        cookie := xcb_grab_pointer(conn, 1, this*.id, POINTER_EVENTS, 1, 1, this*.id, 0, 0);
+        xcb_discard_reply(conn, cookie.sequence);
+        this*.captured = true;
+        this.recenter();
+    } else {
+        values := [u32.from(0)];
+        _ = xcb_change_window_attributes(conn, this*.id, CW_CURSOR, values[&]);
+        _ = xcb_ungrab_pointer(conn, 0);
+        this*.captured = false;
+    }
+    _ = xcb_flush(conn);
+};
+
+Window.center := proc(this: *Self) -> [2]i16 {
+    return [i16.from(this*.area[0] / 2), i16.from(this*.area[1] / 2)];
+};
+
+Window.recenter := proc(this: *mut Self) {
+    at := this.center();
+    _ = xcb_warp_pointer(this*.conn, 0, this*.id, 0, 0, 0, 0, at[0], at[1]);
+    this*.pointer = [f32.from(at[0]), f32.from(at[1])];
+    this*.pointer_known = true;
+};
+
+// What a GPU library needs to draw in the window.
+Window.handle := proc(this: *Self) -> WindowHandle {
+    return .{ .xcb = .{ .connection = ([*mut]u8).from(this*.conn), .window = this*.id } };
+};
+
+// Shows a picture made on the processor: `pixels` holds `width` x
+// `height` colours, rows from the top, each 0xRRGGBB (the top byte is
+// ignored). It goes at the window's top left corner.
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
+    conn := this*.conn;
+    if this*.gc == 0 {
+        this*.gc = xcb_generate_id(conn);
+        _ = xcb_create_gc(conn, this*.gc, this*.id, 0, null);
+    }
+    // a request is at most this many bytes: send bands of rows
+    limit := usize.from(xcb_get_maximum_request_length(conn)) * 4 - 64;
+    row_bytes := usize.from(width) * 4;
+    if row_bytes == 0 or height == 0 {
+        return;
+    }
+    rows_per := std.math.max(limit / row_bytes, 1);
+    y: usize = 0;
+    while y < usize.from(height) {
+        n := std.math.min(rows_per, usize.from(height) - y);
+        start := y * usize.from(width);
+        data := ([*]u8).from(pixels[start..].ptr);
+        _ = xcb_put_image(conn, 2, this*.id, this*.gc, u16.from(width), u16.from(n), 0, i16.from(y), 0, this*.screen*.root_depth, u32.from(n * row_bytes), data);
+        y += n;
+    }
+    _ = xcb_flush(conn);
+};
+
+Window.load_keymap := proc(this: *mut Self) {
+    if this*.keysyms? => old: {
+        free(([*mut]u8).from(old));
+        this*.keysyms = null;
+    }
+    count := this*.max_keycode - this*.min_keycode + 1;
+    cookie := xcb_get_keyboard_mapping(this*.conn, this*.min_keycode, count);
+    this*.keysyms = xcb_get_keyboard_mapping_reply(this*.conn, cookie, null);
+};
+
+// The character a key types with these modifiers, if any.
+Window.character := proc(this: *Self, code: u8, shift: bool, caps: bool) -> ?u32 {
+    map := this*.keysyms? orelse return null;
+    if code < this*.min_keycode or code > this*.max_keycode {
+        return null;
+    }
+    per := usize.from(map*.keysyms_per_keycode);
+    if per == 0 {
+        return null;
+    }
+    syms := xcb_get_keyboard_mapping_keysyms(map);
+    at := usize.from(code - this*.min_keycode) * per;
+    plain := syms[at]*;
+    shifted := syms[at + 1]* if per > 1 else 0;
+    if shifted == 0 {
+        shifted = plain;
+    }
+    letter := (plain >= 'a' and plain <= 'z') or (plain >= 0xe0 and plain <= 0xfe and plain != 0xf7);
+    upper := shift != (caps and letter);
+    return keymap.keysym_char(shifted if upper else plain);
+};
+
+mods_of := proc(state: u16) -> Mods {
+    return Mods{
+        .shift = state & 1 != 0,
+        .caps_lock = state & 2 != 0,
+        .ctrl = state & 4 != 0,
+        .alt = state & 8 != 0,
+        .super = state & 64 != 0,
+        ._5 = 0,
+    };
+};
+
+// The next event from the server: one read ahead first, then what has
+// arrived, without waiting (or waiting for one, with `wait`).
+Window.next_raw := proc(this: *mut Self, wait: bool) -> ?*mut GenericEvent {
+    if this*.pending? => e: {
+        this*.pending = null;
+        return e;
+    }
+    if this*.stash_count > 0 {
+        return this.unstash();
+    }
+    if !wait {
+        return xcb_poll_for_event(this*.conn);
+    }
+    // waiting: for the X server, and for the gamepads too
+    while true {
+        if xcb_poll_for_event(this*.conn)? => e: {
+            return e;
+        }
+        if xcb_connection_has_error(this*.conn) != 0 {
+            return null;
+        }
+        fds: [1 + 1 + evdev.MAX_DEVICES]evdev.PollFd = undefined;
+        fds[0] = .{ .fd = xcb_get_file_descriptor(this*.conn), .events = evdev.POLLIN, .revents = 0 };
+        count := this*.evdev&.fds(fds mut&[..], 1);
+        _ = evdev.poll(fds mut&[0..].ptr, c.ulong.from(count), -1);
+        this*.evdev mut&.update(this*.pads mut&);
+        if this*.pads.queued > 0 {
+            return null;            // gamepad events: gather ends with them
+        }
+    }
+    return null;
+};
+
+// Takes the events that came since the last call, as many as `events`
+// holds (the rest wait for the next call), and returns them.
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, false);
+};
+
+// Like `poll`, but waits until at least one event comes.
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, true);
+};
+
+Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
+    n: usize = 0;
+    _ = xcb_flush(this*.conn);
+    while n < events.len {
+        if this*.releasing {
+            // the keys held when the focus went: up, before anything else
+            for down: in this*.held mut&, code: in 0.. {
+                if down* and n < events.len {
+                    down* = false;
+                    events[n]* = .{ .key = .{ .key = Key.from(u16.from(code)), .down = false, .repeat = false, .mods = this*.mods } };
+                    n += 1;
+                }
+            }
+            if n == events.len {
+                break;
+            }
+            this*.releasing = false;
+            events[n]* = .{ .focus = false };
+            n += 1;
+            continue;
+        }
+        raw := this.next_raw(wait and n == 0)? orelse break;
+        if this.translate(raw)? => e: {
+            events[n]* = e;
+            n += 1;
+            // a key's character follows it (when there is room for both)
+            switch e {
+                .key => k: do {
+                    if k.down and !k.mods.ctrl and !k.mods.alt and n < events.len {
+                        code := (*InputEvent).from(raw)*.detail;
+                        if this.character(code, k.mods.shift, k.mods.caps_lock)? => ch: {
+                            events[n]* = .{ .text = ch };
+                            n += 1;
+                        }
+                    }
+                }
+                else { }
+            }
+        }
+        free(([*mut]u8).from(raw));
+    }
+    _ = xcb_flush(this*.conn);
+    this*.pads mut&.focus(this*.focused);
+    this*.evdev mut&.update(this*.pads mut&);
+    n = this*.pads mut&.take(events, n);
+    return events[0..n];
+};
+
+// The gamepads plugged in, as the events so far said.
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    return this*.pads&.gamepads();
+};
+
+// Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small
+// one, from 0 to 1, for `duration` seconds. False when it can't.
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    return this*.evdev mut&.rumble(pad, low, high, duration);
+};
+
+// What one X event means here, if anything.
+Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
+    kind := raw*.response_type & 0x7f;
+    if kind == KEY_PRESS or kind == KEY_RELEASE {
+        e := (*InputEvent).from(raw)*;
+        this*.mods = mods_of(e.state);
+        key := keymap.from_x11(e.detail);
+        down := kind == KEY_PRESS;
+        repeat := false;
+        if !down {
+            // a held key repeats as a release and a press at the same time:
+            // read ahead to tell
+            if xcb_poll_for_queued_event(this*.conn)? => next: {
+                n := (*InputEvent).from(next)*;
+                if next*.response_type & 0x7f == KEY_PRESS and n.detail == e.detail and n.time == e.time {
+                    free(([*mut]u8).from(next));
+                    down = true;
+                    repeat = true;
+                } else {
+                    this*.pending = next;
+                }
+            }
+        }
+        code := usize.from(Key.tag_of(key));
+        if code < 256 { this*.held[code] = down }
+        // the modifiers after this key, not before it
+        mods := this*.mods;
+        switch key {
+            .left_shift, .right_shift do { mods.shift = down }
+            .left_ctrl, .right_ctrl do { mods.ctrl = down }
+            .left_alt, .right_alt do { mods.alt = down }
+            .left_super, .right_super do { mods.super = down }
+            else { }
+        }
+        return Event{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = mods } };
+    }
+    if kind == BUTTON_PRESS or kind == BUTTON_RELEASE {
+        e := (*InputEvent).from(raw)*;
+        this*.mods = mods_of(e.state);
+        down := kind == BUTTON_PRESS;
+        x := f32.from(e.event_x);
+        y := f32.from(e.event_y);
+        switch e.detail {
+            4, 5, 6, 7 do {
+                // the wheel: a press per notch (and its release, ignored)
+                if !down {
+                    return null;
+                }
+                step: f32 = 1.0 if e.detail == 4 or e.detail == 7 else -1.0;
+                if e.detail < 6 {
+                    return Event{ .wheel = .{ .dx = 0.0, .dy = step } };
+                }
+                return Event{ .wheel = .{ .dx = step, .dy = 0.0 } };
+            }
+            1, 2, 3 do {
+                return Event{ .button = .{ .button = types.Button.from(e.detail), .down = down, .x = x, .y = y } };
+            }
+            8, 9 do {
+                return Event{ .button = .{ .button = types.Button.from(e.detail - 4), .down = down, .x = x, .y = y } };
+            }
+            else { return null }
+        }
+    }
+    if kind == LEAVE_NOTIFY {
+        if !this*.captured {
+            this*.pointer_known = false;    // where it comes back in moves it by 0
+        }
+        return null;
+    }
+    if kind == MOTION_NOTIFY {
+        e := (*InputEvent).from(raw)*;
+        x := f32.from(e.event_x);
+        y := f32.from(e.event_y);
+        dx := x - this*.pointer[0] if this*.pointer_known else 0.0;
+        dy := y - this*.pointer[1] if this*.pointer_known else 0.0;
+        this*.pointer = [x, y];
+        this*.pointer_known = true;
+        if this*.captured {
+            at := this.center();
+            if e.event_x == at[0] and e.event_y == at[1] {
+                return null;        // our own warp back to the middle
+            }
+            this.recenter();
+        }
+        if dx == 0.0 and dy == 0.0 and this*.captured {
+            return null;
+        }
+        return Event{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy } };
+    }
+    if kind == FOCUS_IN or kind == FOCUS_OUT {
+        e := (*FocusEvent).from(raw)*;
+        if e.mode == 1 or e.mode == 2 {
+            return null;            // a grab starting or ending, not a change of focus
+        }
+        on := kind == FOCUS_IN;
+        if on == this*.focused {
+            return null;
+        }
+        this*.focused = on;
+        if !on {
+            if this*.captured {
+                this.capture(false);
+            }
+            this*.releasing = true;         // gather says it, after letting the keys go
+            return null;
+        }
+        return Event{ .focus = on };
+    }
+    if kind == CONFIGURE_NOTIFY {
+        e := (*ConfigureEvent).from(raw)*;
+        size := [u32.from(e.width), u32.from(e.height)];
+        if size[0] == this*.area[0] and size[1] == this*.area[1] {
+            return null;
+        }
+        this*.area = size;
+        return Event{ .resized = size };
+    }
+    if kind == CLIENT_MESSAGE {
+        e := (*ClientMessage).from(raw)*;
+        if e.kind == this*.atoms.protocols and e.data[0] == this*.atoms.delete_window {
+            return .quit;
+        }
+        return null;
+    }
+    if kind == MAPPING_NOTIFY {
+        this.load_keymap();
+        return null;
+    }
+    if kind == SELECTION_REQUEST {
+        this.answer((*SelectionRequest).from(raw)*);
+        return null;
+    }
+    if kind == PROPERTY_NOTIFY {
+        e := (*PropertyNotify).from(raw)*;
+        if e.window == this*.screen*.root and e.atom == ATOM_RESOURCE_MANAGER {
+            scale := read_scale(this*.conn, e.window);
+            if scale != this*.dpi_scale {
+                old := this*.dpi_scale;
+                this*.dpi_scale = scale;
+                this.rescale(old, scale);
+                return Event{ .scale = scale };
+            }
+        }
+        if e.window == this*.id and e.atom == this*.atoms.net_wm_state {
+            this*.is_fullscreen = this.read_fullscreen();
+        }
+        return null;
+    }
+    if kind == SELECTION_CLEAR {
+        e := (*SelectionClear).from(raw)*;
+        if e.selection == this*.atoms.clipboard {
+            if this*.copied? => text: {
+                std.heap.allocator.free(text);
+            }
+            this*.copied = null;
+        }
+        return null;
+    }
+    return null;
+};
+
+// ---- the clipboard (X's CLIPBOARD selection, as text)
+
+// Puts `text` (UTF-8) on the clipboard: the window keeps a copy and gives
+// it to the programs that paste, while the clipboard is its.
+Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError) {
+    a := std.heap.allocator;
+    copy := a.alloc(u8, text.len).ok orelse return .out_of_memory;
+    std.mem.copy(copy, text);
+    if this*.copied? => old: {
+        a.free(old);
+    }
+    this*.copied = copy;
+    _ = xcb_set_selection_owner(this*.conn, this*.id, this*.atoms.clipboard, 0);
+    _ = xcb_flush(this*.conn);
+    return .ok;
+};
+
+// The clipboard's text (UTF-8, allocated with `a`), null if it holds none.
+// Another program's comes through the X server: this waits for it, a
+// second at most.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut []u8) {
+    if this*.copied? => text: {
+        copy := a.alloc(u8, text.len).ok orelse return .out_of_memory;
+        std.mem.copy(copy, text);
+        return copy;
+    }
+    _ = xcb_convert_selection(this*.conn, this*.id, this*.atoms.clipboard, this*.atoms.utf8_string, this*.atoms.paste, 0);
+    _ = xcb_flush(this*.conn);
+    e := this.await_event(SELECTION_NOTIFY, 1000)? orelse return null;
+    notify := (*SelectionNotify).from(e)*;
+    free(([*mut]u8).from(e));
+    if notify.property == 0 {
+        return null;                        // nothing there as text
+    }
+    first := this.take_property()? orelse return null;
+    defer free(([*mut]u8).from(first));
+    if first*.kind != this*.atoms.incr {
+        value := xcb_get_property_value(first)[0..usize.from(first*.value_len)];
+        copy := a.alloc(u8, value.len).ok orelse return .out_of_memory;
+        std.mem.copy(copy, value);
+        return copy;
+    }
+    // a large text: in pieces, each when its property changes (INCR)
+    out := std.List(u8){ };
+    while true {
+        _ = this.await_event(PROPERTY_NOTIFY, 1000)? orelse break;
+        piece := this.take_property()? orelse break;
+        value := xcb_get_property_value(piece)[0..usize.from(piece*.value_len)];
+        done := value.len == 0;
+        added := out mut&.extend(a, value);
+        free(([*mut]u8).from(piece));
+        if done {
+            // (exactly its length, for whoever frees it)
+            switch out mut&.to_owned_slice(a) {
+                .ok => text: do { return text }
+                .err do {
+                    out mut&.drop(a);
+                    return .out_of_memory;
+                }
+            }
+        }
+        switch added {
+            .ok do { }
+            .err do {
+                out mut&.drop(a);
+                return .out_of_memory;
+            }
+        }
+    }
+    out mut&.drop(a);
+    return null;
+};
+
+// Reads the paste property and deletes it (which asks for the next piece
+// of an INCR transfer).
+Window.take_property := proc(this: *mut Self) -> ?*mut PropertyReply {
+    cookie := xcb_get_property(this*.conn, 1, this*.id, this*.atoms.paste, 0, 0, 0x1fff_ffff);
+    return xcb_get_property_reply(this*.conn, cookie, null);
+};
+
+// Waits up to `ms` milliseconds for an event of `kind` about the paste
+// (a SelectionNotify, or a PropertyNotify of the paste property's new
+// value); keeps the others for `poll`, and answers other programs' pastes
+// meanwhile.
+Window.await_event := proc(this: *mut Self, kind: u8, ms: u32) -> ?*mut GenericEvent {
+    waited: u32 = 0;
+    while waited < ms {
+        if xcb_poll_for_event(this*.conn)? => raw: {
+            if this.sort(raw, kind) {
+                return raw;
+            }
+        } else {
+            _ = std.Stream.blocking().sleep(1_000_000);
+            waited += 1;
+        }
+    }
+    return null;
+};
+
+// While waiting: whether `raw` is the awaited event; else it is answered,
+// kept for `poll`, or dropped.
+Window.sort := proc(this: *mut Self, raw: *mut GenericEvent, kind: u8) -> bool {
+    k := raw*.response_type & 0x7f;
+    if k == kind and kind == SELECTION_NOTIFY and (*SelectionNotify).from(raw)*.selection == this*.atoms.clipboard {
+        return true;
+    }
+    if k == kind and kind == PROPERTY_NOTIFY {
+        p := (*PropertyNotify).from(raw)*;
+        if p.atom == this*.atoms.paste and p.state == 0 {
+            return true;
+        }
+    }
+    if k == SELECTION_REQUEST {
+        this.answer((*SelectionRequest).from(raw)*);
+        free(([*mut]u8).from(raw));
+        return false;
+    }
+    resources := k == PROPERTY_NOTIFY and (*PropertyNotify).from(raw)*.atom == ATOM_RESOURCE_MANAGER;
+    if (k == PROPERTY_NOTIFY and !resources) or this*.stash_count == this*.stash.len {
+        free(([*mut]u8).from(raw));         // (nothing poll needs, or no room)
+        return false;
+    }
+    this*.stash[(this*.stash_first + this*.stash_count) % this*.stash.len] = raw;
+    this*.stash_count += 1;
+    return false;
+};
+
+Window.unstash := proc(this: *mut Self) -> *mut GenericEvent {
+    e := this*.stash[this*.stash_first]? orelse std.panic("media: the event stash is empty");
+    this*.stash[this*.stash_first] = null;
+    this*.stash_first = (this*.stash_first + 1) % this*.stash.len;
+    this*.stash_count -= 1;
+    return e;
+};
+
+// Another program pastes: our text into its property, as it asks.
+Window.answer := proc(this: *mut Self, e: SelectionRequest) {
+    property := e.property if e.property != 0 else e.target;
+    done := false;
+    if this*.copied? => text: and e.selection == this*.atoms.clipboard {
+        if e.target == this*.atoms.targets {
+            list := [this*.atoms.targets, this*.atoms.utf8_string, ATOM_STRING];
+            _ = xcb_change_property(this*.conn, 0, e.requestor, property, ATOM_ATOM, 32, 3, ([*]u8).from(list[&]));
+            done = true;
+        } else if (e.target == this*.atoms.utf8_string or e.target == ATOM_STRING) and text.len < usize.from(xcb_get_maximum_request_length(this*.conn)) * 4 - 64 {
+            _ = xcb_change_property(this*.conn, 0, e.requestor, property, e.target, 8, u32.truncate(text.len), text.ptr);
+            done = true;
+        }
+    }
+    notify := SelectionNotify{ .response_type = SELECTION_NOTIFY, .pad0 = 0, .sequence = 0, .time = e.time, .requestor = e.requestor, .selection = e.selection, .target = e.target, .property = property if done else 0, .pad1 = [0].repeat(8) };
+    _ = xcb_send_event(this*.conn, 0, e.requestor, 0, ([*]u8).from(notify&));
+    _ = xcb_flush(this*.conn);
+};

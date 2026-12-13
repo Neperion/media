@@ -1,0 +1,137 @@
+// Pieces the testers' pictures share: cards, the title's badge, status
+// pills, meters, a message in an empty place.
+std := import("std.nox");
+using std.prelude;
+ui := import("../../../nox-ui/ui.nox");
+canvas := import("canvas.nox");
+shell := import("shell.nox");
+
+export {
+    Icon,
+    card,
+    icon_badge,
+    pill,
+    meter,
+    message,
+    maxf,
+    minf,
+}
+
+Canvas := canvas.Canvas;
+Color := canvas.Color;
+rgb := canvas.rgb;
+rgba := canvas.rgba;
+L := shell.LOOK;
+
+maxf := proc(a: f32, b: f32) -> f32 { return a if a > b else b };
+minf := proc(a: f32, b: f32) -> f32 { return a if a < b else b };
+
+// A box drawn as a card: the testers' panels.
+card := proc(b: ui.Box) -> ui.Box {
+    c := b;
+    c.fill = rgb(0x181c25);
+    c.radius = 14.0;
+    c.border = 1.0;
+    c.border_color = L.card_edge;
+    c.direction = .column;
+    return c;
+};
+
+Icon := union { gamepad:, keyboard:, mouse:, window:, sound: };
+
+// The tester's badge: a rounded square in the accent colour, its picture in white.
+icon_badge := proc(c: *Canvas, x: f32, y: f32, size: f32, icon: Icon) {
+    c.shadow(x, y + 4.0, size, size, size * 0.28, 10.0, rgba(0x2a5cff40));
+    c.rect_fade(x, y, size, size, size * 0.28, rgb(0x82abff), rgb(0x4f7df0));
+    c.frame(x, y, size, size, size * 0.28, 1.0, rgba(0xffffff30));
+    k := size / 48.0;
+    i := c.view(x, y, k);
+    w := rgb(0xffffff);
+    switch icon {
+        .gamepad do {
+            i&.shape(8.0, 14.0, 40.0, 36.0, proc(px: f32, py: f32) -> f32 {
+                core := canvas.sd_box(px, py, 24.0, 22.0, 13.0, 7.0, 6.0);
+                l := canvas.sd_segment(px, py, 15.0, 24.0, 12.0, 32.0) - 4.0;
+                r := canvas.sd_segment(px, py, 33.0, 24.0, 36.0, 32.0) - 4.0;
+                return canvas.smin(core, minf(l, r), 3.0);
+            }, w);
+            blue := rgb(0x5f8df4);
+            i&.rect(15.0, 20.5, 6.0, 2.0, 0.5, blue);
+            i&.rect(17.0, 18.5, 2.0, 6.0, 0.5, blue);
+            i&.circle(30.0, 20.0, 1.6, blue);
+            i&.circle(33.0, 23.0, 1.6, blue);
+        }
+        .keyboard do {
+            i&.rect(8.0, 15.0, 32.0, 19.0, 4.0, w);
+            blue := rgb(0x5f8df4);
+            for row: in 0..2 {
+                for col: in 0..5 {
+                    i&.rect(11.5 + f32.from(col) * 5.4, 18.5 + f32.from(row) * 5.0, 3.2, 3.0, 0.8, blue);
+                }
+            }
+            i&.rect(16.0, 28.5, 16.0, 2.6, 1.0, blue);
+        }
+        .mouse do {
+            i&.rect(15.0, 9.0, 18.0, 30.0, 9.0, w);
+            blue := rgb(0x5f8df4);
+            i&.line(24.0, 10.0, 24.0, 20.0, 1.4, blue);
+            i&.line(15.5, 20.0, 32.5, 20.0, 1.4, blue);
+            i&.rect(22.6, 13.0, 2.8, 5.0, 1.4, blue);
+        }
+        .window do {
+            i&.rect(8.0, 11.0, 32.0, 26.0, 4.0, w);
+            blue := rgb(0x5f8df4);
+            i&.rect(11.0, 18.0, 26.0, 16.0, 2.0, blue);
+            for k2: in 0..3 { i&.circle(12.5 + f32.from(k2) * 3.6, 14.5, 1.1, blue) }
+        }
+        .sound do {
+            i&.shape(9.0, 13.0, 26.0, 35.0, proc(px: f32, py: f32) -> f32 {
+                box := canvas.sd_box(px, py, 13.0, 24.0, 4.0, 5.0, 1.0);
+                cone := canvas.sd_triangle(px, py, 13.0, 24.0, 24.0, 13.0, 24.0, 35.0);
+                return minf(box, cone);
+            }, w);
+            i&.arc(26.0, 24.0, 6.0, -0.9, 0.9, 2.4, w);
+            i&.arc(26.0, 24.0, 12.0, -0.9, 0.9, 2.4, w);
+        }
+    }
+};
+
+// A status pill whose right end is at x: a dot of `color` and the text.
+// `flash` (0 to 1) makes it glow (just connected).
+pill := proc(c: *Canvas, right: f32, cy: f32, text: *str, color: Color, flash: f32) {
+    w := c.measure(12.5, .bold, text) + 34.0;
+    h: f32 = 28.0;
+    x := right - w;
+    if flash > 0.0 { c.shadow(x, cy - h / 2.0, w, h, h / 2.0, 14.0, color.fade(flash * 0.5)) }
+    c.rect(x, cy - h / 2.0, w, h, h / 2.0, color.fade(0.12));
+    c.frame(x, cy - h / 2.0, w, h, h / 2.0, 1.0, color.fade(0.35));
+    c.glow(x + 15.0, cy, 3.5, 3.0, color.fade(0.6));
+    c.circle(x + 15.0, cy, 3.5, color);
+    c.label(x + 25.0, cy, 12.5, .bold, color.mix(rgb(0xffffff), 0.35), .left, text*);
+};
+
+// A labelled bar `w` wide at (x, y), filled to `v` (0 to 1), its share at the end.
+meter := proc(c: *Canvas, x: f32, y: f32, w: f32, name: *str, v: f32) {
+    c.label(x, y + 12.0, 12.5, .regular, L.dim, .left, name*);
+    bx := x + 52.0;
+    bw := w - 52.0 - 46.0;
+    c.rect(bx, y + 6.0, bw, 12.0, 6.0, L.well);
+    if v > 0.0 {
+        fw := maxf(bw * canvas.clamp01(v), 12.0);
+        c.shadow(bx, y + 6.0, fw, 12.0, 6.0, 8.0, L.accent.fade(0.35 * v));
+        c.rect_fade(bx, y + 6.0, fw, 12.0, 6.0, rgb(0x8db3ff), L.accent);
+    }
+    pct := u32.from(canvas.clamp01(v) * 100.0 + 0.5);
+    c.label(x + w, y + 12.0, 12.5, .bold, L.text if v > 0.0 else L.faint, .right, f"{pct}%");
+};
+
+// A note in the middle of an empty picture.
+message := proc(c: *Canvas, cx: f32, cy: f32, title: *str, body: *str) {
+    w := maxf(c.measure(20.0, .bold, title), c.measure(14.0, .regular, body)) + 56.0;
+    h: f32 = 92.0;
+    c.shadow(cx - w / 2.0, cy - h / 2.0 + 8.0, w, h, 18.0, 24.0, rgba(0x00000080));
+    c.rect(cx - w / 2.0, cy - h / 2.0, w, h, 18.0, rgba(0x1d222ef2));
+    c.frame(cx - w / 2.0, cy - h / 2.0, w, h, 18.0, 1.0, L.card_edge);
+    c.label(cx, cy - 13.0, 20.0, .bold, L.text, .center, title*);
+    c.label(cx, cy + 17.0, 14.0, .regular, L.dim, .center, body*);
+};

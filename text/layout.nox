@@ -1,0 +1,83 @@
+// Lines of text with one font at one size: how wide, where they break.
+// Simple layout: one glyph per character, kerning from the kern table, no
+// shaping (ligatures, Arabic, Indic scripts come later).
+std := import("std.nox");
+using std.prelude;
+truetype := import("truetype.nox");
+
+Font := truetype.Font;
+
+export {
+    Metrics,
+    metrics,
+    width,
+    break_lines,
+    next_char,
+}
+
+// A line's vertical measures at a size, in pixels.
+Metrics := struct {
+    ascent: f32,            // above the baseline
+    descent: f32,           // below it
+    line_height: f32,       // from a baseline to the next
+};
+
+metrics := proc(font: *Font, px: f32) -> Metrics {
+    k := font.scale(px);
+    return .{
+        .ascent = font*.ascent * k,
+        .descent = font*.descent * k,
+        .line_height = (font*.ascent + font*.descent + font*.line_gap) * k,
+    };
+};
+
+// The code point at byte `i` and its length (U+FFFD and 1 for a bad byte).
+next_char := proc(text: *[]u8, i: usize) -> (u32, usize) {
+    if std.unicode.utf8_decode(text[i..]).ok => d: {
+        return (d.code_point, d.len);
+    }
+    return (0xfffd, 1);
+};
+
+// How far the pen goes over `text`, in pixels.
+width := proc(font: *Font, px: f32, text: *[]u8) -> f32 {
+    total: f32 = 0.0;
+    prev: u32 = 0;
+    i: usize = 0;
+    while i < text.len {
+        (code:, n:) = next_char(text, i);
+        i += n;
+        g := font.glyph_index(code);
+        if prev != 0 { total += font.kerning(prev, g) }
+        total += font.advance(g);
+        prev = g;
+    }
+    return total * font.scale(px);
+};
+
+// Breaks `text` into lines no wider than `max` pixels, at spaces and at
+// '\n': calls `line(start, end)` with each line's bytes (the space it broke
+// at left out). A word wider than `max` is a line of its own.
+break_lines := proc(font: *Font, px: f32, text: *[]u8, max: f32, line: proc(usize, usize)) {
+    start: usize = 0;
+    while true {
+        fit := start;
+        found := false;
+        i := start;
+        while i <= text.len {
+            if i == text.len or text[i]* == ' ' or text[i]* == '\n' {
+                if !found or width(font, px, text[start..i]) <= max {
+                    fit = i;
+                    found = true;
+                } else {
+                    break;
+                }
+                if i == text.len or text[i]* == '\n' { break }
+            }
+            i += 1;
+        }
+        line(start, fit);
+        if fit >= text.len { return }
+        start = fit + 1;
+    }
+};

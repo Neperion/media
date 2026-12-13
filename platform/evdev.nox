@@ -1,0 +1,471 @@
+// Gamepads on Linux through evdev (/dev/input/event*), as the kernel's
+// drivers report them (xpad, hid-playstation, hid-nintendo, ...): no
+// library in between. Plugging in and out comes from inotify on
+// /dev/input. Reading the devices needs the rights systemd gives the
+// person at the seat (uaccess); a device it can't open is skipped.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("types.nox");
+pads := import("pads.nox");
+
+export {
+    Evdev,
+    Device,
+    PollFd,
+    poll,
+    POLLIN,
+    MAX_DEVICES,
+    button_of,
+    number_of,
+    path_of,
+}
+
+PadId := types.PadId;
+
+extern open: proc(path: [*]u8, flags: c.int, ..) -> c.int;
+extern close: proc(fd: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern ioctl: proc(fd: c.int, request: c.ulong, ..) -> c.int;
+extern inotify_init1: proc(flags: c.int) -> c.int;
+extern inotify_add_watch: proc(fd: c.int, path: [*]u8, mask: u32) -> c.int;
+extern poll: proc(fds: [*mut]PollFd, count: c.ulong, timeout: c.int) -> c.int;
+extern __errno_location: proc() -> *mut c.int;
+
+PollFd := struct.ordered {
+    fd: c.int,
+    events: i16,
+    revents: i16,
+};
+
+O_RDONLY := 0;
+O_RDWR := 2;
+O_NONBLOCK := 2048;
+O_CLOEXEC := 524288;
+POLLIN: i16 = 1;
+EAGAIN := 11;
+EINTR := 4;
+IN_CREATE: u32 = 256;
+IN_ATTRIB: u32 = 4;
+IN_DELETE: u32 = 512;
+IN_MOVED_TO: u32 = 128;
+
+// The ioctls (_IOR('E', ...), as linux/input.h makes them).
+EVIOCGNAME: c.ulong = 0x80404506;          // 64 bytes
+EVIOCGID: c.ulong = 0x80084502;
+EVIOCGBIT_EV: c.ulong = 0x80044520;        // 4 bytes: the kinds of events
+EVIOCGBIT_KEY: c.ulong = 0x80604521;       // 96 bytes: keys and buttons
+EVIOCGBIT_ABS: c.ulong = 0x80084523;       // 8 bytes: absolute axes
+EVIOCGKEY: c.ulong = 0x80604518;           // 96 bytes: what is held
+EVIOCGABS_0: c.ulong = 0x80184540;         // + the axis: its input_absinfo
+EVIOCSFF: c.ulong = 0x40304580;            // struct ff_effect (48 bytes)
+
+EV_SYN: u16 = 0;
+EV_KEY: u16 = 1;
+EV_ABS: u16 = 3;
+EV_FF: u16 = 21;
+SYN_DROPPED: u16 = 3;
+FF_RUMBLE: u16 = 80;
+
+// struct input_event (64-bit Linux)
+InputEvent := struct.ordered {
+    seconds: i64,
+    microseconds: i64,
+    kind: u16,
+    code: u16,
+    value: i32,
+};
+
+// struct input_absinfo
+AbsInfo := struct.ordered {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+};
+
+// struct ff_effect, for FF_RUMBLE
+Effect := struct.ordered {
+    kind: u16,
+    id: i16,
+    direction: u16,
+    trigger_button: u16,
+    trigger_interval: u16,
+    length: u16,            // milliseconds
+    delay: u16,
+    pad0: u16,
+    strong: u16,
+    weak: u16,
+    rest: [28]u8,
+};
+
+// What an absolute axis is to the pad.
+NONE: u8 = 0xff;
+HAT_X: u8 = 0x10;
+HAT_Y: u8 = 0x11;
+
+MAX_DEVICES := 8;
+
+Device := struct {
+    fd: c.int = -1,
+    number: u32 = 0,                // /dev/input/event<number>
+    id: PadId = 0,
+    positional: bool = false,       // BTN_NORTH is the top button (hid-playstation, hid-nintendo)
+    role: [64]u8 = [NONE].repeat(64),      // by ABS_ code
+    low: [64]i32 = [0].repeat(64),
+    high: [64]i32 = [0].repeat(64),
+    rumbles: bool = false,
+    effect: i16 = -1,
+};
+
+Evdev := struct {
+    devices: [MAX_DEVICES]Device = [Device{ }].repeat(MAX_DEVICES),
+    count: usize = 0,
+    watch: c.int = -1,              // inotify on /dev/input
+    started: bool = false,
+};
+
+has := proc(bits: *[]u8, n: usize) -> bool {
+    return n / 8 < bits.len and (bits[n / 8]* >> u3.truncate(n % 8)) & 1 != 0;
+};
+
+// "/dev/input/event<n>" with its 0.
+path_of := proc(n: u32, out: *mut [32]u8) -> [*]u8 {
+    prefix := "/dev/input/event"&;
+    for b: in prefix, i: in 0.. {
+        out[i]* = b*;
+    }
+    digits: [10]u8 = undefined;
+    count: usize = 0;
+    v := n;
+    while true {
+        digits[count] = '0' + u8.truncate(v % 10);
+        count += 1;
+        v /= 10;
+        if v == 0 { break }
+    }
+    at := prefix.len;
+    while count > 0 {
+        count -= 1;
+        out[at]* = digits[count];
+        at += 1;
+    }
+    out[at]* = 0;
+    return out[0..].ptr;
+};
+
+// The number in "event<n>", null for other names.
+number_of := proc(name: *[]u8) -> ?u32 {
+    prefix := "event"&;
+    if name.len <= prefix.len or !name.starts_with(prefix) {
+        return null;
+    }
+    n: u32 = 0;
+    for b: in name[prefix.len..] {
+        if b* == 0 { break }
+        if b* < '0' or b* > '9' { return null }
+        n = n * 10 + u32.from(b* - '0');
+    }
+    return n;
+};
+
+// The PadButton of a key code, null for others.
+button_of := proc(code: u16, positional: bool) -> ?usize {
+    switch code {
+        0x130 do { return 0 }                       // BTN_SOUTH (A)
+        0x131 do { return 1 }                       // BTN_EAST (B)
+        0x133 do { return 3 if positional else 2 }  // BTN_NORTH, xpad's X
+        0x134 do { return 2 if positional else 3 }  // BTN_WEST, xpad's Y
+        0x136 do { return 9 }                       // BTN_TL
+        0x137 do { return 10 }                      // BTN_TR
+        0x13a do { return 4 }                       // BTN_SELECT
+        0x13b do { return 6 }                       // BTN_START
+        0x13c do { return 5 }                       // BTN_MODE
+        0x13d do { return 7 }                       // BTN_THUMBL
+        0x13e do { return 8 }                       // BTN_THUMBR
+        0x220 do { return 11 }                      // BTN_DPAD_UP
+        0x221 do { return 12 }
+        0x222 do { return 13 }
+        0x223 do { return 14 }
+        0x0a7 do { return 15 }                      // KEY_RECORD: xpad's share
+        else { return null }
+    }
+};
+
+ioctl_bytes := proc(fd: c.int, request: c.ulong, out: *mut []u8) -> bool {
+    return ioctl(fd, request, out.ptr) >= 0;
+};
+
+// Opens /dev/input/event<n> if it is a gamepad; tells `p`.
+Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32) {
+    for d: in this*.devices&[0..this*.count] {
+        if d*.number == n { return }               // (open already)
+    }
+    if this*.count == MAX_DEVICES { return }
+    path: [32]u8 = undefined;
+    at := path_of(n, path mut&);
+    rumbles := true;
+    fd := open(at, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if fd < 0 {
+        rumbles = false;                            // reading may still be allowed
+        fd = open(at, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if fd < 0 { return }
+    }
+    kinds: [4]u8 = [0].repeat(4);
+    keys: [96]u8 = [0].repeat(96);
+    axes: [8]u8 = [0].repeat(8);
+    if !ioctl_bytes(fd, EVIOCGBIT_EV, kinds mut&[..]) or !ioctl_bytes(fd, EVIOCGBIT_KEY, keys mut&[..]) or !has(keys&[..], 0x130) or !ioctl_bytes(fd, EVIOCGBIT_ABS, axes mut&[..]) or !has(axes&[..], 0) {
+        _ = close(fd);                              // not a gamepad
+        return;
+    }
+    d := Device{ .fd = fd, .number = n, .rumbles = rumbles and has(kinds&[..], usize.from(EV_FF)) };
+    ident: [4]u16 = [0].repeat(4);                  // bus, vendor, product, version
+    if ioctl(fd, EVIOCGID, ([*mut]u8).from(ident mut&[0..].ptr)) >= 0 {
+        d.positional = ident[1] == 0x054c or ident[1] == 0x057e;    // Sony, Nintendo
+    }
+    // which axis is which: right stick on RX/RY (xpad, hid-playstation),
+    // else on Z/RZ with the triggers on BRAKE/GAS (generic HID)
+    d.role[0] = 0;
+    d.role[1] = 1;
+    if has(axes&[..], 3) and has(axes&[..], 4) {
+        d.role[3] = 2;
+        d.role[4] = 3;
+        d.role[2] = 4;
+        d.role[5] = 5;
+    } else if has(axes&[..], 2) and has(axes&[..], 5) {
+        d.role[2] = 2;
+        d.role[5] = 3;
+        d.role[10] = 4;
+        d.role[9] = 5;
+    }
+    d.role[0x10] = HAT_X;
+    d.role[0x11] = HAT_Y;
+    for code: in 0..64 {
+        if d.role[code] != NONE and !has(axes&[..], code) {
+            d.role[code] = NONE;
+        } else if d.role[code] != NONE {
+            info := AbsInfo{ .value = 0, .minimum = 0, .maximum = 0, .fuzz = 0, .flat = 0, .resolution = 0 };
+            _ = ioctl(fd, EVIOCGABS_0 + c.ulong.from(code), ([*mut]u8).from(info mut&));
+            d.low[code] = info.minimum;
+            d.high[code] = info.maximum;
+        }
+    }
+    name: [64]u8 = [0].repeat(64);
+    _ = ioctl_bytes(fd, EVIOCGNAME, name mut&[..]);
+    length: usize = 0;
+    while length < name.len and name[length] != 0 { length += 1 }
+    if p.add(name&[0..length])? => id: {
+        d.id = id;
+    } else {
+        _ = close(fd);                              // MAX_PADS already
+        return;
+    }
+    this*.devices[this*.count] = d;
+    this*.count += 1;
+    this.sync(p, this*.devices mut&[this*.count - 1]);
+};
+
+// Tells `p` what `d` holds now: at the start and after the kernel dropped
+// events (SYN_DROPPED).
+Evdev.sync := proc(this: *mut Self, p: *mut pads.Pads, d: *mut Device) {
+    held: [96]u8 = [0].repeat(96);
+    if ioctl_bytes(d*.fd, EVIOCGKEY, held mut&[..]) {
+        for code: in 0x130..0x13f {
+            this.key(p, d, u16.from(code), has(held&[..], code));
+        }
+        for code: in 0x220..0x224 {
+            this.key(p, d, u16.from(code), has(held&[..], code));
+        }
+    }
+    for code: in 0..64 {
+        if d*.role[code] != NONE {
+            info := AbsInfo{ .value = 0, .minimum = 0, .maximum = 0, .fuzz = 0, .flat = 0, .resolution = 0 };
+            if ioctl(d*.fd, EVIOCGABS_0 + c.ulong.from(code), ([*mut]u8).from(info mut&)) >= 0 {
+                this.abs(p, d, u16.from(code), info.value);
+            }
+        }
+    }
+};
+
+Evdev.key := proc(this: *mut Self, p: *mut pads.Pads, d: *mut Device, code: u16, down: bool) {
+    if code == 0x138 or code == 0x139 {
+        // BTN_TL2 / BTN_TR2: the triggers, when they have no axis
+        axis: usize = 4 if code == 0x138 else 5;
+        for role: in d*.role& {
+            if role* == u8.truncate(axis) { return }
+        }
+        p.axis(d*.id, axis, 1.0 if down else 0.0);
+        return;
+    }
+    if button_of(code, d*.positional)? => b: {
+        p.button(d*.id, b, down);
+    }
+};
+
+Evdev.abs := proc(this: *mut Self, p: *mut pads.Pads, d: *mut Device, code: u16, value: i32) {
+    if code >= 64 { return }
+    role := d*.role[code];
+    if role == NONE { return }
+    if role == HAT_X or role == HAT_Y {
+        first: usize = 13 if role == HAT_X else 11;      // left / up
+        p.button(d*.id, first, value < 0);
+        p.button(d*.id, first + 1, value > 0);
+        return;
+    }
+    low := f32.from(d*.low[code]);
+    span := f32.from(d*.high[code]) - low;
+    if span <= 0.0 { return }
+    at := (f32.from(value) - low) / span;               // 0 to 1
+    if role >= 4 {
+        p.axis(d*.id, usize.from(role), std.math.clamp(at, 0.0, 1.0));
+    } else {
+        p.axis(d*.id, usize.from(role), std.math.clamp(at * 2.0 - 1.0, -1.0, 1.0));
+    }
+};
+
+// Closes the device at `index` (unplugged, or gone bad); tells `p`.
+Evdev.drop := proc(this: *mut Self, p: *mut pads.Pads, index: usize) {
+    d := this*.devices[index];
+    _ = close(d.fd);
+    p.remove(d.id);
+    for i: in index + 1..this*.count {
+        this*.devices[i - 1] = this*.devices[i];
+    }
+    this*.count -= 1;
+};
+
+// The gamepads there at the start, and the watch for new ones.
+Evdev.start := proc(this: *mut Self, p: *mut pads.Pads) {
+    this*.started = true;
+    this*.watch = inotify_init1(O_NONBLOCK | O_CLOEXEC);
+    if this*.watch >= 0 {
+        if inotify_add_watch(this*.watch, "/dev/input"&.ptr, IN_CREATE | IN_ATTRIB | IN_DELETE | IN_MOVED_TO) < 0 {
+            _ = close(this*.watch);
+            this*.watch = -1;
+        }
+    }
+    for n: in 0..64 {
+        this.try_open(p, u32.from(n));
+    }
+};
+
+// What changed since the last call, into `p`.
+Evdev.update := proc(this: *mut Self, p: *mut pads.Pads) {
+    if !this*.started {
+        this.start(p);
+    }
+    this.watch_folder(p);
+    i: usize = 0;
+    while i < this*.count {
+        if this.read_device(p, i) {
+            i += 1;
+        } else {
+            this.drop(p, i);
+        }
+    }
+};
+
+// inotify's news of /dev/input.
+Evdev.watch_folder := proc(this: *mut Self, p: *mut pads.Pads) {
+    if this*.watch < 0 { return }
+    buffer: [4096]u8 = undefined;
+    while true {
+        got := read(this*.watch, buffer mut&[0..].ptr, buffer.len);
+        if got <= 0 { return }
+        at: usize = 0;
+        while at + 16 <= usize.from(got) {
+            mask := u32.from(buffer[at + 4]) | u32.from(buffer[at + 5]) << 8 | u32.from(buffer[at + 6]) << 16 | u32.from(buffer[at + 7]) << 24;
+            length := usize.from(buffer[at + 12]) | usize.from(buffer[at + 13]) << 8 | usize.from(buffer[at + 14]) << 16 | usize.from(buffer[at + 15]) << 24;
+            name := buffer&[at + 16..std.math.min(at + 16 + length, usize.from(got))];
+            if number_of(name)? => n: {
+                if mask & IN_DELETE != 0 {
+                    for d: in this*.devices&[0..this*.count], index: in 0.. {
+                        if d*.number == n {
+                            this.drop(p, index);
+                            break;
+                        }
+                    }
+                } else {
+                    this.try_open(p, n);                // (new, or its rights changed)
+                }
+            }
+            at += 16 + length;
+        }
+    }
+};
+
+// Reads what the device at `index` sent; false when it is gone.
+Evdev.read_device := proc(this: *mut Self, p: *mut pads.Pads, index: usize) -> bool {
+    d := this*.devices mut&[index];
+    events: [32]InputEvent = undefined;
+    while true {
+        got := read(d*.fd, ([*mut]u8).from(events mut&[0..].ptr), InputEvent.size * events.len);
+        if got < 0 {
+            errno := __errno_location()*;
+            return errno == EAGAIN or errno == EINTR;
+        }
+        if got == 0 { return false }
+        for e: in events&[0..usize.from(got) / InputEvent.size] {
+            if e*.kind == EV_KEY {
+                this.key(p, d, e*.code, e*.value != 0);
+            } else if e*.kind == EV_ABS {
+                this.abs(p, d, e*.code, e*.value);
+            } else if e*.kind == EV_SYN and e*.code == SYN_DROPPED {
+                this.sync(p, d);
+            }
+        }
+    }
+    return true;
+};
+
+// The file descriptors a waiting window watches too, into `out` from
+// `n`; returns how far `out` is filled.
+Evdev.fds := proc(this: *Self, out: *mut []PollFd, n: usize) -> usize {
+    at := n;
+    if this*.watch >= 0 and at < out.len {
+        out[at]* = .{ .fd = this*.watch, .events = POLLIN, .revents = 0 };
+        at += 1;
+    }
+    for d: in this*.devices&[0..this*.count] {
+        if at < out.len {
+            out[at]* = .{ .fd = d*.fd, .events = POLLIN, .revents = 0 };
+            at += 1;
+        }
+    }
+    return at;
+};
+
+Evdev.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, duration: f32) -> bool {
+    for d: in this*.devices mut&[0..this*.count] {
+        if pad == 0 or d*.id != pad { continue }
+        if !d*.rumbles { return false }
+        effect := Effect{
+            .kind = FF_RUMBLE, .id = d*.effect, .direction = 0, .trigger_button = 0, .trigger_interval = 0,
+            .length = u16.from(std.math.clamp(duration, 0.0, 65.0) * 1000.0), .delay = 0, .pad0 = 0,
+            .strong = u16.from(std.math.clamp(low, 0.0, 1.0) * 65535.0),
+            .weak = u16.from(std.math.clamp(high, 0.0, 1.0) * 65535.0),
+            .rest = [0].repeat(28),
+        };
+        if ioctl(d*.fd, EVIOCSFF, ([*mut]u8).from(effect mut&)) < 0 {
+            return false;
+        }
+        d*.effect = effect.id;                      // (the kernel's number for it)
+        play := InputEvent{ .seconds = 0, .microseconds = 0, .kind = EV_FF, .code = u16.bitcast(effect.id), .value = 1 };
+        return write(d*.fd, ([*]u8).from(play&), InputEvent.size) == isize.from(InputEvent.size);
+    }
+    return false;
+};
+
+Evdev.close_all := proc(this: *mut Self) {
+    for d: in this*.devices&[0..this*.count] {
+        _ = close(d*.fd);
+    }
+    this*.count = 0;
+    if this*.watch >= 0 {
+        _ = close(this*.watch);
+        this*.watch = -1;
+    }
+};

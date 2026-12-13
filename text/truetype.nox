@@ -1,0 +1,664 @@
+// TrueType and OpenType fonts: the tables needed to find a character's
+// glyph, measure it and draw it: head, hhea, maxp, hmtx, cmap (formats 4
+// and 12), loca and glyf (simple and composite glyphs) or CFF (cff.nox),
+// kerning from kern (format 0) or GPOS (pair adjustments), OS/2's line
+// spacing.
+//
+// Nothing is copied: a Font points into the file's bytes, which must live
+// as long as it. Only `outline` allocates.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+cff_mod := import("cff.nox");
+
+TextError := types.TextError;
+Outline := types.Outline;
+Builder := types.Builder;
+
+export {
+    Font,
+    is_font,
+}
+
+Font := struct {
+    data: *[]u8,
+    units_per_em: f32,
+    ascent: f32,            // above the baseline, font units
+    descent: f32,           // below it, positive
+    line_gap: f32,
+    num_glyphs: u32,
+    num_hmetrics: u32,
+    long_loca: bool,
+    hmtx: usize,
+    loca: usize,
+    glyf: usize,
+    glyf_len: usize,
+    cmap: usize,            // the subtable used
+    cmap_format: u32,
+    kern: usize,            // the format 0 subtable's pairs, 0 when none
+    kern_pairs: u32,
+    cff: ?cff_mod.Cff = null,   // CFF outlines (then loca and glyf are 0)
+    gpos_kern: usize = 0,   // GPOS's 'kern' feature table, 0 when none
+    gpos_lookups: usize = 0,    // GPOS's lookup list
+};
+
+// Whether the bytes start like a TrueType or OpenType font.
+is_font := proc(bytes: *[]u8) -> bool {
+    if bytes.len < 4 { return false }
+    tag := u32_at(bytes, 0);
+    return tag == 0x00010000 or tag == 0x74727565 or tag == 0x4f54544f;  // 1.0, 'true', 'OTTO'
+};
+
+// Reads past the end give 0: a damaged font draws wrong, never reads out of bounds.
+u16_at := proc(b: *[]u8, at: usize) -> u32 {
+    if at >= b.len or b.len - at < 2 { return 0 }
+    return u32.from(b[at]*) << 8 | u32.from(b[at + 1]*);
+};
+
+i16_at := proc(b: *[]u8, at: usize) -> i32 {
+    v := u16_at(b, at);
+    return i32.from(v) - 65536 if v >= 32768 else i32.from(v);
+};
+
+u32_at := proc(b: *[]u8, at: usize) -> u32 {
+    return u16_at(b, at) << 16 | u16_at(b, at + 2);
+};
+
+// The offset and length of a table, by its tag.
+find_table := proc(b: *[]u8, tag: *str) -> ?(usize, usize) {
+    count := usize.from(u16_at(b, 4));
+    if b.len < 12 + count * 16 { return null }
+    want := u32_at(tag, 0);
+    for i: in 0..count {
+        rec := 12 + i * 16;
+        if u32_at(b, rec) == want {
+            off := usize.from(u32_at(b, rec + 8));
+            len := usize.from(u32_at(b, rec + 12));
+            if off + len > b.len { return null }
+            return (off, len);
+        }
+    }
+    return null;
+};
+
+need := proc(b: *[]u8, tag: *str) -> Result(TextError, (usize, usize)) {
+    if find_table(b, tag)? => t: { return t }
+    return .{ .corrupt = "a table the font needs is missing (head, hhea, maxp, hmtx or cmap)"& };
+};
+
+Font.parse := proc(bytes: *[]u8) -> Result(TextError, Self) {
+    if !is_font(bytes) { return .unknown_format }
+    if bytes.len < 12 { return .truncated }
+    b := bytes;
+    (head:, head_len:) = try need(b, "head"&);
+    (hhea:, hhea_len:) = try need(b, "hhea"&);
+    (maxp:, _) = try need(b, "maxp"&);
+    (hmtx:, _) = try need(b, "hmtx"&);
+    (cmap:, cmap_len:) = try need(b, "cmap"&);
+    loca: usize = 0;
+    glyf: usize = 0;
+    glyf_len: usize = 0;
+    outlines: ?cff_mod.Cff = null;
+    if find_table(b, "CFF "&)? => t: {
+        (at:, len:) = t;
+        outlines = try cff_mod.Cff.parse(b, at, len);
+    } else if find_table(b, "CFF2"&) != null {
+        return .{ .unsupported = "fonts with CFF2 outlines (variable OpenType fonts) are not read"& };
+    } else {
+        (l:, _) = try need(b, "loca"&);
+        (g:, g_len:) = try need(b, "glyf"&);
+        loca = l;
+        glyf = g;
+        glyf_len = g_len;
+    }
+    if head_len < 54 or hhea_len < 36 { return .truncated }
+    font := Self{
+        .data = bytes,
+        .units_per_em = f32.from(u16_at(b, head + 18)),
+        .ascent = f32.from(i16_at(b, hhea + 4)),
+        .descent = -f32.from(i16_at(b, hhea + 6)),
+        .line_gap = f32.from(i16_at(b, hhea + 8)),
+        .num_glyphs = u16_at(b, maxp + 4),
+        .num_hmetrics = u16_at(b, hhea + 34),
+        .long_loca = i16_at(b, head + 50) != 0,
+        .hmtx = hmtx,
+        .loca = loca,
+        .glyf = glyf,
+        .glyf_len = glyf_len,
+        .cmap = 0,
+        .cmap_format = 0,
+        .kern = 0,
+        .kern_pairs = 0,
+        .cff = outlines,
+    };
+    if font.units_per_em == 0.0 or font.num_hmetrics == 0 { return .{ .corrupt = "the font's header is wrong"& } }
+    // OS/2's typographic spacing, when the font asks for it (USE_TYPO_METRICS)
+    if find_table(b, "OS/2"&)? => os2: {
+        (at:, len:) = os2;
+        if len >= 78 and u16_at(b, at + 62) & 0x80 != 0 {
+            font.ascent = f32.from(i16_at(b, at + 68));
+            font.descent = -f32.from(i16_at(b, at + 70));
+            font.line_gap = f32.from(i16_at(b, at + 72));
+        }
+    }
+    // the Unicode cmap: format 12 (all of Unicode) over format 4 (the BMP)
+    tables := usize.from(u16_at(b, cmap + 2));
+    best: u32 = 0;
+    for i: in 0..tables {
+        rec := cmap + 4 + i * 8;
+        if rec + 8 > cmap + cmap_len { return .truncated }
+        platform := u16_at(b, rec);
+        encoding := u16_at(b, rec + 2);
+        sub := cmap + usize.from(u32_at(b, rec + 4));
+        if sub + 2 > b.len { return .truncated }
+        format := u16_at(b, sub);
+        unicode := platform == 0 or platform == 3 and (encoding == 1 or encoding == 10);
+        if unicode and (format == 12 or format == 4 and best != 12) {
+            font.cmap = sub;
+            font.cmap_format = format;
+            best = format;
+        }
+    }
+    if best == 0 { return .{ .unsupported = "the font has no Unicode character map of format 4 or 12"& } }
+    // kerning pairs (the old kern table; GPOS isn't read yet)
+    if find_table(b, "kern"&)? => k: {
+        (at:, len:) = k;
+        if len >= 18 and u16_at(b, at) == 0 and u16_at(b, at + 2) >= 1 {
+            sub := at + 4;
+            coverage := u16_at(b, sub + 4);
+            if coverage >> 8 == 0 and coverage & 1 == 1 {
+                n := u16_at(b, sub + 6);
+                if sub + 14 + usize.from(n) * 6 <= at + len {
+                    font.kern = sub + 14;
+                    font.kern_pairs = n;
+                }
+            }
+        }
+    }
+    // kerning pairs from GPOS: the lookups of its first 'kern' feature
+    if font.kern_pairs == 0 {
+        if find_table(b, "GPOS"&)? => g: {
+            (at:, len:) = g;
+            if len >= 10 {
+                features := at + usize.from(u16_at(b, at + 6));
+                lookups := at + usize.from(u16_at(b, at + 8));
+                count := usize.from(u16_at(b, features));
+                for i: in 0..count {
+                    rec := features + 2 + i * 6;
+                    if rec + 6 > at + len { break }
+                    if u32_at(b, rec) == 0x6b65726e {       // 'kern'
+                        font.gpos_kern = features + usize.from(u16_at(b, rec + 4));
+                        font.gpos_lookups = lookups;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return font;
+};
+
+// The glyph of a character (0, the "missing" glyph, when the font has none).
+Font.glyph_index := proc(this: *Self, code: u32) -> u32 {
+    b := this*.data;
+    t := this*.cmap;
+    if this*.cmap_format == 12 {
+        groups := u32_at(b, t + 12);
+        lo: u32 = 0;
+        hi := groups;
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            g := t + 16 + usize.from(mid) * 12;
+            first := u32_at(b, g);
+            last := u32_at(b, g + 4);
+            if code < first {
+                hi = mid;
+            } else if code > last {
+                lo = mid + 1;
+            } else {
+                return u32_at(b, g + 8) + (code - first);
+            }
+        }
+        return 0;
+    }
+    if code > 0xffff { return 0 }
+    segs := usize.from(u16_at(b, t + 6) / 2);
+    ends := t + 14;
+    starts := ends + segs * 2 + 2;
+    deltas := starts + segs * 2;
+    ranges := deltas + segs * 2;
+    // the first segment whose end is at or after the code
+    lo: usize = 0;
+    hi := segs;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if u16_at(b, ends + mid * 2) < code { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= segs { return 0 }
+    start := u16_at(b, starts + lo * 2);
+    if code < start { return 0 }
+    delta := u16_at(b, deltas + lo * 2);
+    range := u16_at(b, ranges + lo * 2);
+    if range == 0 { return (code + delta) & 0xffff }
+    at := ranges + lo * 2 + usize.from(range) + usize.from(code - start) * 2;
+    if at + 2 > b.len { return 0 }
+    g := u16_at(b, at);
+    if g == 0 { return 0 }
+    return (g + delta) & 0xffff;
+};
+
+// How far the pen moves after a glyph, in font units.
+Font.advance := proc(this: *Self, glyph: u32) -> f32 {
+    i := glyph if glyph < this*.num_hmetrics else this*.num_hmetrics - 1;
+    return f32.from(u16_at(this*.data, this*.hmtx + usize.from(i) * 4));
+};
+
+// The space between two glyphs, added to the first's advance, in font units.
+Font.kerning := proc(this: *Self, left: u32, right: u32) -> f32 {
+    if this*.gpos_kern != 0 { return gpos_kerning(this, left, right) }
+    if this*.kern_pairs == 0 { return 0.0 }
+    b := this*.data;
+    want := left << 16 | right;
+    lo: u32 = 0;
+    hi := this*.kern_pairs;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        at := this*.kern + usize.from(mid) * 6;
+        key := u32_at(b, at);
+        if key < want { lo = mid + 1 } else if key > want { hi = mid } else { return f32.from(i16_at(b, at + 4)) }
+    }
+    return 0.0;
+};
+
+// GPOS: the lookups of the 'kern' feature, their pair adjustments
+// (formats 1 and 2, also inside extension lookups), the x advance of the
+// first glyph.
+gpos_kerning := proc(this: *Font, left: u32, right: u32) -> f32 {
+    b := this*.data;
+    feature := this*.gpos_kern;
+    lookups := this*.gpos_lookups;
+    if feature + 4 > b.len or lookups + 2 > b.len { return 0.0 }
+    total: f32 = 0.0;
+    for i: in 0..usize.from(u16_at(b, feature + 2)) {
+        index := u16_at(b, feature + 4 + i * 2);
+        if index >= u16_at(b, lookups) { continue }
+        lookup := lookups + usize.from(u16_at(b, lookups + 2 + usize.from(index) * 2));
+        if lookup + 6 > b.len { continue }
+        kind := u16_at(b, lookup);
+        for k: in 0..usize.from(u16_at(b, lookup + 4)) {
+            sub := lookup + usize.from(u16_at(b, lookup + 6 + k * 2));
+            t := kind;
+            if t == 9 and sub + 8 <= b.len {
+                t = u16_at(b, sub + 2);
+                sub += usize.from(u32_at(b, sub + 4));
+            }
+            if t != 2 or sub + 10 > b.len { continue }
+            if pair_adjustment(b, sub, left, right)? => v: {
+                total += v;
+                break;
+            }
+        }
+    }
+    return total;
+};
+
+bits := proc(v: u32) -> usize {
+    n: usize = 0;
+    w := v;
+    while w != 0 {
+        n += usize.from(w & 1);
+        w >>= 1;
+    }
+    return n;
+};
+
+// A pair adjustment subtable's x advance for the pair; null when it doesn't apply.
+pair_adjustment := proc(b: *[]u8, sub: usize, left: u32, right: u32) -> ?f32 {
+    format := u16_at(b, sub);
+    covered := coverage_index(b, sub + usize.from(u16_at(b, sub + 2)), left)? orelse return null;
+    first := u16_at(b, sub + 4);
+    second := u16_at(b, sub + 6);
+    size1 := 2 * bits(first);
+    size2 := 2 * bits(second);
+    advance_at := 2 * bits(first & 3);         // XAdvance, after XPlacement and YPlacement
+    has_advance := first & 4 != 0;
+    if format == 1 {
+        if covered >= u16_at(b, sub + 8) { return null }
+        set := sub + usize.from(u16_at(b, sub + 10 + usize.from(covered) * 2));
+        size := 2 + size1 + size2;
+        lo: u32 = 0;
+        hi := u16_at(b, set);
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            rec := set + 2 + usize.from(mid) * size;
+            if rec + size > b.len { return null }
+            g := u16_at(b, rec);
+            if g < right {
+                lo = mid + 1;
+            } else if g > right {
+                hi = mid;
+            } else {
+                return f32.from(i16_at(b, rec + 2 + advance_at)) if has_advance else 0.0;
+            }
+        }
+        return null;
+    }
+    if format == 2 {
+        class1 := class_of(b, sub + usize.from(u16_at(b, sub + 8)), left);
+        class2 := class_of(b, sub + usize.from(u16_at(b, sub + 10)), right);
+        count1 := u16_at(b, sub + 12);
+        count2 := u16_at(b, sub + 14);
+        if class1 >= count1 or class2 >= count2 { return null }
+        rec := sub + 16 + usize.from(class1 * count2 + class2) * (size1 + size2);
+        if rec + size1 > b.len { return null }
+        return f32.from(i16_at(b, rec + advance_at)) if has_advance else 0.0;
+    }
+    return null;
+};
+
+// Where a glyph is in a coverage table; null when it isn't there.
+coverage_index := proc(b: *[]u8, at: usize, glyph: u32) -> ?u32 {
+    if at + 4 > b.len { return null }
+    format := u16_at(b, at);
+    count := u16_at(b, at + 2);
+    lo: u32 = 0;
+    hi := count;
+    if format == 1 {
+        if at + 4 + usize.from(count) * 2 > b.len { return null }
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            g := u16_at(b, at + 4 + usize.from(mid) * 2);
+            if g < glyph { lo = mid + 1 } else if g > glyph { hi = mid } else { return mid }
+        }
+    } else if format == 2 {
+        if at + 4 + usize.from(count) * 6 > b.len { return null }
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            r := at + 4 + usize.from(mid) * 6;
+            if glyph < u16_at(b, r) {
+                hi = mid;
+            } else if glyph > u16_at(b, r + 2) {
+                lo = mid + 1;
+            } else {
+                return u16_at(b, r + 4) + glyph - u16_at(b, r);
+            }
+        }
+    }
+    return null;
+};
+
+// A glyph's class in a class definition table (0 when it lists it not).
+class_of := proc(b: *[]u8, at: usize, glyph: u32) -> u32 {
+    if at + 6 > b.len { return 0 }
+    format := u16_at(b, at);
+    if format == 1 {
+        start := u16_at(b, at + 2);
+        count := u16_at(b, at + 4);
+        if glyph < start or glyph - start >= count or at + 6 + usize.from(count) * 2 > b.len { return 0 }
+        return u16_at(b, at + 6 + usize.from(glyph - start) * 2);
+    }
+    if format == 2 {
+        count := u16_at(b, at + 2);
+        if at + 4 + usize.from(count) * 6 > b.len { return 0 }
+        lo: u32 = 0;
+        hi := count;
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            r := at + 4 + usize.from(mid) * 6;
+            if glyph < u16_at(b, r) {
+                hi = mid;
+            } else if glyph > u16_at(b, r + 2) {
+                lo = mid + 1;
+            } else {
+                return u16_at(b, r + 4);
+            }
+        }
+    }
+    return 0;
+};
+
+// Pixels per font unit at a size of `px` pixels to the em.
+Font.scale := proc(this: *Self, px: f32) -> f32 {
+    return px / this*.units_per_em;
+};
+
+// Where a glyph's data is in glyf, and how long (0: an empty glyph, a space).
+glyph_range := proc(this: *Font, glyph: u32) -> Result(TextError, (usize, usize)) {
+    if glyph >= this*.num_glyphs { return .{ .corrupt = "a glyph number past the font's last glyph"& } }
+    b := this*.data;
+    i := usize.from(glyph);
+    start: usize = 0;
+    end: usize = 0;
+    if this*.long_loca {
+        start = usize.from(u32_at(b, this*.loca + i * 4));
+        end = usize.from(u32_at(b, this*.loca + i * 4 + 4));
+    } else {
+        start = usize.from(u16_at(b, this*.loca + i * 2)) * 2;
+        end = usize.from(u16_at(b, this*.loca + i * 2 + 2)) * 2;
+    }
+    if end < start or end > this*.glyf_len { return .{ .corrupt = "a glyph's place in the glyf table is wrong"& } }
+    return (this*.glyf + start, end - start);
+};
+
+// x' = a x + c y + e, y' = b x + d y + f
+Transform := struct { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0, e: f32 = 0.0, f: f32 = 0.0 };
+
+Transform.apply := proc(self: Self, x: f32, y: f32) -> [2]f32 {
+    return [self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f];
+};
+
+Transform.then := proc(self: Self, outer: Self) -> Self {
+    return .{
+        .a = outer.a * self.a + outer.c * self.b,
+        .b = outer.b * self.a + outer.d * self.b,
+        .c = outer.a * self.c + outer.c * self.d,
+        .d = outer.b * self.c + outer.d * self.d,
+        .e = outer.a * self.e + outer.c * self.f + outer.e,
+        .f = outer.b * self.e + outer.d * self.f + outer.f,
+    };
+};
+
+// A glyph's outline: its contours as lines and quadratic curves.
+Font.outline := proc(this: *Self, a: Allocator, glyph: u32) -> Result(TextError, Outline) {
+    builder := Builder{ .a = a };
+    r: Result(TextError) = .ok;
+    if this*.cff? => c: {
+        r = c&.outline(this*.data, glyph, builder mut&);
+    } else {
+        r = add_glyph(this, builder mut&, glyph, .{ }, 0);
+    }
+    if r.err => e: {
+        builder.cmds mut&.drop(a);
+        return .{ .err = e };
+    }
+    o := Outline{ .cmds = builder.cmds.elems, .x_min = 0.0, .y_min = 0.0, .x_max = 0.0, .y_max = 0.0 };
+    // the bounds of the points (control points included: a little loose, never short)
+    first := true;
+    for c: in o.cmds {
+        pts: [3][2]f32 = undefined;
+        n: usize = 0;
+        switch c* {
+            .move => p: do { pts[0] = p; n = 1 }
+            .line => p: do { pts[0] = p; n = 1 }
+            .quad => q: do { pts[0] = [q[0], q[1]]; pts[1] = [q[2], q[3]]; n = 2 }
+            .cubic => q: do { pts[0] = [q[0], q[1]]; pts[1] = [q[2], q[3]]; pts[2] = [q[4], q[5]]; n = 3 }
+        }
+        for p: in pts&[0..n] {
+            if first {
+                o.x_min = p*[0];
+                o.x_max = p*[0];
+                o.y_min = p*[1];
+                o.y_max = p*[1];
+                first = false;
+            }
+            if p*[0] < o.x_min { o.x_min = p*[0] }
+            if p*[0] > o.x_max { o.x_max = p*[0] }
+            if p*[1] < o.y_min { o.y_min = p*[1] }
+            if p*[1] > o.y_max { o.y_max = p*[1] }
+        }
+    }
+    return o;
+};
+
+MAX_POINTS := 4096;
+
+add_glyph := proc(this: *Font, out: *mut Builder, glyph: u32, t: Transform, depth: u32) -> Result(TextError) {
+    if depth > 8 { return .{ .corrupt = "composite glyphs nest too deep"& } }
+    (at:, len:) = try glyph_range(this, glyph);
+    if len == 0 { return .ok }
+    b := this*.data;
+    if len < 10 { return .truncated }
+    contours := i16_at(b, at);
+    if contours < 0 { return add_composite(this, out, at + 10, at + len, t, depth) }
+    n_contours := usize.from(contours);
+    ends := at + 10;
+    if n_contours == 0 { return .ok }
+    n_points := usize.from(u16_at(b, ends + (n_contours - 1) * 2)) + 1;
+    if n_points > MAX_POINTS { return .{ .unsupported = "a glyph with more than 4096 points"& } }
+    instructions := usize.from(u16_at(b, ends + n_contours * 2));
+    p := ends + n_contours * 2 + 2 + instructions;
+    flags: [MAX_POINTS]u8 = undefined;
+    xs: [MAX_POINTS]f32 = undefined;
+    ys: [MAX_POINTS]f32 = undefined;
+    // flags, with repeats
+    i: usize = 0;
+    while i < n_points {
+        if p >= at + len { return .truncated }
+        f := b[p]*;
+        p += 1;
+        flags[i] = f;
+        i += 1;
+        if f & 8 != 0 {
+            if p >= at + len { return .truncated }
+            repeat := usize.from(b[p]*);
+            p += 1;
+            for _ in 0..repeat {
+                if i >= n_points { return .{ .corrupt = "a glyph's flags run past its points"& } }
+                flags[i] = f;
+                i += 1;
+            }
+        }
+    }
+    // x then y: a byte (its sign in the flags), the same as before, or two bytes
+    for axis: in 0..2 {
+        short_bit: u8 = 2 if axis == 0 else 4;
+        same_bit: u8 = 16 if axis == 0 else 32;
+        v: i32 = 0;
+        for k: in 0..n_points {
+            f := flags[k];
+            if f & short_bit != 0 {
+                if p >= at + len { return .truncated }
+                d := i32.from(b[p]*);
+                p += 1;
+                v += d if f & same_bit != 0 else -d;
+            } else if f & same_bit == 0 {
+                if p + 2 > at + len { return .truncated }
+                v += i16_at(b, p);
+                p += 2;
+            }
+            if axis == 0 { xs[k] = f32.from(v) } else { ys[k] = f32.from(v) }
+        }
+    }
+    // contours: off-curve points between two others imply an on-curve one between them
+    start: usize = 0;
+    for c: in 0..n_contours {
+        end := usize.from(u16_at(b, ends + c * 2));
+        if end < start or end >= n_points { return .{ .corrupt = "a glyph's contours are out of order"& } }
+        count := end - start + 1;
+        if count >= 2 {
+            on := proc(k: usize) -> bool { return flags[start + k] & 1 != 0 };
+            pt := proc(k: usize) -> [2]f32 { return t.apply(xs[start + k], ys[start + k]) };
+            // where to begin: an on-curve point, or the middle of two off-curve ones
+            first: [2]f32 = undefined;
+            begin: usize = 0;
+            if on(0) {
+                first = pt(0);
+                begin = 1;
+            } else if on(count - 1) {
+                first = pt(count - 1);
+                begin = 0;
+            } else {
+                p0 := pt(0);
+                p1 := pt(count - 1);
+                first = [(p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0];
+                begin = 0;
+            }
+            try out.add(.{ .move = first });
+            control: ?[2]f32 = null;
+            steps := count - begin + (1 if on(0) else 0);
+            for s: in 0..steps {
+                k := (begin + s) % count;
+                q := pt(k);
+                if on(k) {
+                    if control? => c0: {
+                        try out.add(.{ .quad = [c0[0], c0[1], q[0], q[1]] });
+                    } else {
+                        try out.add(.{ .line = q });
+                    }
+                    control = null;
+                } else {
+                    if control? => c0: {
+                        mid := [(c0[0] + q[0]) / 2.0, (c0[1] + q[1]) / 2.0];
+                        try out.add(.{ .quad = [c0[0], c0[1], mid[0], mid[1]] });
+                    }
+                    control = q;
+                }
+            }
+            // close back to the first point
+            if control? => c0: {
+                try out.add(.{ .quad = [c0[0], c0[1], first[0], first[1]] });
+            } else {
+                try out.add(.{ .line = first });
+            }
+        }
+        start = end + 1;
+    }
+    return .ok;
+};
+
+add_composite := proc(this: *Font, out: *mut Builder, from: usize, end: usize, t: Transform, depth: u32) -> Result(TextError) {
+    b := this*.data;
+    p := from;
+    more := true;
+    while more {
+        if p + 4 > end { return .truncated }
+        flags := u16_at(b, p);
+        glyph := u16_at(b, p + 2);
+        p += 4;
+        dx: f32 = 0.0;
+        dy: f32 = 0.0;
+        if flags & 2 == 0 { return .{ .unsupported = "composite glyphs placed by matching points"& } }
+        if flags & 1 != 0 {
+            dx = f32.from(i16_at(b, p));
+            dy = f32.from(i16_at(b, p + 2));
+            p += 4;
+        } else {
+            x := i32.from(b[p]*);
+            y := i32.from(b[p + 1]*);
+            dx = f32.from(x - 256 if x >= 128 else x);
+            dy = f32.from(y - 256 if y >= 128 else y);
+            p += 2;
+        }
+        m := Transform{ .e = dx, .f = dy };
+        f2dot14 := proc(at: usize) -> f32 { return f32.from(i16_at(b, at)) / 16384.0 };
+        if flags & 8 != 0 {
+            s := f2dot14(p);
+            m.a = s;
+            m.d = s;
+            p += 2;
+        } else if flags & 0x40 != 0 {
+            m.a = f2dot14(p);
+            m.d = f2dot14(p + 2);
+            p += 4;
+        } else if flags & 0x80 != 0 {
+            m.a = f2dot14(p);
+            m.b = f2dot14(p + 2);
+            m.c = f2dot14(p + 4);
+            m.d = f2dot14(p + 6);
+            p += 8;
+        }
+        try add_glyph(this, out, glyph, m.then(t), depth + 1);
+        more = flags & 0x20 != 0;
+    }
+    return .ok;
+};

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>media testers</title>
+<meta name="claude:search" content="Nox media library testers: gamepad, keyboard, mouse, sound and window programs drawn with nox-ui, running as Wasm in the page">
+<style>
+  html, body { margin: 0; height: 100%; background: #0c0e13; color: #eef1f7;
+    font: 14px/1.4 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  nav { position: fixed; top: 0; left: 0; right: 0; height: 52px; display: flex; align-items: center;
+    gap: 4px; padding: 0 16px; background: #12151c; border-bottom: 1px solid #232937; box-sizing: border-box; }
+  nav .brand { font-weight: 600; margin-right: 18px; letter-spacing: 0.01em; }
+  nav .brand span { color: #6d9cff; }
+  nav a { color: #8d95a7; text-decoration: none; padding: 7px 14px; border-radius: 8px; }
+  nav a:hover { color: #eef1f7; background: #1b1f29; }
+  nav a.on { color: #fff; background: #262c39; }
+  nav .note { margin-left: auto; color: #4f5667; font-size: 12.5px; }
+  #app { position: fixed; top: 52px; left: 0; right: 0; bottom: 0; }
+</style>
+</head>
+<body>
+<nav>
+  <div class="brand"><span>media</span> testers</div>
+  <a href="#gamepad">Gamepad</a>
+  <a href="#keyboard">Keyboard</a>
+  <a href="#mouse">Mouse</a>
+  <a href="#sound">Sound</a>
+  <a href="#window">Window</a>
+  <div class="note">Nox programs, drawn on the processor, in WebAssembly</div>
+</nav>
+<div id="app"></div>
+<script type="module">
+// Each tester is its own program (testers/NAME.nox built for the page):
+//     nox build --target wasm32-freestanding -O fast testers/NAME.nox -o testers/web/NAME.wasm
+// Serve this folder with the media library's js/media.js and
+// js/media-sound.js and the compiler's lib/js/nox.js beside index.html.
+import { load } from "./nox.js";
+import { Media } from "./media.js";
+const names = ["gamepad", "keyboard", "mouse", "sound", "window"];
+const pick = location.hash.slice(1);
+const name = names.includes(pick) ? pick : "gamepad";
+for (const a of document.querySelectorAll("nav a")) {
+    a.classList.toggle("on", a.getAttribute("href") === "#" + name);
+}
+// another tester: another program, in a fresh page
+addEventListener("hashchange", () => location.reload());
+const media = new Media(document.getElementById("app"));
+const program = await load(fetch(name + ".wasm"), media.imports());
+window.noxMedia = media;
+await media.start(program);
+</script>
+</body>
+</html>

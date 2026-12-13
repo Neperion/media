@@ -1,0 +1,194 @@
+// BMP, Windows's bitmaps: read with 1, 4, 8 (a palette), 16, 24 or 32 bits
+// a pixel, uncompressed or with bit masks; written as 32-bit with alpha.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    decode,
+    encode,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+
+le16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
+};
+
+le32 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | le16(b, at + 2) << 16;
+};
+
+// Where a mask's bits are, to scale them to 0..255.
+Channel := struct { mask: u32, shift: u32, bits: u32 };
+
+Channel.of := proc(mask: u32) -> Self {
+    if mask == 0 {
+        return Self{ .mask = 0, .shift = 0, .bits = 0 };
+    }
+    shift: u32 = 0;
+    while (mask >> shift) & 1 == 0 { shift += 1 }
+    bits: u32 = 0;
+    while shift + bits < 32 and (mask >> (shift + bits)) & 1 == 1 { bits += 1 }
+    return Self{ .mask = mask, .shift = shift, .bits = bits };
+};
+
+Channel.get := proc(self: Self, v: u32, otherwise: u8) -> u8 {
+    if self.bits == 0 {
+        return otherwise;
+    }
+    x := (v & self.mask) >> self.shift;
+    max := (u64.from(1) << u64.from(self.bits)) - 1;
+    return u8.from((u64.from(x) * 255 + max / 2) / max);
+};
+
+decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    if bytes.len < 14 + 40 {
+        return .truncated;
+    }
+    if bytes[0]* != 'B' or bytes[1]* != 'M' {
+        return .unknown_format;
+    }
+    data_at := usize.from(le32(bytes, 10));
+    header := le32(bytes, 14);
+    if header < 40 {
+        return .{ .unsupported = "OS/2 bitmaps"& };
+    }
+    width_raw := i32.bitcast(le32(bytes, 18));
+    height_raw := i32.bitcast(le32(bytes, 22));
+    bpp := le16(bytes, 28);
+    compression := le32(bytes, 30);
+    colors_used := le32(bytes, 46);
+    if width_raw <= 0 or height_raw == 0 {
+        return .{ .corrupt = "a bitmap with no pixels"& };
+    }
+    top_down := height_raw < 0;
+    width := u32.bitcast(width_raw);
+    height := u32.from(std.math.abs(i64.from(height_raw)));
+    // the colour masks: after the header (version 3 with BI_BITFIELDS) or in it (4, 5)
+    red := Channel.of(0);
+    green := Channel.of(0);
+    blue := Channel.of(0);
+    alpha := Channel.of(0);
+    if compression == 3 or compression == 6 {
+        if bytes.len < 14 + 40 + 16 { return .truncated }
+        red = Channel.of(le32(bytes, 54));
+        green = Channel.of(le32(bytes, 58));
+        blue = Channel.of(le32(bytes, 62));
+        if header >= 56 or compression == 6 { alpha = Channel.of(le32(bytes, 66)) }
+    } else if compression == 0 {
+        if bpp == 16 {
+            red = Channel.of(0x7c00);
+            green = Channel.of(0x03e0);
+            blue = Channel.of(0x001f);
+        } else if bpp == 32 {
+            red = Channel.of(0x00ff0000);
+            green = Channel.of(0x0000ff00);
+            blue = Channel.of(0x000000ff);
+            if header >= 56 { alpha = Channel.of(le32(bytes, 66)) }
+        }
+    } else {
+        return .{ .unsupported = "compressed bitmaps (RLE, JPEG, PNG inside)"& };
+    }
+    if bpp != 1 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32 {
+        return .{ .unsupported = "this many bits a pixel"& };
+    }
+    // the palette, for 8 bits and fewer: blue, green, red, unused
+    palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256);
+    if bpp <= 8 {
+        count := usize.from(colors_used) if colors_used > 0 else usize.from(1) << usize.from(bpp);
+        at := 14 + usize.from(header);
+        if count > 256 or at + count * 4 > bytes.len { return .truncated }
+        for i: in 0..count {
+            e := at + i * 4;
+            palette[i] = .{ .r = bytes[e + 2]*, .g = bytes[e + 1]*, .b = bytes[e]*, .a = 255 };
+        }
+    }
+    stride := ((usize.from(width) * usize.from(bpp) + 31) / 32) * 4;
+    if data_at > bytes.len or (bytes.len - data_at) / stride < usize.from(height) {
+        return .truncated;
+    }
+    image := try Image.new(a, width, height);
+    // 32-bit files often keep 0 in the alpha byte when they mean opaque:
+    // read it only if some pixel has a nonzero alpha
+    any_alpha := false;
+    for y: in 0..usize.from(height) {
+        row := data_at + stride * (y if top_down else usize.from(height) - 1 - y);
+        out := image.pixels[y * usize.from(width)..];
+        for x: in 0..usize.from(width) {
+            p: Rgba = undefined;
+            switch bpp {
+                1, 4, 8 do {
+                    bit := x * usize.from(bpp);
+                    byte := bytes[row + bit / 8]*;
+                    shift := u8.from(8 - usize.from(bpp) - bit % 8);
+                    index := (byte >> shift) & u8.truncate((u32.from(1) << bpp) - 1);
+                    p = palette[usize.from(index)];
+                }
+                24 do {
+                    e := row + x * 3;
+                    p = .{ .r = bytes[e + 2]*, .g = bytes[e + 1]*, .b = bytes[e]*, .a = 255 };
+                }
+                else {
+                    v := le16(bytes, row + x * 2) if bpp == 16 else le32(bytes, row + x * 4);
+                    p = .{ .r = red.get(v, 0), .g = green.get(v, 0), .b = blue.get(v, 0), .a = alpha.get(v, 255) };
+                    if alpha.bits > 0 and p.a != 0 { any_alpha = true }
+                }
+            }
+            out[x]* = p;
+        }
+    }
+    if alpha.bits > 0 and !any_alpha {
+        for p: in image.pixels { p*.a = 255 }
+    }
+    return image;
+};
+
+// The picture as a 32-bit BMP (version 5 header, with alpha), allocated
+// with `a`.
+encode := proc(a: std.mem.Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
+    header := 124;
+    data_at := 14 + header;
+    size := data_at + image*.pixels.len * 4;
+    out := a.alloc(u8, size).ok orelse return .out_of_memory;
+    std.mem.set(out[0..data_at], 0);
+    put16 := proc(at: usize, v: u32) {
+        out[at]* = u8.truncate(v);
+        out[at + 1]* = u8.truncate(v >> 8);
+    };
+    put32 := proc(at: usize, v: u32) {
+        out[at]* = u8.truncate(v);
+        out[at + 1]* = u8.truncate(v >> 8);
+        out[at + 2]* = u8.truncate(v >> 16);
+        out[at + 3]* = u8.truncate(v >> 24);
+    };
+    out[0]* = 'B';
+    out[1]* = 'M';
+    put32(2, u32.from(size));
+    put32(10, u32.from(data_at));
+    put32(14, u32.from(header));
+    put32(18, image*.width);
+    put32(22, u32.bitcast(-i32.from(image*.height)));      // rows from the top
+    put16(26, 1);
+    put16(28, 32);
+    put32(30, 3);                                           // BI_BITFIELDS
+    put32(34, u32.from(image*.pixels.len * 4));
+    put32(38, 2835);                                        // 72 dots an inch
+    put32(42, 2835);
+    put32(54, 0x00ff0000);
+    put32(58, 0x0000ff00);
+    put32(62, 0x000000ff);
+    put32(66, 0xff000000);
+    put32(70, 0x73524742);                                  // 'sRGB'
+    put32(122, 4);                                          // LCS_GM_IMAGES
+    for p: in image*.pixels, i: in 0.. {
+        e := data_at + i * 4;
+        out[e]* = p*.b;
+        out[e + 1]* = p*.g;
+        out[e + 2]* = p*.r;
+        out[e + 3]* = p*.a;
+    }
+    return out;
+};

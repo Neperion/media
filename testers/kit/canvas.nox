@@ -1,0 +1,487 @@
+// The testers' canvas: shapes given by their distance functions (edges
+// smooth at any size, soft shadows and glows from the same shape) and text
+// at any size, drawn into the pixels a media window shows.
+//
+// A picture is drawn in its own units: `view` places them in the window
+// (an origin and a scale), so a controller drawn 600 units wide fills any
+// box, on any screen.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+math := std.math;
+ui := import("../../../nox-ui/ui.nox");
+text := import("../../text.nox");
+
+export {
+    Canvas,
+    Fonts,
+    Font,
+    Align,
+    Color,
+    rgb,
+    rgba,
+    sd_circle,
+    sd_box,
+    sd_segment,
+    sd_triangle,
+    smin,
+    length,
+    clamp01,
+    smooth,
+}
+
+Color := ui.Color;
+rgb := ui.rgb;
+rgba := ui.rgba;
+
+INTER := builtin.read_file("../../../nox-ui/fonts/Inter-Regular-ui.otf");
+INTER_SEMIBOLD := builtin.read_file("../../../nox-ui/fonts/Inter-SemiBold-ui.otf");
+CAP_HEIGHT: f32 = 0.7275;          // Inter's capital letters, of the em
+
+Font := union { regular:, bold: };
+Align := union { left:, center:, right: };
+
+// ---------------------------------------------------------------- distances
+
+length := proc(x: f32, y: f32) -> f32 {
+    return builtin.sqrt(x * x + y * y);
+};
+
+clamp01 := proc(v: f32) -> f32 {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v;
+};
+
+// 0 below `a`, 1 above `b`, smooth between.
+smooth := proc(a: f32, b: f32, v: f32) -> f32 {
+    t := clamp01((v - a) / (b - a));
+    return t * t * (3.0 - 2.0 * t);
+};
+
+maxf := proc(a: f32, b: f32) -> f32 { return a if a > b else b };
+minf := proc(a: f32, b: f32) -> f32 { return a if a < b else b };
+absf := proc(v: f32) -> f32 { return -v if v < 0.0 else v };
+
+// The distance from (x, y) to a circle's edge (negative inside).
+sd_circle := proc(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    return length(x - cx, y - cy) - r;
+};
+
+// To a box of centre (cx, cy), half sizes hw, hh, corners rounded by r.
+sd_box := proc(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    rr := minf(r, minf(hw, hh));
+    qx := absf(x - cx) - hw + rr;
+    qy := absf(y - cy) - hh + rr;
+    return length(maxf(qx, 0.0), maxf(qy, 0.0)) + minf(maxf(qx, qy), 0.0) - rr;
+};
+
+// To the segment from (x0, y0) to (x1, y1) (a capsule: minus its radius).
+sd_segment := proc(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    px := x - x0;
+    py := y - y0;
+    dx := x1 - x0;
+    dy := y1 - y0;
+    dd := dx * dx + dy * dy;
+    h := clamp01((px * dx + py * dy) / dd) if dd > 0.0 else 0.0;
+    return length(px - dx * h, py - dy * h);
+};
+
+// To a triangle (any winding).
+sd_triangle := proc(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    d := minf(sd_segment(x, y, x0, y0, x1, y1), minf(sd_segment(x, y, x1, y1, x2, y2), sd_segment(x, y, x2, y2, x0, y0)));
+    // inside when on the same side of the three edges
+    e0 := (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+    e1 := (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1);
+    e2 := (x0 - x2) * (y - y2) - (y0 - y2) * (x - x2);
+    inside := (e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0) or (e0 <= 0.0 and e1 <= 0.0 and e2 <= 0.0);
+    return -d if inside else d;
+};
+
+// Two shapes melted together, over a width `k`.
+smin := proc(a: f32, b: f32, k: f32) -> f32 {
+    h := clamp01(0.5 + 0.5 * (b - a) / k);
+    return b + (a - b) * h - k * h * (1.0 - h);
+};
+
+// ---------------------------------------------------------------- fonts
+
+// Inter, regular and semibold (nox-ui's built-in letters), at any size.
+Fonts := struct {
+    regular: text.Font,
+    bold: text.Font,
+    atlas: text.Atlas,
+    a: Allocator,
+};
+
+Fonts.new := proc(a: Allocator) -> Self {
+    r := text.Font.parse(INTER&).ok orelse panic("testers: the built-in font doesn't read");
+    b := text.Font.parse(INTER_SEMIBOLD&).ok orelse panic("testers: the built-in font doesn't read");
+    atlas := text.Atlas.new(a, 1024, 1024).ok orelse panic("testers: out of memory");
+    return .{ .regular = r, .bold = b, .atlas = atlas, .a = a };
+};
+
+Fonts.get := proc(this: *Self, f: Font) -> *text.Font {
+    if f == .bold { return this*.bold& }
+    return this*.regular&;
+};
+
+// ---------------------------------------------------------------- canvas
+
+// Whole pixels: x0, y0 in it, x1, y1 just past it.
+Area := struct { x0: i32, y0: i32, x1: i32, y1: i32 };
+
+Canvas := struct {
+    pixels: *mut []u32,         // 0xRRGGBB, rows from the top
+    width: u32,
+    height: u32,
+    fonts: *mut Fonts,
+    clip: Area,
+    ox: f32 = 0.0,              // a unit's place: x * k + ox pixels
+    oy: f32 = 0.0,
+    k: f32 = 1.0,
+};
+
+Canvas.new := proc(pixels: *mut []u32, width: u32, height: u32, fonts: *mut Fonts) -> Self {
+    return .{ .pixels = pixels, .width = width, .height = height, .fonts = fonts, .clip = .{ .x0 = 0, .y0 = 0, .x1 = i32.from(width), .y1 = i32.from(height) } };
+};
+
+// This canvas with its origin at (x, y) and units `k` times bigger.
+Canvas.view := proc(this: *Self, x: f32, y: f32, k: f32) -> Self {
+    c := this*;
+    c.ox = this*.ox + x * this*.k;
+    c.oy = this*.oy + y * this*.k;
+    c.k = this*.k * k;
+    return c;
+};
+
+// This canvas placed on `r` (pixels, as `Shell.rect_of` gives) so that a
+// picture `w` x `h` units big fits it, centred: (0, 0) is the picture's
+// top left corner.
+Canvas.fit := proc(this: *Self, r: ui.Rect, w: f32, h: f32) -> Self {
+    k := r.w / w;
+    if r.h / h < k { k = r.h / h }
+    return this.view(r.x + (r.w - w * k) / 2.0, r.y + (r.h - h * k) / 2.0, k);
+};
+
+// This canvas with units of pixels again, at `r`'s corner (cut to it).
+Canvas.on := proc(this: *Self, r: ui.Rect) -> Self {
+    c := this.view(r.x, r.y, 1.0);
+    return c&.cut(0.0, 0.0, r.w, r.h);
+};
+
+// This canvas, cut to a rectangle (in units).
+Canvas.cut := proc(this: *Self, x: f32, y: f32, w: f32, h: f32) -> Self {
+    c := this*;
+    c.clip = this.area(x, y, x + w, y + h, 0.0);
+    return c;
+};
+
+// Where a unit's point is, in pixels.
+Canvas.pixel_x := proc(this: *Self, x: f32) -> f32 { return x * this*.k + this*.ox };
+Canvas.pixel_y := proc(this: *Self, y: f32) -> f32 { return y * this*.k + this*.oy };
+
+to_pixel := proc(v: f32, floor: bool) -> i32 {
+    c := v;
+    if c < -100000.0 { c = -100000.0 }
+    if c > 100000.0 { c = 100000.0 }
+    return i32.from(math.floor(f64.from(c)) if floor else math.ceil(f64.from(c)));
+};
+
+// The pixels over (x0, y0)-(x1, y1) (units) and `margin` pixels more, in the clip.
+Canvas.area := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, margin: f32) -> Area {
+    k := this*.k;
+    a := Area{
+        .x0 = to_pixel(x0 * k + this*.ox - margin, true),
+        .y0 = to_pixel(y0 * k + this*.oy - margin, true),
+        .x1 = to_pixel(x1 * k + this*.ox + margin, false),
+        .y1 = to_pixel(y1 * k + this*.oy + margin, false),
+    };
+    c := this*.clip;
+    if a.x0 < c.x0 { a.x0 = c.x0 }
+    if a.y0 < c.y0 { a.y0 = c.y0 }
+    if a.x1 > c.x1 { a.x1 = c.x1 }
+    if a.y1 > c.y1 { a.y1 = c.y1 }
+    return a;
+};
+
+blend := proc.inline(p: *mut u32, c: Color, coverage: f32) {
+    a := u32.from(f32.from(c.a) * coverage + 0.5);
+    if a == 0 { return }
+    src := u32.from(c.r) << 16 | u32.from(c.g) << 8 | u32.from(c.b);
+    if a >= 255 {
+        p* = src;
+        return;
+    }
+    d := p*;
+    k := 255 - a;
+    r := (u32.from(c.r) * a + (d >> 16 & 0xff) * k + 127) / 255;
+    g := (u32.from(c.g) * a + (d >> 8 & 0xff) * k + 127) / 255;
+    b := (u32.from(c.b) * a + (d & 0xff) * k + 127) / 255;
+    p* = r << 16 | g << 8 | b;
+};
+
+// The whole canvas (its clip): `top` at y0 fading to `bottom` at y1 (units).
+Canvas.wash := proc(this: *Self, y0: f32, y1: f32, top: Color, bottom: Color) {
+    c := this*.clip;
+    width := usize.from(this*.width);
+    for py: in c.y0..c.y1 {
+        y := (f32.from(py) + 0.5 - this*.oy) / this*.k;
+        col := top.mix(bottom, (y - y0) / (y1 - y0));
+        row := usize.from(py) * width;
+        for px: in c.x0..c.x1 { blend(this*.pixels[row + usize.from(px)], col, 1.0) }
+    }
+};
+
+// How a shape is painted.
+Paint := union {
+    fill: Color,
+    fade: Fade,             // a colour going from top to bottom
+    edge: Edge,             // a line along the edge, inside
+    soft: Soft,             // blurred: a shadow, a glow
+};
+Fade := struct { top: Color, bottom: Color, y0: f32, y1: f32 };
+Edge := struct { color: Color, width: f32 };
+Soft := struct { color: Color, blur: f32 };
+
+TILE := 8;
+
+// Paints the shape whose distance (in units, negative inside) `sd` gives,
+// inside the box (x0, y0)-(x1, y1). The box is looked at in tiles: a tile
+// wholly in or out of the shape (by its centre's distance) is painted or
+// skipped at once, so only the tiles on the edge ask every pixel.
+Canvas.paint := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, sd: proc(f32, f32) -> f32, paint: Paint) {
+    k := this*.k;
+    grow: f32 = 0.0;            // units
+    reach: f32 = 0.5;           // pixels: how far from the edge coverage changes
+    inner: f32 = 0.5;           // full coverage below -inner (no full tile: -1e30)
+    color := Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    switch paint {
+        .fill => c: do { color = c }
+        .fade => f: do { color = f.top }
+        .edge => e: do {
+            color = e.color;
+            inner = 1.0e30;
+        }
+        .soft => b: do {
+            color = b.color;
+            grow = b.blur;
+            reach = b.blur * k;
+            inner = reach;
+        }
+    }
+    if color.a == 0 and paint != .fade { return }
+    a := this.area(x0 - grow, y0 - grow, x1 + grow, y1 + grow, 1.0);
+    pixels := this*.pixels;
+    stride := usize.from(this*.width);
+    with ty := a.y0 while ty < a.y1 {
+        ty1 := ty + TILE if ty + TILE < a.y1 else a.y1;
+        with tx := a.x0 while tx < a.x1 {
+            tx1 := tx + TILE if tx + TILE < a.x1 else a.x1;
+            // the tile's centre and how far its corners are from it (pixels)
+            cx := (f32.from(tx + tx1) / 2.0 - this*.ox) / k;
+            cy := (f32.from(ty + ty1) / 2.0 - this*.oy) / k;
+            r := length(f32.from(tx1 - tx), f32.from(ty1 - ty)) / 2.0;
+            d := sd(cx, cy) * k;
+            out := d - r >= reach;
+            if paint == .edge {
+                half := 0.0;
+                if paint.edge => e: { half = e.width * k / 2.0 }
+                if d + r <= -2.0 * half - 0.5 { out = true }
+            }
+            if !out {
+                full := d + r <= -inner;
+                for py: in ty..ty1 {
+                    y := (f32.from(py) + 0.5 - this*.oy) / k;
+                    row := usize.from(py) * stride;
+                    c := color;
+                    if paint.fade => f: { c = f.top.mix(f.bottom, (y - f.y0) / (f.y1 - f.y0)) }
+                    if full {
+                        for px: in tx..tx1 { blend(pixels[row + usize.from(px)], c, 1.0) }
+                        continue;
+                    }
+                    for px: in tx..tx1 {
+                        x := (f32.from(px) + 0.5 - this*.ox) / k;
+                        dp := sd(x, y) * k;
+                        cov: f32 = 0.0;
+                        switch paint {
+                            .fill do { cov = clamp01(0.5 - dp) }
+                            .fade do { cov = clamp01(0.5 - dp) }
+                            .edge => e: do {
+                                half := e.width * k / 2.0;
+                                cov = clamp01(0.5 - (absf(dp + half) - half));
+                            }
+                            .soft do { cov = 1.0 - smooth(-reach, reach, dp) }
+                        }
+                        if cov > 0.003 { blend(pixels[row + usize.from(px)], c, cov) }
+                    }
+                }
+            }
+            tx = tx1;
+        }
+        ty = ty1;
+    }
+};
+
+// Fills a shape (see `paint`).
+Canvas.shape := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, sd: proc(f32, f32) -> f32, color: Color) {
+    this.paint(x0, y0, x1, y1, sd, .{ .fill = color });
+};
+
+// The same, its colour going from `top` at y0 to `bottom` at y1.
+Canvas.shape_fade := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, sd: proc(f32, f32) -> f32, top: Color, bottom: Color) {
+    this.paint(x0, y0, x1, y1, sd, .{ .fade = .{ .top = top, .bottom = bottom, .y0 = y0, .y1 = y1 } });
+};
+
+// A line `width` units wide along the shape's edge, inside it.
+Canvas.edge := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, sd: proc(f32, f32) -> f32, width: f32, color: Color) {
+    this.paint(x0, y0, x1, y1, sd, .{ .edge = .{ .color = color, .width = width } });
+};
+
+// The shape blurred by `blur` units: a shadow or a glow.
+Canvas.soft := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, sd: proc(f32, f32) -> f32, blur: f32, color: Color) {
+    this.paint(x0, y0, x1, y1, sd, .{ .soft = .{ .color = color, .blur = blur } });
+};
+
+// ---- shapes by name
+
+Canvas.circle := proc(this: *Self, cx: f32, cy: f32, r: f32, color: Color) {
+    this.shape(cx - r, cy - r, cx + r, cy + r, proc(x: f32, y: f32) -> f32 { return sd_circle(x, y, cx, cy, r) }, color);
+};
+
+// A circle's outline, `width` wide, inside radius r.
+Canvas.ring := proc(this: *Self, cx: f32, cy: f32, r: f32, width: f32, color: Color) {
+    this.edge(cx - r, cy - r, cx + r, cy + r, proc(x: f32, y: f32) -> f32 { return sd_circle(x, y, cx, cy, r) }, width, color);
+};
+
+Canvas.glow := proc(this: *Self, cx: f32, cy: f32, r: f32, blur: f32, color: Color) {
+    this.soft(cx - r, cy - r, cx + r, cy + r, proc(x: f32, y: f32) -> f32 { return sd_circle(x, y, cx, cy, r) }, blur, color);
+};
+
+Canvas.rect := proc(this: *Self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    if w <= 0.0 or h <= 0.0 { return }
+    this.shape(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 { return sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r) }, color);
+};
+
+Canvas.rect_fade := proc(this: *Self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bottom: Color) {
+    if w <= 0.0 or h <= 0.0 { return }
+    this.shape_fade(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 { return sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r) }, top, bottom);
+};
+
+// A rectangle's outline, `width` wide, inside it.
+Canvas.frame := proc(this: *Self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Color) {
+    if w <= 0.0 or h <= 0.0 { return }
+    this.edge(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 { return sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r) }, width, color);
+};
+
+// A soft shadow of a rounded rectangle.
+Canvas.shadow := proc(this: *Self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, color: Color) {
+    this.soft(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 { return sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r) }, blur, color);
+};
+
+// A line with round ends.
+Canvas.line := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color) {
+    r := width / 2.0;
+    this.shape(minf(x0, x1) - r, minf(y0, y1) - r, maxf(x0, x1) + r, maxf(y0, y1) + r, proc(x: f32, y: f32) -> f32 { return sd_segment(x, y, x0, y0, x1, y1) - r }, color);
+};
+
+Canvas.triangle := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, color: Color) {
+    this.shape(minf(x0, minf(x1, x2)), minf(y0, minf(y1, y2)), maxf(x0, maxf(x1, x2)), maxf(y0, maxf(y1, y2)),
+        proc(x: f32, y: f32) -> f32 { return sd_triangle(x, y, x0, y0, x1, y1, x2, y2) }, color);
+};
+
+// An arc of a circle, `width` wide, from angle a0 to a1 (radians, 0 to the
+// right, growing clockwise as y goes down), with round ends.
+Canvas.arc := proc(this: *Self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, width: f32, color: Color) {
+    hw := width / 2.0;
+    // the ends, and the middle direction with the half opening
+    ex0 := cx + r * f32.from(math.cos(f64.from(a0)));
+    ey0 := cy + r * f32.from(math.sin(f64.from(a0)));
+    ex1 := cx + r * f32.from(math.cos(f64.from(a1)));
+    ey1 := cy + r * f32.from(math.sin(f64.from(a1)));
+    mid := (a0 + a1) / 2.0;
+    mx := f32.from(math.cos(f64.from(mid)));
+    my := f32.from(math.sin(f64.from(mid)));
+    cos_half := f32.from(math.cos(f64.from(absf(a1 - a0) / 2.0)));
+    this.shape(cx - r - hw, cy - r - hw, cx + r + hw, cy + r + hw, proc(x: f32, y: f32) -> f32 {
+        px := x - cx;
+        py := y - cy;
+        len := length(px, py);
+        // within the arc's opening: the distance to the circle; else to the nearer end
+        if (px * mx + py * my) >= cos_half * len { return absf(len - r) - hw }
+        return minf(length(x - ex0, y - ey0), length(x - ex1, y - ey1)) - hw;
+    }, color);
+};
+
+// ---------------------------------------------------------------- text
+
+// Draws text with its baseline at y, from x; returns its width (units).
+Canvas.text := proc(this: *Self, x: f32, baseline: f32, size: f32, font: Font, color: Color, f: Format) -> f32 {
+    buf: [512]u8 = undefined;
+    s := f.write_to(buf mut&[..]).ok orelse return 0.0;
+    return this.bytes(x, baseline, size, font, color, s);
+};
+
+// Text placed by `place` against x, its capitals centred on y.
+Canvas.label := proc(this: *Self, x: f32, cy: f32, size: f32, font: Font, color: Color, place: Align, f: Format) {
+    buf: [512]u8 = undefined;
+    s := f.write_to(buf mut&[..]).ok orelse return;
+    w := this.measure(size, font, s);
+    left := x;
+    if place == .center { left = x - w / 2.0 }
+    if place == .right { left = x - w }
+    _ = this.bytes(left, cy + size * CAP_HEIGHT / 2.0, size, font, color, s);
+};
+
+// How wide text is, in units.
+Canvas.measure := proc(this: *Self, size: f32, font: Font, s: *[]u8) -> f32 {
+    return text.width(this*.fonts.get(font), size, s);
+};
+
+Canvas.bytes := proc(this: *Self, x: f32, baseline: f32, size: f32, font: Font, color: Color, s: *[]u8) -> f32 {
+    fonts := this*.fonts;
+    tf := fonts.get(font);
+    font_id: u32 = 1 if font == .bold else 0;
+    k := this*.k;
+    px := size * k;
+    if px < 1.0 or px > 250.0 { return 0.0 }
+    sc := tf.scale(px);
+    pen := x * k + this*.ox;
+    base := to_pixel(baseline * k + this*.oy + 0.5, true);
+    stride := usize.from(this*.width);
+    clip := this*.clip;
+    prev: u32 = 0;
+    i: usize = 0;
+    while i < s.len {
+        (code:, n:) = text.next_char(s, i);
+        i += n;
+        gid := tf.glyph_index(code);
+        if prev != 0 { pen += tf.kerning(prev, gid) * sc }
+        prev = gid;
+        got := fonts*.atlas mut&.glyph(fonts*.a, tf, font_id, gid, px);
+        if got == .err {
+            // full: start again (glyphs come back as they are drawn)
+            fonts*.atlas mut&.clear();
+            got = fonts*.atlas mut&.glyph(fonts*.a, tf, font_id, gid, px);
+        }
+        if got.ok => g: {
+            gx := to_pixel(pen + 0.5, true) + i32.from(g.left);
+            gy := base + i32.from(g.top);
+            x0 := gx if gx > clip.x0 else clip.x0;
+            y0 := gy if gy > clip.y0 else clip.y0;
+            x1 := gx + i32.from(g.w) if gx + i32.from(g.w) < clip.x1 else clip.x1;
+            y1 := gy + i32.from(g.h) if gy + i32.from(g.h) < clip.y1 else clip.y1;
+            atlas := fonts*.atlas&;
+            for py: in y0..y1 {
+                src := (usize.from(g.y) + usize.from(py - gy)) * usize.from(atlas*.width) + usize.from(g.x);
+                row := usize.from(py) * stride;
+                for qx: in x0..x1 {
+                    cov := atlas*.pixels[src + usize.from(qx - gx)]*;
+                    if cov > 0 { blend(this*.pixels[row + usize.from(qx)], color, f32.from(cov) / 255.0) }
+                }
+            }
+        }
+        pen += tf.advance(gid) * sc;
+    }
+    return (pen - this*.ox) / k - x;
+};

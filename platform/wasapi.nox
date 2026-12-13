@@ -1,0 +1,222 @@
+// Sound out on Windows, through WASAPI (the system's own audio API since
+// Vista), in shared mode: the library's thread waits for the device's
+// event and fills what it has room for. WASAPI is COM: each object is a
+// pointer to a table of procedures, called here by their place in it.
+// (They are declared `.C`: on x86-64 and ARM64 Windows that is the same
+// convention as `.winapi`, and the compiler can't call a `.winapi`
+// procedure pointer yet.)
+std := import("std.nox");
+using std.prelude;
+thread := std.thread;
+atomic := std.atomic;
+types := import("types.nox");
+
+export {
+    Speakers,
+}
+
+MediaError := types.MediaError;
+SoundOptions := types.SoundOptions;
+
+Object := [*mut]u8;
+
+Guid := struct.ordered { a: u32, b: u16, c: u16, d: [8]u8 };
+
+CLSID_MMDeviceEnumerator := Guid{ .a = 0xbcde0395, .b = 0xe52f, .c = 0x467c, .d = [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e] };
+IID_IMMDeviceEnumerator := Guid{ .a = 0xa95664d2, .b = 0x9614, .c = 0x4f35, .d = [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6] };
+IID_IAudioClient := Guid{ .a = 0x1cb9ad4c, .b = 0xdbfa, .c = 0x4c32, .d = [0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2] };
+IID_IAudioRenderClient := Guid{ .a = 0xf294acfc, .b = 0x3146, .c = 0x4483, .d = [0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2] };
+SUBTYPE_IEEE_FLOAT := Guid{ .a = 0x00000003, .b = 0x0000, .c = 0x0010, .d = [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71] };
+
+WaveFormat := struct.ordered {
+    format_tag: u16,
+    channels: u16,
+    rate: u32,
+    bytes_per_second: u32,
+    block_align: u16,
+    bits: u16,
+    extra_size: u16,
+    valid_bits: u16,
+    channel_mask: u32,
+    sub_format: Guid,
+};
+
+extern "ole32" CoInitializeEx: proc.callconv(.winapi)(reserved: ?[*mut]u8, flags: u32) -> i32;
+extern "ole32" CoUninitialize: proc.callconv(.winapi)();
+extern "ole32" CoCreateInstance: proc.callconv(.winapi)(clsid: *Guid, outer: ?Object, context: u32, iid: *Guid, out: *mut ?Object) -> i32;
+extern "kernel32" CreateEventW: proc.callconv(.winapi)(attributes: ?[*mut]u8, manual: i32, initial: i32, name: ?[*]u16) -> ?[*mut]u8;
+extern "kernel32" CloseHandle: proc.callconv(.winapi)(handle: [*mut]u8) -> i32;
+extern "kernel32" WaitForSingleObject: proc.callconv(.winapi)(handle: [*mut]u8, ms: u32) -> u32;
+
+CLSCTX_ALL: u32 = 0x17;
+STREAMFLAGS: u32 = 0x00040000 | 0x80000000 | 0x08000000;     // event callback, convert to the device's format, good resampling
+
+// The procedure at `index` in an object's table.
+method := proc(obj: Object, index: usize) -> usize {
+    table := (*[*]usize).from(obj)*;
+    return table[index]*;
+};
+
+release := proc(obj: ?Object) {
+    if obj? => o: {
+        f := (*proc.callconv(.C)(this: Object) -> u32).from(method(o, 2));
+        _ = f*(o);
+    }
+};
+
+Shared := struct {
+    client: Object,             // IAudioClient
+    render_client: Object,      // IAudioRenderClient
+    event: [*mut]u8,
+    frames: u32,                // the device buffer's size, in frames
+    channels: usize,
+    running: atomic.Value(bool),
+};
+
+Speakers := struct {
+    shared: *mut Shared,
+    worker: thread.Thread,
+    rate: u32,
+    channels: u32,
+};
+
+hresult := proc(what: *str, code: i32) -> MediaError {
+    _ = code;
+    return .{ .sound = what };
+};
+
+// Gets the default output device ready; null and the reason when it can't.
+prepare := proc(options: SoundOptions, shared: *mut Shared) -> ?MediaError {
+    _ = CoInitializeEx(null, 0);        // multithreaded
+    enumerator: ?Object = null;
+    if CoCreateInstance(CLSID_MMDeviceEnumerator&, null, CLSCTX_ALL, IID_IMMDeviceEnumerator&, enumerator mut&) < 0 {
+        return hresult("no audio device enumerator"&, 0);
+    }
+    defer release(enumerator);
+    e := enumerator?;
+    device: ?Object = null;
+    get_default := (*proc.callconv(.C)(this: Object, flow: i32, role: i32, out: *mut ?Object) -> i32).from(method(e, 4));
+    if get_default*(e, 0, 0, device mut&) < 0 {
+        return hresult("no sound output device"&, 0);
+    }
+    defer release(device);
+    d := device?;
+    client: ?Object = null;
+    activate := (*proc.callconv(.C)(this: Object, iid: *Guid, context: u32, params: ?[*mut]u8, out: *mut ?Object) -> i32).from(method(d, 3));
+    if activate*(d, IID_IAudioClient&, CLSCTX_ALL, null, client mut&) < 0 {
+        return hresult("can't open the sound device"&, 0);
+    }
+    c := client?;
+    channels := u16.from(options.channels);
+    format := WaveFormat{
+        .format_tag = 0xfffe,
+        .channels = channels,
+        .rate = options.rate,
+        .bytes_per_second = options.rate * u32.from(channels) * 4,
+        .block_align = channels * 4,
+        .bits = 32,
+        .extra_size = 22,
+        .valid_bits = 32,
+        .channel_mask = 3 if channels == 2 else 4,
+        .sub_format = SUBTYPE_IEEE_FLOAT,
+    };
+    duration := i64.from(options.latency * 1.0e7);              // in 100 ns
+    initialize := (*proc.callconv(.C)(this: Object, mode: i32, flags: u32, duration: i64, period: i64, format: *WaveFormat, session: ?*Guid) -> i32).from(method(c, 3));
+    if initialize*(c, 0, STREAMFLAGS, duration, 0, format&, null) < 0 {
+        release(client);
+        return hresult("the sound device refused the format"&, 0);
+    }
+    frames: u32 = 0;
+    get_buffer_size := (*proc.callconv(.C)(this: Object, frames: *mut u32) -> i32).from(method(c, 4));
+    _ = get_buffer_size*(c, frames mut&);
+    render: ?Object = null;
+    get_service := (*proc.callconv(.C)(this: Object, iid: *Guid, out: *mut ?Object) -> i32).from(method(c, 14));
+    if get_service*(c, IID_IAudioRenderClient&, render mut&) < 0 {
+        release(client);
+        return hresult("no render client"&, 0);
+    }
+    event: [*mut]u8 = undefined;
+    if CreateEventW(null, 0, 0, null)? => made: {
+        event = made;
+    } else {
+        release(render);
+        release(client);
+        return hresult("no event"&, 0);
+    }
+    set_event := (*proc.callconv(.C)(this: Object, event: [*mut]u8) -> i32).from(method(c, 13));
+    _ = set_event*(c, event);
+    shared* = .{ .client = c, .render_client = render?, .event = event, .frames = frames, .channels = usize.from(channels), .running = .{ .raw = true } };
+    return null;
+};
+
+finish := proc(s: *mut Shared) {
+    stop := (*proc.callconv(.C)(this: Object) -> i32).from(method(s*.client, 11));
+    _ = stop*(s*.client);
+    release(s*.render_client);
+    release(s*.client);
+    _ = CloseHandle(s*.event);
+};
+
+with T: type {
+    Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
+        a := std.heap.allocator;
+        shared := a.create(Shared).ok orelse return .out_of_memory;
+        if prepare(options, shared)? => why: {
+            a.destroy(shared);
+            return .{ .err = why };
+        }
+        feed := proc(s: *mut Shared, user: *mut T) {
+            _ = CoInitializeEx(null, 0);
+            c := s*.client;
+            padding_of := (*proc.callconv(.C)(this: Object, padding: *mut u32) -> i32).from(method(c, 6));
+            get_buffer := (*proc.callconv(.C)(this: Object, frames: u32, data: *mut ?[*mut]u8) -> i32).from(method(s*.render_client, 3));
+            release_buffer := (*proc.callconv(.C)(this: Object, frames: u32, flags: u32) -> i32).from(method(s*.render_client, 4));
+            start := (*proc.callconv(.C)(this: Object) -> i32).from(method(c, 10));
+            // the first buffer full of silence, then start
+            data: ?[*mut]u8 = null;
+            if get_buffer*(s*.render_client, s*.frames, data mut&) >= 0 {
+                _ = release_buffer*(s*.render_client, s*.frames, 2);     // AUDCLNT_BUFFERFLAGS_SILENT
+            }
+            _ = start*(c);
+            while s*.running&.load(.acquire) {
+                _ = WaitForSingleObject(s*.event, 200);
+                padding: u32 = 0;
+                if padding_of*(c, padding mut&) < 0 {
+                    break;
+                }
+                room := s*.frames - padding;
+                if room == 0 {
+                    continue;
+                }
+                if get_buffer*(s*.render_client, room, data mut&) < 0 {
+                    continue;
+                }
+                if data? => bytes: {
+                    samples := ([*mut]f32).from(bytes)[0..usize.from(room) * s*.channels];
+                    render(user, samples);
+                }
+                _ = release_buffer*(s*.render_client, room, 0);
+            }
+            CoUninitialize();
+        };
+        switch thread.Thread.spawn(a, feed, (shared, state)) {
+            .ok => worker: do {
+                return Self{ .shared = shared, .worker = worker, .rate = options.rate, .channels = options.channels };
+            }
+            .err do {
+                finish(shared);
+                a.destroy(shared);
+                return .{ .sound = "can't start the sound thread"& };
+            }
+        }
+    };
+}
+
+Speakers.close := proc(this: *mut Self) {
+    shared := this*.shared;
+    shared*.running mut&.store(false, .release);
+    this*.worker.join();
+    finish(shared);
+    std.heap.allocator.destroy(shared);
+    this* = undefined;
+};

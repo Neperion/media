@@ -1,0 +1,149 @@
+// WAV (RIFF WAVE): PCM of 8, 16, 24 or 32 bits and floats of 32 or 64 bits,
+// read; written as 16-bit PCM or 32-bit float.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    decode,
+    encode,
+    Encoding,
+}
+
+Sound := types.Sound;
+SoundError := types.SoundError;
+Allocator := std.mem.Allocator;
+
+le16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
+};
+
+le32 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | le16(b, at + 2) << 16;
+};
+
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    if bytes.len < 12 or !bytes.starts_with("RIFF"&) or !bytes[8..12].eq("WAVE"&) {
+        return .unknown_format;
+    }
+    format: u32 = 0;
+    channels: u32 = 0;
+    rate: u32 = 0;
+    bits: u32 = 0;
+    have_format := false;
+    at: usize = 12;
+    while at + 8 <= bytes.len {
+        kind := bytes[at..at + 4];
+        len := usize.from(le32(bytes, at + 4));
+        body_at := at + 8;
+        if len > bytes.len - body_at {
+            // a data chunk cut short (or whose length was never written): what is there
+            if !kind.eq("data"&) {
+                return .truncated;
+            }
+            len = bytes.len - body_at;
+        }
+        if kind.eq("fmt "&) {
+            if len < 16 {
+                return .{ .corrupt = "a WAV format chunk too short"& };
+            }
+            format = le16(bytes, body_at);
+            channels = le16(bytes, body_at + 2);
+            rate = le32(bytes, body_at + 4);
+            bits = le16(bytes, body_at + 14);
+            if format == 0xfffe and len >= 26 {
+                format = le16(bytes, body_at + 24);        // the sub-format GUID's first two bytes
+            }
+            have_format = true;
+        } else if kind.eq("data"&) {
+            if !have_format {
+                return .{ .corrupt = "a WAV whose data comes before its format"& };
+            }
+            if channels == 0 or rate == 0 {
+                return .{ .corrupt = "a WAV with no channels or no rate"& };
+            }
+            float := format == 3;
+            if format != 1 and !float {
+                return .{ .unsupported = "WAV encodings other than PCM and float (ADPCM, A-law, ...)"& };
+            }
+            ok := (bits == 8 or bits == 16 or bits == 24 or bits == 32) if !float else (bits == 32 or bits == 64);
+            if !ok {
+                return .{ .unsupported = "this many bits a WAV sample"& };
+            }
+            size := usize.from(bits / 8);
+            frames := u64.from(len / (size * usize.from(channels)));
+            clip := try Sound.new(a, rate, channels, frames);
+            data := bytes[body_at..];
+            for s: in clip.samples, i: in 0.. {
+                e := i * size;
+                v: f32 = 0.0;
+                if float {
+                    if bits == 32 {
+                        v = f32.bitcast(le32(data, e));
+                    } else {
+                        v = f32.from(f64.bitcast(u64.from(le32(data, e)) | u64.from(le32(data, e + 4)) << 32));
+                    }
+                } else {
+                    switch bits {
+                        8 do { v = (f32.from(data[e]*) - 128.0) / 128.0 }
+                        16 do { v = f32.from(i16.bitcast(u16.truncate(le16(data, e)))) / 32768.0 }
+                        24 do {
+                            raw := le16(data, e) | u32.from(data[e + 2]*) << 16;
+                            v = f32.from(i32.bitcast(raw << 8) >> 8) / 8388608.0;
+                        }
+                        else { v = f32.from(f64.from(i32.bitcast(le32(data, e))) / 2147483648.0) }
+                    }
+                }
+                s* = v;
+            }
+            return clip;
+        }
+        at = body_at + len + (len & 1);         // chunks are padded to even lengths
+    }
+    return .{ .corrupt = "a WAV without data"& };
+};
+
+Encoding := union { pcm16:, float32: };
+
+// The sound as a WAV file, allocated with `a`: 16-bit PCM (samples past
+// -1 and 1 are clipped) or 32-bit floats.
+encode := proc(a: Allocator, clip: *Sound, encoding: Encoding) -> Result(SoundError, *mut []u8) {
+    size: usize = 2 if encoding == .pcm16 else 4;
+    data_len := clip*.samples.len * size;
+    if data_len > 0xffffffff - 44 {
+        return .too_large;
+    }
+    out := a.alloc(u8, 44 + data_len).ok orelse return .out_of_memory;
+    put16 := proc(at: usize, v: u32) {
+        out[at]* = u8.truncate(v);
+        out[at + 1]* = u8.truncate(v >> 8);
+    };
+    put32 := proc(at: usize, v: u32) {
+        out[at]* = u8.truncate(v);
+        out[at + 1]* = u8.truncate(v >> 8);
+        out[at + 2]* = u8.truncate(v >> 16);
+        out[at + 3]* = u8.truncate(v >> 24);
+    };
+    std.mem.copy(out[0..4], "RIFF"&);
+    put32(4, u32.from(36 + data_len));
+    std.mem.copy(out[8..16], "WAVEfmt "&);
+    put32(16, 16);
+    put16(20, 1 if encoding == .pcm16 else 3);
+    put16(22, clip*.channels);
+    put32(24, clip*.rate);
+    put32(28, clip*.rate * clip*.channels * u32.from(size));
+    put16(32, clip*.channels * u32.from(size));
+    put16(34, u32.from(size * 8));
+    std.mem.copy(out[36..40], "data"&);
+    put32(40, u32.from(data_len));
+    for s: in clip*.samples, i: in 0.. {
+        e := 44 + i * size;
+        if encoding == .pcm16 {
+            v := std.math.clamp(s*, -1.0, 1.0) * 32767.0;
+            put16(e, u32.from(u16.bitcast(i16.from(std.math.round(v)))));
+        } else {
+            put32(e, u32.bitcast(s*));
+        }
+    }
+    return out;
+};

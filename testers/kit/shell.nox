@@ -1,0 +1,347 @@
+// What every tester shares: its window, its UI (nox-ui) and the canvas its
+// pictures are drawn with, the look, and the pace of its frames.
+//
+//     App.step := proc(this: *mut Self) -> bool {
+//         s := this*.shell mut&;
+//         for e: in s.poll() { ... }
+//         if s.wants_frame() {
+//             u := s.begin_ui();
+//             ...the UI, with boxes for the pictures (s.place)...
+//             if s.end_ui() {
+//                 ...what doesn't move, onto the base (s.base(), s.rect_of)...
+//             }
+//             c := s.frame();
+//             ...what moves...
+//             s.present();
+//         }
+//         return s.next();
+//     };
+//
+// The base (the background, the UI, the still pictures) is drawn again
+// only when the UI's draw list changes or `invalidate` says so: a frame is
+// the base copied, and what moves over it.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../../media.nox");
+ui := import("../../../nox-ui/ui.nox");
+canvas := import("canvas.nox");
+
+export {
+    Shell,
+    Rect,
+    Look,
+    LOOK,
+    theme,
+}
+
+web := builtin.target.arch == .wasm32;
+MAX_W := 3840;
+MAX_H := 2160;
+static pixels: [MAX_W * MAX_H]u32 = undefined;
+static backdrop: [MAX_W * MAX_H]u32 = undefined;      // the window's background, kept for its size
+static base_pixels: [MAX_W * MAX_H]u32 = undefined;   // the background, the UI and what doesn't move
+static events: [256]media.Event = undefined;
+
+Rect := ui.Rect;
+Color := ui.Color;
+rgb := ui.rgb;
+rgba := ui.rgba;
+
+// The testers' colours.
+Look := struct {
+    top: Color,             // the window, at the top
+    bottom: Color,          // and at the bottom
+    card: Color,            // boxes on it
+    card_edge: Color,
+    well: Color,            // sunk places: tracks, wells
+    text: Color,
+    dim: Color,
+    faint: Color,
+    accent: Color,
+    accent_soft: Color,
+    good: Color,
+    warn: Color,
+    bad: Color,
+    // a picture's parts (a controller's shell, a key's cap)
+    body_top: Color,
+    body_bottom: Color,
+    body_edge: Color,
+    part: Color,
+    part_edge: Color,
+};
+
+LOOK := Look{
+    .top = rgb(0x161a23),
+    .bottom = rgb(0x0c0e13),
+    .card = rgba(0x1b1f29e6),
+    .card_edge = rgb(0x2a303d),
+    .well = rgb(0x0e1016),
+    .text = rgb(0xeef1f7),
+    .dim = rgb(0x8d95a7),
+    .faint = rgb(0x4f5667),
+    .accent = rgb(0x6d9cff),
+    .accent_soft = rgba(0x6d9cff40),
+    .good = rgb(0x4fd18b),
+    .warn = rgb(0xffc35a),
+    .bad = rgb(0xff6b6b),
+    .body_top = rgb(0x323846),
+    .body_bottom = rgb(0x1f232d),
+    .body_edge = rgb(0x4a5263),
+    .part = rgb(0x262b36),
+    .part_edge = rgb(0x3b4252),
+};
+
+// nox-ui's dark theme in the testers' colours (the window is see-through:
+// the shell paints it first).
+theme := proc() -> ui.Theme {
+    t := ui.Theme.dark();
+    t.background = rgba(0x00000000);
+    t.panel = rgb(0x1b1f29);
+    t.border = rgb(0x2a303d);
+    t.text = LOOK.text;
+    t.text_dim = LOOK.dim;
+    t.accent = LOOK.accent;
+    t.hover = rgb(0x262b37);
+    t.field = rgb(0x0f1218);
+    t.radius = 8.0;
+    t.button.fill = rgb(0x252a35);
+    t.button.hover = rgb(0x2e3441);
+    t.button.press = rgb(0x1e222b);
+    t.button.border = rgb(0x353c4b);
+    t.button.radius = 8.0;
+    t.primary.fill = LOOK.accent;
+    t.primary.border = LOOK.accent;
+    t.primary.hover = rgb(0x86adff);
+    t.primary.press = rgb(0x5a88ea);
+    t.primary.radius = 8.0;
+    return t;
+};
+
+Shell := struct {
+    win: media.Window,
+    u: ui.Ui,
+    fonts: canvas.Fonts,
+    got: usize = 0,
+    size: [2]u32 = [0, 0],          // what is drawn: the window, up to MAX_W x MAX_H
+    start: f64 = 0.0,
+    now: f64 = 0.0,                 // seconds since the start
+    dt: f32 = 0.0,                  // since the frame before
+    drawn: bool = false,
+    animate: bool = false,          // a picture moves: draw the next frame even without events
+    running: bool = true,
+    frames: usize = 0,
+    stop_after: usize = 0,          // `-- N`: stop after N frames (tests)
+    shot: ?*str = null,             // `-- N picture.png`: and keep the last frame
+    demo: bool = false,             // `-- N picture.png demo`: show made-up input (pictures for the README)
+    backdrop_size: [2]u32 = [0, 0],
+    backdrop_scale: f32 = 0.0,
+    stale: bool = true,             // the base must be drawn again
+    next_at: f64 = 0.0,             // when the next frame is due (moving pictures)
+    last_cmds: List(ui.Cmd) = .{ },  // the draw list the base has
+    last_text: List(u8) = .{ },
+};
+
+// Opens the window (`size` in normal pixels: bigger on a high-DPI screen);
+// null (and the reason printed) when there is none.
+Shell.open := proc(title: *str, size: [2]u32) -> ?Self {
+    switch media.Window.open(.{ .title = title, .size = size, .scaled = true }) {
+        .ok => w: do {
+            s := Self{ .win = w, .u = ui.Ui.new(std.heap.allocator, theme()), .fonts = canvas.Fonts.new(std.heap.allocator) };
+            s.u.scale = s.win&.scale();
+            s.start = media.seconds();
+            args := std.process.args();
+            if args.len >= 2 { s.stop_after = usize.parse(args[1]*, 10).ok orelse 0 }
+            if args.len >= 3 { s.shot = args[2]* }
+            if args.len >= 4 { s.demo = args[3]*.eq("demo"&) }
+            return s;
+        }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return null;
+        }
+    }
+};
+
+// The UI's clipboard is the system's (once the shell stays put: a static).
+Shell.use_clipboard := proc(this: *mut Self) {
+    this*.u.clipboard = ui.Clipboard.window(this*.win mut&);
+};
+
+// The events since the last frame (`.quit` stops the loop by itself).
+Shell.poll := proc(this: *mut Self) -> *mut []media.Event {
+    got := this*.win mut&.poll(events mut&[..]);
+    this*.got = got.len;
+    for e: in got {
+        if e* == .quit { this*.running = false }
+    }
+    now := media.seconds() - this*.start;
+    this*.dt = f32.from(now - this*.now);
+    if this*.dt > 0.1 { this*.dt = 0.1 }
+    this*.now = now;
+    size := this*.win&.size();
+    this*.size = [size[0] if size[0] < MAX_W else MAX_W, size[1] if size[1] < MAX_H else MAX_H];
+    return got;
+};
+
+// Whether to draw this frame: something happened or moves.
+Shell.wants_frame := proc(this: *Self) -> bool {
+    return this*.running and (this*.got > 0 or !this*.drawn or this*.animate or this*.u&.busy());
+};
+
+Shell.begin_ui := proc(this: *mut Self) -> *mut ui.Ui {
+    this*.u mut&.begin(this*.size, events&[0..this*.got]);
+    return this*.u mut&;
+};
+
+// Lays out the UI; when its draw list changed (or the window, or after
+// `invalidate`), draws the base again: the background and the UI. True
+// then: the still pictures go onto `base()` next.
+Shell.end_ui := proc(this: *mut Self) -> bool {
+    list := this*.u mut&.end();
+    w := this*.size[0];
+    h := this*.size[1];
+    k := this*.u.scale;
+    n := usize.from(w) * usize.from(h);
+    if this*.backdrop_size[0] != w or this*.backdrop_size[1] != h or this*.backdrop_scale != k {
+        b := canvas.Canvas.new(backdrop mut&[0..n], w, h, this*.fonts mut&);
+        b&.wash(0.0, f32.from(h), LOOK.top, LOOK.bottom);
+        // a soft light from the top
+        b&.glow(f32.from(w) * 0.5, -260.0 * k, 420.0 * k, 360.0 * k, rgba(0x6d9cff12));
+        this*.backdrop_size = [w, h];
+        this*.backdrop_scale = k;
+        this*.stale = true;
+    }
+    if !this*.stale and same_list(this, list) { return false }
+    // keep this list, to compare the next one with
+    a := std.heap.allocator;
+    this*.last_cmds mut&.clear();
+    this*.last_text mut&.clear();
+    if this*.last_cmds mut&.extend(a, list.cmds) == .err or this*.last_text mut&.extend(a, list.text) == .err {
+        this*.last_cmds mut&.clear();       // (compares unequal: drawn again next time)
+    }
+    view := base_pixels mut&[0..n];
+    std.mem.copy(view, backdrop&[0..n]);
+    ui.render(list, this*.u.fonts mut&, view, w, h);
+    this*.stale = false;
+    return true;
+};
+
+same_list := proc(this: *Shell, list: ui.DrawList) -> bool {
+    if list.cmds.len != this*.last_cmds.elems.len or !list.text.eq(this*.last_text.elems) { return false }
+    for a: in list.cmds, b: in this*.last_cmds.elems {
+        if !same_cmd(a*, b*) { return false }
+    }
+    return true;
+};
+
+same_rect := proc(a: Rect, b: Rect) -> bool {
+    return a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h;
+};
+
+same_color := proc(a: Color, b: Color) -> bool {
+    return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
+};
+
+same_cmd := proc(a: ui.Cmd, b: ui.Cmd) -> bool {
+    switch a {
+        .rect => x: do {
+            if b.rect => y: { return same_rect(x.rect, y.rect) and same_color(x.fill, y.fill) and x.radius == y.radius and x.border == y.border and same_color(x.border_color, y.border_color) }
+            return false;
+        }
+        .text => x: do {
+            if b.text => y: { return x.x == y.x and x.baseline == y.baseline and x.start == y.start and x.len == y.len and x.font == y.font and same_color(x.color, y.color) }
+            return false;
+        }
+        .clip => x: do {
+            if b.clip => y: { return same_rect(x, y) }
+            return false;
+        }
+    }
+};
+
+// Draw the base again at the next frame (what is still changed).
+Shell.invalidate := proc(this: *mut Self) {
+    this*.stale = true;
+};
+
+// The canvas on the base, in pixels: for what doesn't move (after `end_ui`
+// said it drew the base).
+Shell.base := proc(this: *mut Self) -> canvas.Canvas {
+    n := usize.from(this*.size[0]) * usize.from(this*.size[1]);
+    return canvas.Canvas.new(base_pixels mut&[0..n], this*.size[0], this*.size[1], this*.fonts mut&);
+};
+
+// This frame: the base copied; the canvas for what moves over it.
+Shell.frame := proc(this: *mut Self) -> canvas.Canvas {
+    n := usize.from(this*.size[0]) * usize.from(this*.size[1]);
+    view := pixels mut&[0..n];
+    std.mem.copy(view, base_pixels&[0..n]);
+    return canvas.Canvas.new(view, this*.size[0], this*.size[1], this*.fonts mut&);
+};
+
+// A box for a picture, in the UI: its index for `rect_of`.
+Shell.place := proc(this: *mut Self, name: *str, b: ui.Box) -> u32 {
+    u := this*.u mut&;
+    return u.leaf(u.id_of(name), b);
+};
+
+// Where an element ended up, in pixels (after `end_ui`; until the next
+// `begin_ui`, the last frame's).
+Shell.rect_of := proc(this: *Self, i: u32) -> Rect {
+    if usize.from(i) >= this*.u.elements.elems.len { return .{ } }
+    e := this*.u&.element(i);
+    k := this*.u.scale;
+    return .{ .x = e*.x * k, .y = e*.y * k, .w = e*.w * k, .h = e*.h * k };
+};
+
+Shell.present := proc(this: *mut Self) {
+    w := this*.size[0];
+    h := this*.size[1];
+    this*.win mut&.present(pixels&[0..usize.from(w) * usize.from(h)], w, h);
+    this*.drawn = true;
+};
+
+// Ends the frame: false when the program stops.
+Shell.next := proc(this: *mut Self) -> bool {
+    if !this*.running { return this.close() }
+    this*.frames += 1;
+    if this*.stop_after > 0 and this*.frames >= this*.stop_after {
+        if this*.shot? => path: { save(path, this*.size[0], this*.size[1]) }
+        return this.close();
+    }
+    if !web {
+        // 60 frames a second while something moves; a quick look for
+        // events every 8 ms otherwise (a page calls the frame at its own pace)
+        now := media.seconds() - this*.start;
+        wait := 0.008;
+        if this*.animate {
+            this*.next_at += 1.0 / 60.0;
+            if this*.next_at < now { this*.next_at = now }
+            wait = this*.next_at - now;
+        } else {
+            this*.next_at = now;
+        }
+        if wait > 0.0 { _ = std.time.sleep(std.Stream.blocking(), u64.from(wait * 1.0e9)) }
+    }
+    return true;
+};
+
+Shell.close := proc(this: *mut Self) -> bool {
+    this*.running = false;
+    this*.win mut&.close();
+    return false;
+};
+
+// Keeps the last frame as a picture (tests: `nox run testers/x.nox -- 30 x.png`).
+save := proc(path: *str, w: u32, h: u32) {
+    if web { return }
+    a := std.heap.allocator;
+    pic := media.image.Image.new(a, w, h).ok orelse return;
+    for p: in pic.pixels, q: in pixels&[0..usize.from(w) * usize.from(h)] {
+        v := q*;
+        p* = .{ .r = u8.truncate(v >> 16), .g = u8.truncate(v >> 8), .b = u8.truncate(v), .a = 255 };
+    }
+    bytes := media.image.png.encode(a, pic&).ok orelse return;
+    _ = std.fs.write_file(std.Stream.blocking(), path, bytes);
+};

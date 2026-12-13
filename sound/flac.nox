@@ -1,0 +1,397 @@
+// FLAC: lossless audio, read (every bit depth up to 32, every channel
+// layout, fixed and LPC predictors, both Rice codings). The MD5 isn't
+// checked; each frame's CRC-16 is.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    decode,
+}
+
+Sound := types.Sound;
+SoundError := types.SoundError;
+Allocator := std.mem.Allocator;
+
+MAX_BLOCK := 65535;
+
+// Reads bits from the most significant one down (FLAC's order).
+Bits := struct {
+    bytes: *[]u8,
+    at: usize = 0,              // the next byte to load
+    cache: u64 = 0,
+    count: u32 = 0,             // bits in `cache`, at its top
+};
+
+Bits.read := proc(this: *mut Self, n: u32) -> Result(SoundError, u32) {
+    if n == 0 {
+        return 0;
+    }
+    while this*.count < n {
+        if this*.at >= this*.bytes.len {
+            return .truncated;
+        }
+        this*.cache |= u64.from(this*.bytes[this*.at]*) << u64.from(56 - this*.count);
+        this*.at += 1;
+        this*.count += 8;
+    }
+    v := u32.truncate(this*.cache >> u64.from(64 - n));
+    this*.cache <<= u64.from(n);
+    this*.count -= n;
+    return v;
+};
+
+Bits.signed := proc(this: *mut Self, n: u32) -> Result(SoundError, i32) {
+    if n == 0 {
+        return 0;
+    }
+    v := try this.read(n);
+    shift := 32 - n;
+    return i32.bitcast(v << shift) >> i32.from(shift);
+};
+
+// Zeros up to a 1, counted.
+Bits.unary := proc(this: *mut Self) -> Result(SoundError, u32) {
+    n: u32 = 0;
+    while true {
+        if this*.count == 0 {
+            if this*.at >= this*.bytes.len {
+                return .truncated;
+            }
+            this*.cache = u64.from(this*.bytes[this*.at]*) << 56;
+            this*.at += 1;
+            this*.count = 8;
+        }
+        zeros := std.math.min(u32.from(std.math.clz(this*.cache)), this*.count);
+        if zeros < this*.count {
+            this*.cache <<= u64.from(zeros + 1);
+            this*.count -= zeros + 1;
+            return n + zeros;
+        }
+        n += this*.count;
+        this*.cache = 0;
+        this*.count = 0;
+    }
+    return n;
+};
+
+// Drops the bits up to the next byte.
+Bits.align := proc(this: *mut Self) {
+    drop := this*.count % 8;
+    this*.cache <<= u64.from(drop);
+    this*.count -= drop;
+};
+
+// Where the next byte comes from (after `align`).
+Bits.position := proc(this: *Self) -> usize {
+    return this*.at - usize.from(this*.count / 8);
+};
+
+Bits.seek := proc(this: *mut Self, at: usize) {
+    this*.at = at;
+    this*.cache = 0;
+    this*.count = 0;
+};
+
+
+dropped := proc(a: Allocator, clip: *mut Sound, e: SoundError) -> SoundError {
+    clip.drop(a);
+    return e;
+};
+
+Info := struct {
+    rate: u32,
+    channels: u32,
+    bits: u32,
+    total: u64,                 // frames, 0 if unknown
+    max_block: u32,
+};
+
+// (Past an ID3v2 tag at the start, which some tools put there.)
+decode := proc(a: Allocator, file: *[]u8) -> Result(SoundError, Sound) {
+    bytes := types.after_id3(file);
+    if !bytes.starts_with("fLaC"&) {
+        return .unknown_format;
+    }
+    info: ?Info = null;
+    at: usize = 4;
+    last := false;
+    while !last {
+        if at + 4 > bytes.len {
+            return .truncated;
+        }
+        last = bytes[at]* & 0x80 != 0;
+        kind := bytes[at]* & 0x7f;
+        len := usize.from(bytes[at + 1]*) << 16 | usize.from(bytes[at + 2]*) << 8 | usize.from(bytes[at + 3]*);
+        at += 4;
+        if len > bytes.len - at {
+            return .truncated;
+        }
+        if kind == 0 {
+            b := Bits{ .bytes = bytes[at..at + len] };
+            _ = try b mut&.read(16);                       // the smallest block
+            max_block := try b mut&.read(16);
+            _ = try b mut&.read(24);
+            _ = try b mut&.read(24);
+            rate := try b mut&.read(20);
+            channels := (try b mut&.read(3)) + 1;
+            bits := (try b mut&.read(5)) + 1;
+            total := u64.from(try b mut&.read(4)) << 32 | u64.from(try b mut&.read(32));
+            info = .{ .rate = rate, .channels = channels, .bits = bits, .total = total, .max_block = max_block };
+        }
+        at += len;
+    }
+    i := info? orelse return .{ .corrupt = "a FLAC stream without STREAMINFO"& };
+    if i.rate == 0 {
+        return .{ .corrupt = "a FLAC stream with no sample rate"& };
+    }
+    // the frames: into a growing buffer when the total isn't known
+    capacity := i.total if i.total > 0 else u64.from(std.math.max(i.max_block, 4096)) * 16;
+    clip := try Sound.new(a, i.rate, i.channels, capacity);
+    frames: u64 = 0;
+    work := a.alloc(i64, MAX_BLOCK * 8).ok orelse return dropped(a, clip mut&, .out_of_memory);
+    defer a.free(work);
+    b := Bits{ .bytes = bytes, .at = at };
+    while b&.position() + 2 <= bytes.len {
+        if i.total > 0 and frames >= i.total {
+            break;
+        }
+        switch frame(b mut&, i, work) {
+            .ok => n: do {
+                if n == 0 {
+                    break;
+                }
+                if (frames + u64.from(n)) * u64.from(i.channels) > u64.from(clip.samples.len) {
+                    bigger := a.realloc(clip.samples, clip.samples.len * 2 + usize.from(n) * usize.from(i.channels)).ok orelse return dropped(a, clip mut&, .out_of_memory);
+                    clip.samples = bigger;
+                }
+                // interleave, scaled to -1..1
+                scale := 1.0 / f64.from(u64.from(1) << u64.from(i.bits - 1));
+                for k: in 0..usize.from(n) {
+                    for ch: in 0..usize.from(i.channels) {
+                        clip.samples[(usize.from(frames) + k) * usize.from(i.channels) + ch]* = f32.from(f64.from(work[ch * MAX_BLOCK + k]*) * scale);
+                    }
+                }
+                frames += u64.from(n);
+            }
+            .err => e: do {
+                clip mut&.drop(a);
+                return .{ .err = e };
+            }
+        }
+    }
+    used := usize.from(frames) * usize.from(i.channels);
+    if used < clip.samples.len {
+        clip.samples = a.realloc(clip.samples, used).ok orelse return dropped(a, clip mut&, .out_of_memory);
+    }
+    return clip;
+};
+
+// CRC-16 of a frame (polynomial 0x8005), its table made while compiling.
+CRC16 := crc16_table();
+
+crc16_table := proc() -> [256]u16 {
+    t: [256]u16 = [0].repeat(256);
+    for n: in 0..256 {
+        c := u32.from(n) << 8;
+        for _ in 0..8 {
+            c = ((c << 1) ^ 0x8005 if c & 0x8000 != 0 else c << 1) & 0xffff;
+        }
+        t[n] = u16.truncate(c);
+    }
+    return t;
+};
+
+crc16 := proc(bytes: *[]u8) -> u16 {
+    c: u16 = 0;
+    for x: in bytes {
+        c = u16.truncate(u32.from(c) << 8) ^ CRC16[usize.from((c >> 8) ^ u16.from(x*))];
+    }
+    return c;
+};
+
+// One frame into `work` (channel c's samples at c * MAX_BLOCK); how many
+// samples a channel, 0 at the end of the data.
+frame := proc(b: *mut Bits, info: Info, work: *mut []i64) -> Result(SoundError, u32) {
+    start := b.position();
+    sync := try b.read(15);
+    if sync != 0x7ffc {
+        // the end, or padding after the last frame
+        return 0;
+    }
+    _ = try b.read(1);                      // blocking strategy
+    size_code := try b.read(4);
+    rate_code := try b.read(4);
+    layout := try b.read(4);
+    bits_code := try b.read(3);
+    _ = try b.read(1);
+    // the frame or sample number, UTF-8 style
+    first := try b.read(8);
+    extra: u32 = 0;
+    if first & 0x80 != 0 {
+        mask: u32 = 0x40;
+        while first & mask != 0 and mask > 1 {
+            extra += 1;
+            mask >>= 1;
+        }
+    }
+    for _ in 0..extra { _ = try b.read(8) }
+    block: u32 = 0;
+    switch size_code {
+        0 do { return .{ .corrupt = "a FLAC frame with the reserved block size"& } }
+        1 do { block = 192 }
+        2, 3, 4, 5 do { block = 576 << (size_code - 2) }
+        6 do { block = (try b.read(8)) + 1 }
+        7 do { block = (try b.read(16)) + 1 }
+        else { block = 256 << (size_code - 8) }
+    }
+    switch rate_code {
+        12 do { _ = try b.read(8) }
+        13, 14 do { _ = try b.read(16) }
+        15 do { return .{ .corrupt = "a FLAC frame with an invalid rate"& } }
+        else { }
+    }
+    bits := info.bits;
+    switch bits_code {
+        0 do { }
+        1 do { bits = 8 }
+        2 do { bits = 12 }
+        4 do { bits = 16 }
+        5 do { bits = 20 }
+        6 do { bits = 24 }
+        7 do { bits = 32 }
+        else { return .{ .corrupt = "a FLAC frame with a reserved sample size"& } }
+    }
+    if bits != info.bits {
+        return .{ .unsupported = "FLAC frames of another sample size than the stream's"& };
+    }
+    _ = try b.read(8);                      // the header's CRC-8
+    channels: u32 = layout + 1 if layout < 8 else 2;
+    if layout > 10 {
+        return .{ .corrupt = "a FLAC frame with a reserved channel layout"& };
+    }
+    if channels != info.channels {
+        return .{ .corrupt = "a FLAC frame with another channel count than the stream's"& };
+    }
+    if block > MAX_BLOCK {
+        return .{ .corrupt = "a FLAC block too large"& };
+    }
+    for ch: in 0..channels {
+        // the side channel has one bit more
+        side := (layout == 8 and ch == 1) or (layout == 9 and ch == 0) or (layout == 10 and ch == 1);
+        out := work[usize.from(ch) * MAX_BLOCK..usize.from(ch) * MAX_BLOCK + usize.from(block)];
+        try subframe(b, bits + 1 if side else bits, out);
+    }
+    // stereo decorrelation
+    left := work[0..usize.from(block)];
+    right := work[MAX_BLOCK..MAX_BLOCK + usize.from(block)];
+    switch layout {
+        8 do { for k: in 0..usize.from(block) { right[k]* = left[k]* - right[k]* } }
+        9 do { for k: in 0..usize.from(block) { left[k]* = left[k]* + right[k]* } }
+        10 do {
+            for k: in 0..usize.from(block) {
+                mid := left[k]* << 1 | (right[k]* & 1);
+                side := right[k]*;
+                left[k]* = (mid + side) >> 1;
+                right[k]* = (mid - side) >> 1;
+            }
+        }
+        else { }
+    }
+    b.align();
+    end := b.position();
+    got := try b.read(16);
+    if crc16(b*.bytes[start..end]) != u16.truncate(got) {
+        return .{ .corrupt = "a FLAC frame whose CRC doesn't match"& };
+    }
+    return block;
+};
+
+FIXED: [5][4]i64 = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]];
+
+subframe := proc(b: *mut Bits, bits: u32, out: *mut []i64) -> Result(SoundError) {
+    _ = try b.read(1);
+    kind := try b.read(6);
+    wasted: u32 = 0;
+    if (try b.read(1)) == 1 {
+        wasted = (try b.unary()) + 1;
+    }
+    width := bits - wasted;
+    n := out.len;
+    if kind == 0 {
+        v := i64.from(try b.signed(width));
+        for s: in out { s* = v }
+    } else if kind == 1 {
+        for s: in out { s* = i64.from(try b.signed(width)) }
+    } else if kind >= 8 and kind <= 12 {
+        order := usize.from(kind - 8);
+        if order > n { return .{ .corrupt = "a FLAC predictor longer than its block"& } }
+        for k: in 0..order { out[k]* = i64.from(try b.signed(width)) }
+        try residual(b, order, out);
+        c := FIXED[order];
+        for k: in order..n {
+            sum: i64 = 0;
+            for j: in 0..order { sum += c[j] * out[k - 1 - j]* }
+            out[k]* += sum;
+        }
+    } else if kind >= 32 {
+        order := usize.from(kind - 31);
+        if order > n { return .{ .corrupt = "a FLAC predictor longer than its block"& } }
+        for k: in 0..order { out[k]* = i64.from(try b.signed(width)) }
+        precision := (try b.read(4)) + 1;
+        if precision == 16 { return .{ .corrupt = "a FLAC predictor of invalid precision"& } }
+        shift := try b.signed(5);
+        if shift < 0 { return .{ .unsupported = "a FLAC predictor with a negative shift"& } }
+        coefs: [32]i64 = [0].repeat(32);
+        for j: in 0..order { coefs[j] = i64.from(try b.signed(precision)) }
+        try residual(b, order, out);
+        for k: in order..n {
+            sum: i64 = 0;
+            for j: in 0..order { sum += coefs[j] * out[k - 1 - j]* }
+            out[k]* += sum >> i64.from(shift);
+        }
+    } else {
+        return .{ .corrupt = "a FLAC subframe of a reserved kind"& };
+    }
+    if wasted > 0 {
+        for s: in out { s* <<= i64.from(wasted) }
+    }
+    return .ok;
+};
+
+// The residual after the first `order` samples, Rice-coded, added there.
+residual := proc(b: *mut Bits, order: usize, out: *mut []i64) -> Result(SoundError) {
+    method := try b.read(2);
+    if method > 1 {
+        return .{ .corrupt = "a FLAC residual of a reserved coding"& };
+    }
+    param_bits: u32 = 4 if method == 0 else 5;
+    escape: u32 = 15 if method == 0 else 31;
+    partitions := usize.from(1) << usize.from(try b.read(4));
+    each := out.len / partitions;
+    if each * partitions != out.len or each < order and partitions > 1 {
+        return .{ .corrupt = "FLAC partitions that don't divide the block"& };
+    }
+    k := order;
+    for p: in 0..partitions {
+        count := each - order if p == 0 else each;
+        if each < order { return .{ .corrupt = "a FLAC partition shorter than the predictor"& } }
+        param := try b.read(param_bits);
+        if param == escape {
+            raw := try b.read(5);
+            for _ in 0..count {
+                out[k]* = i64.from(try b.signed(raw));
+                k += 1;
+            }
+        } else {
+            for _ in 0..count {
+                q := try b.unary();
+                r := try b.read(param);
+                v := u64.from(q) << u64.from(param) | u64.from(r);
+                out[k]* = i64.bitcast(v >> 1) ^ -i64.bitcast(v & 1);
+                k += 1;
+            }
+        }
+    }
+    return .ok;
+};

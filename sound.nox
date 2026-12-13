@@ -1,0 +1,54 @@
+// media.sound: sound files read and written, in Nox: WAV, FLAC and Ogg
+// Vorbis (read), WAV (write). Usable without the rest of the media
+// library.
+//
+//     sound := import("media/sound.nox");
+//     clip := try sound.decode(a, bytes);      // the format from its first bytes
+//     defer clip mut&.drop(a);
+//     clip.samples: interleaved f32 from -1 to 1, clip.channels a frame
+std := import("std.nox");
+using std.prelude;
+types := import("sound/types.nox");
+wav_codec := import("sound/wav.nox");
+flac_codec := import("sound/flac.nox");
+vorbis_codec := import("sound/vorbis.nox");
+
+export {
+    Sound,
+    SoundError,
+    Format,
+    decode,
+    format_of,
+    wav,
+    flac,
+    vorbis,
+}
+
+Sound := types.Sound;
+SoundError := types.SoundError;
+Format := types.Format;
+wav := wav_codec;
+flac := flac_codec;
+vorbis := vorbis_codec;
+
+format_of := proc(bytes: *[]u8) -> ?Format {
+    if bytes.len >= 12 and bytes.starts_with("RIFF"&) and bytes[8..12].eq("WAVE"&) {
+        return .wav;
+    }
+    if types.after_id3(bytes).starts_with("fLaC"&) {
+        return .flac;
+    }
+    if bytes.starts_with("OggS"&) {
+        return .ogg;
+    }
+    return null;
+};
+
+decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    format := format_of(bytes)? orelse return .unknown_format;
+    switch format {
+        .wav do { return wav.decode(a, bytes) }
+        .flac do { return flac.decode(a, bytes) }
+        .ogg do { return vorbis.decode(a, bytes) }
+    }
+};

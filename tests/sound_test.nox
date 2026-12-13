@@ -1,0 +1,109 @@
+// media.sound: WAV and FLAC files made by ffmpeg (tests/sounds/), against
+// the samples Python's wave module reads from the WAVs (the .f32 files);
+// Ogg Vorbis files against what libvorbis decodes from them (the .s16
+// files); a WAV written and read back.
+std := import("std.nox");
+using std.prelude;
+sound := import("../sound.nox");
+
+read := proc(a: std.mem.Allocator, name: *str) -> *mut []u8 {
+    return std.fs.read_file(std.Stream.blocking(), a, name).ok orelse std.panic(f"can't read {name}");
+};
+
+// Decodes `name` and compares with `expect` (f32 samples) within `tolerance`.
+check := proc(a: std.mem.Allocator, name: *str, expect: *[]f32, tolerance: f32) -> bool {
+    switch sound.decode(a, read(a, name)) {
+        .ok => clip: do {
+            c := clip;
+            defer c mut&.drop(a);
+            if c.samples.len != expect.len {
+                println(f"{name}: {c.samples.len} samples, {expect.len} expected");
+                return false;
+            }
+            worst: f32 = 0.0;
+            for s: in c.samples, e: in expect {
+                worst = std.math.max(worst, std.math.abs(s* - e*));
+            }
+            ok := worst <= tolerance;
+            println(f"{name}: {c.rate} Hz, {c.channels} channels, {c&.seconds()} s, worst difference {worst} {"ok"& if ok else "TOO FAR"&}");
+            return ok;
+        }
+        .err => e: do {
+            println(f"{name}: {e.describe()}");
+            return false;
+        }
+    }
+};
+
+floats := proc(a: std.mem.Allocator, name: *str) -> *[]f32 {
+    bytes := read(a, name);
+    return ([*]f32).from(bytes.ptr)[0..bytes.len / 4];
+};
+
+// 16-bit samples (the .s16 files: libvorbis's output, rounded), as f32.
+shorts := proc(a: std.mem.Allocator, name: *str) -> *[]f32 {
+    bytes := read(a, name);
+    out := a.alloc(f32, bytes.len / 2).ok orelse std.panic("out of memory");
+    for x: in out, k: usize in 0.. {
+        v := i16.bitcast(u16.from(bytes[2 * k]*) | u16.from(bytes[2 * k + 1]*) << 8);
+        x* = f32.from(v) / 32767.0;
+    }
+    return out;
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    s16 := floats(a, "tests/sounds/stereo16.f32"&);
+    m24 := floats(a, "tests/sounds/mono24.f32"&);
+    failed := 0;
+    if !check(a, "tests/sounds/stereo16.wav"&, s16, 0.0) { failed += 1 }
+    if !check(a, "tests/sounds/stereo16.flac"&, s16, 0.0) { failed += 1 }
+    if !check(a, "tests/sounds/stereo16_max.flac"&, s16, 0.0) { failed += 1 }
+    if !check(a, "tests/sounds/stereo_f32.wav"&, s16, 0.0) { failed += 1 }
+    if !check(a, "tests/sounds/stereo8.wav"&, s16, 1.0 / 128.0) { failed += 1 }
+    if !check(a, "tests/sounds/mono24.wav"&, m24, 0.0) { failed += 1 }
+    if !check(a, "tests/sounds/mono24.flac"&, m24, 0.0) { failed += 1 }
+    // Ogg Vorbis against libvorbis (libvorbis q4 stereo, q0 mono, q2 in 5.1,
+    // and ffmpeg's own encoder): within the 16-bit rounding of the references
+    for name: in ["tests/sounds/vorbis_q4"&, "tests/sounds/vorbis_mono_q0"&, "tests/sounds/vorbis_six"&, "tests/sounds/vorbis_ffmpeg"&] {
+        ogg := f"{name*}.ogg".allocate(a).ok orelse return 1;
+        expect := f"{name*}.s16".allocate(a).ok orelse return 1;
+        if !check(a, ogg, shorts(a, expect), 0.6 / 32767.0) { failed += 1 }
+    }
+    // FLAC behind an ID3v2 tag (as some tools write them)
+    plain := read(a, "tests/sounds/stereo16.flac"&);
+    tagged := a.alloc(u8, 30 + plain.len).ok orelse return 1;
+    for b: in tagged[0..30] { b* = 0 }
+    for b: in "ID3"&, k: usize in 0.. { tagged[k]* = b* }
+    tagged[3]* = 4;
+    tagged[9]* = 20;                    // 20 bytes of tag after its header
+    for b: in plain, k: usize in 30.. { tagged[k]* = b* }
+    switch sound.decode(a, tagged) {
+        .ok => clip: do {
+            same := clip.samples.len == s16.len;
+            for x: in clip.samples, y: in s16 {
+                if x* != y* { same = false }
+            }
+            println(f"flac after ID3: {"ok"& if same else "DIFFERS"&}");
+            if !same { failed += 1 }
+        }
+        .err => e: do {
+            println(f"flac after ID3: {e}");
+            failed += 1;
+        }
+    }
+    // WAV out and back
+    clip := sound.decode(a, read(a, "tests/sounds/stereo16.wav"&)).ok orelse return 1;
+    for e: sound.wav.Encoding in [.pcm16, .float32] {
+        file := sound.wav.encode(a, clip&, e).ok orelse return 1;
+        back := sound.decode(a, file).ok orelse return 1;
+        same := back.samples.len == clip.samples.len;
+        for x: in back.samples, y: in clip.samples {
+            if std.math.abs(x* - y*) > 1.0 / 32767.0 { same = false }
+        }
+        println(f"wav round trip {e}: {"ok"& if same else "DIFFERS"&}");
+        if !same { failed += 1 }
+    }
+    println(f"{failed} failed");
+    return failed;
+};

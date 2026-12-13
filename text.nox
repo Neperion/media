@@ -1,0 +1,50 @@
+// media.text: fonts read and drawn, in Nox: TrueType and OpenType fonts
+// (TrueType or CFF outlines), glyphs drawn anti-aliased, a glyph atlas,
+// simple line layout. Usable without the rest of the media
+// library.
+//
+//     text := import("nox-media/text.nox");
+//     font := try text.Font.parse(bytes);         // bytes kept as long as the font
+//     g := font&.glyph_index('A');
+//     outline := try font&.outline(a, g);
+//     bitmap := try text.rasterize(a, outline&, font&.scale(16.0), 0.0);
+//     w := text.width(font&, 16.0, "Hello"&);
+std := import("std.nox");
+using std.prelude;
+types := import("text/types.nox");
+truetype := import("text/truetype.nox");
+raster := import("text/raster.nox");
+atlas := import("text/atlas.nox");
+layout := import("text/layout.nox");
+
+export {
+    Font,
+    TextError,
+    PathCmd,
+    Outline,
+    Bitmap,
+    Atlas,
+    AtlasGlyph,
+    Metrics,
+    is_font,
+    rasterize,
+    metrics,
+    width,
+    break_lines,
+    next_char,
+}
+
+Font := truetype.Font;
+TextError := types.TextError;
+PathCmd := types.PathCmd;
+Outline := types.Outline;
+Bitmap := types.Bitmap;
+Atlas := atlas.Atlas;
+AtlasGlyph := atlas.AtlasGlyph;
+Metrics := layout.Metrics;
+is_font := truetype.is_font;
+rasterize := raster.rasterize;
+metrics := layout.metrics;
+width := layout.width;
+break_lines := layout.break_lines;
+next_char := layout.next_char;

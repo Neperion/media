@@ -1,0 +1,89 @@
+// media.image: reads the files in tests/images/ (made by tests/make_images.py
+// with Pillow) and checks their pixels against the .rgba files beside
+// them; QOI written and read back.
+std := import("std.nox");
+using std.prelude;
+image := import("../image.nox");
+
+missing := proc(name: *str) -> bool {
+    println(f"can't read {name}");
+    return false;
+};
+
+check := proc(a: std.mem.Allocator, name: *str, expect_name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    want := std.fs.read_file(std.Stream.blocking(), a, expect_name).ok orelse return false;
+    defer a.free(want);
+    switch image.decode(a, bytes) {
+        .ok => pic: do {
+            p := pic;
+            defer p mut&.drop(a);
+            got := ([*]u8).from(p.pixels.ptr)[0..p.pixels.len * 4];
+            if !got.eq(want) {
+                println(f"{name}: {p.width}x{p.height}, pixels differ");
+                return false;
+            }
+            println(f"{name}: {p.width}x{p.height} ok");
+            return true;
+        }
+        .err => why: do {
+            println(f"{name}: {why.describe()}");
+            return false;
+        }
+    }
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    names := ["photo"&, "alpha"&, "small"&];
+    kinds := ["qoi"&, "bmp"&, "png"&];
+    failed := 0;
+    for name: in names {
+        for kind: in kinds {
+            file_buf: [128]u8 = undefined;
+            expect_buf: [128]u8 = undefined;
+            file := f"tests/images/{name}.{kind}".write_to(file_buf mut&).ok orelse return 1;
+            expect := f"tests/images/{name}.{kind}.rgba".write_to(expect_buf mut&).ok orelse return 1;
+            if !check(a, file, expect) { failed += 1 }
+        }
+    }
+    pngs := ["gray"&, "bw"&, "la"&, "pal"&, "alpha16"&, "photo16"&, "alpha_interlaced"&];
+    for name: in pngs {
+        file_buf: [128]u8 = undefined;
+        expect_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.png".write_to(file_buf mut&).ok orelse return 1;
+        expect := f"tests/images/{name}.png.rgba".write_to(expect_buf mut&).ok orelse return 1;
+        if !check(a, file, expect) { failed += 1 }
+    }
+    // QOI out and back
+    pic := image.Image.new(a, 37, 21).ok orelse return 1;
+    defer pic mut&.drop(a);
+    for p: in pic.pixels, i: in 0.. {
+        p* = .{ .r = u8.truncate(i * 7), .g = u8.truncate(i / 3), .b = 200 if i % 5 == 0 else 10, .a = 255 if i % 11 != 0 else u8.truncate(i) };
+    }
+    file := image.qoi.encode(a, pic&).ok orelse return 1;
+    defer a.free(file);
+    switch image.decode(a, file) {
+        .ok => back: do {
+            b := back;
+            defer b mut&.drop(a);
+            same := ([*]u8).from(b.pixels.ptr)[0..b.pixels.len * 4].eq(([*]u8).from(pic.pixels.ptr)[0..pic.pixels.len * 4]);
+            println(f"qoi round trip: {file.len} bytes, {"ok"& if same else "DIFFERS"&}");
+            if !same { failed += 1 }
+        }
+        .err => why: do { println(f"qoi round trip: {why.describe()}"); failed += 1 }
+    }
+    // for tests/make_images.py --check: Pillow reads what we write
+    bmp_file := image.bmp.encode(a, pic&).ok orelse return 1;
+    defer a.free(bmp_file);
+    s := std.Stream.blocking();
+    _ = std.fs.write_file(s, "tests/images/out.qoi"&, file);
+    _ = std.fs.write_file(s, "tests/images/out.bmp"&, bmp_file);
+    png_file := image.png.encode(a, pic&).ok orelse return 1;
+    defer a.free(png_file);
+    _ = std.fs.write_file(s, "tests/images/out.png"&, png_file);
+    _ = std.fs.write_file(s, "tests/images/out.rgba"&, ([*]u8).from(pic.pixels.ptr)[0..pic.pixels.len * 4]);
+    println(f"{failed} failed");
+    return failed;
+};

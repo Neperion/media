@@ -1,0 +1,83 @@
+// What every codec of media.sound reads into and writes from.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    Sound,
+    SoundError,
+    Format,
+    after_id3,
+    MAX_SAMPLES,
+}
+
+Format := union { wav:, flac:, ogg: };
+
+SoundError := union {
+    unknown_format:,
+    truncated:,
+    corrupt: *str,
+    unsupported: *str,
+    too_large:,
+    out_of_memory:,
+};
+
+SoundError.describe := proc(self: Self) -> *str {
+    switch self {
+        .unknown_format do { return "not a sound format this library knows"& }
+        .truncated do { return "the sound's file ends too soon"& }
+        .corrupt => why: do { return why }
+        .unsupported => why: do { return why }
+        .too_large do { return "the sound is too long"& }
+        .out_of_memory do { return "out of memory"& }
+    }
+};
+
+MAX_SAMPLES: u64 = 1 << 30;
+
+// Sound in memory: `channels` samples a frame, interleaved (left, right,
+// left, ...), from -1 to 1, `rate` frames a second.
+Sound := struct {
+    rate: u32,
+    channels: u32,
+    samples: *mut []f32,
+};
+
+Sound.new := proc(a: std.mem.Allocator, rate: u32, channels: u32, frames: u64) -> Result(SoundError, Self) {
+    n := frames * u64.from(channels);
+    if n > MAX_SAMPLES {
+        return .too_large;
+    }
+    samples := a.alloc(f32, usize.from(n)).ok orelse return .out_of_memory;
+    return Self{ .rate = rate, .channels = channels, .samples = samples };
+};
+
+Sound.drop := proc(this: *mut Self, a: std.mem.Allocator) {
+    a.free(this*.samples);
+    this* = undefined;
+};
+
+Sound.frames := proc(this: *Self) -> usize {
+    return this*.samples.len / usize.from(this*.channels);
+};
+
+Sound.seconds := proc(this: *Self) -> f64 {
+    return f64.from(this.frames()) / f64.from(this*.rate);
+};
+
+// The bytes after the ID3v2 tags at the start, if there are any (tools put
+// them before FLAC and MP3 streams), else all of them.
+after_id3 := proc(bytes: *[]u8) -> *[]u8 {
+    rest := bytes;
+    while rest.len >= 10 and rest.starts_with("ID3"&) {
+        size: usize = 0;
+        for k: usize in 6..10 {
+            size = size << 7 | usize.from(rest[k]* & 0x7f);  // (7 bits a byte)
+        }
+        size += 10;
+        if rest[5]* & 0x10 != 0 {
+            size += 10;                 // a footer
+        }
+        rest = rest[std.math.min(size, rest.len)..];
+    }
+    return rest;
+};

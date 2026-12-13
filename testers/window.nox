@@ -1,0 +1,300 @@
+// Window tester: the window's size in pixels and in normal pixels, its
+// screen's scale, focus and fullscreen, its title, the clipboard, and what
+// happened to it lately. Corner marks show the drawable area's edges, and
+// a patch of single-pixel lines shows whether pixels arrive sharp.
+//
+//     nox run testers/window.nox           (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+ui := import("../../nox-ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+rgb := kit.rgb;
+L := kit.LOOK;
+
+LOG := 8;
+
+// Something that happened to the window.
+Happening := struct {
+    t: f64 = -100.0,
+    what: [64]u8 = [0].repeat(64),
+    len: usize = 0,
+    color: Color = .{ .r = 0, .g = 0, .b = 0 },
+};
+
+App := struct {
+    shell: kit.Shell,
+    full: bool = false,
+    focused: bool = true,
+    title: String = .{ },
+    clip: String = .{ },
+    pasted: String = .{ },
+    log: [LOG]Happening = [Happening{ }].repeat(LOG),
+    log_at: usize = 0,
+    resizes: u32 = 0,
+    // the pictures' boxes
+    title_box: u32 = 0,
+    size_box: u32 = 0,
+    log_box: u32 = 0,
+    paste_box: u32 = 0,
+};
+
+App.note := proc(this: *mut Self, f: Format, color: Color) {
+    h := this*.log[this*.log_at] mut&;
+    h*.t = this*.shell.now;
+    h*.color = color;
+    h*.len = (f.write_to(h*.what mut&[..]).ok orelse h*.what&[0..0]).len;
+    this*.log_at = (this*.log_at + 1) % LOG;
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .resized => r: do {
+                this*.resizes += 1;
+                this.note(f"Resized to {r[0]} × {r[1]}", L.accent);
+            }
+            .focus => on: do {
+                this*.focused = on;
+                this.note("Got the focus" if on else "Lost the focus", L.good if on else L.faint);
+                s.invalidate();
+            }
+            .scale => k: do {
+                pct := u32.from(k * 100.0 + 0.5);
+                this.note(f"Scale now {pct}%", L.warn);
+            }
+            .key => k: do {
+                if k.down and !k.repeat and k.key == .f11 { this.toggle_full() }
+            }
+            else { }
+        }
+    }
+    newest := this*.log[(this*.log_at + LOG - 1) % LOG].t;
+    s*.animate = s*.now - newest < 61.0;     // ("2 s ago" counts up)
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+App.toggle_full := proc(this: *mut Self) {
+    this*.full = !this*.full;
+    this*.shell.win&.fullscreen(this*.full);
+    this.note("Fullscreen" if this*.full else "Back in a window", L.warn);
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    a := std.heap.allocator;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            if u.button_primary("Leave fullscreen (F11)" if this*.full else "Fullscreen (F11)") { this.toggle_full() }
+        });
+        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.column(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0) }), proc() {
+                    this*.size_box = s.place("size"&, .{ .width = .grow, .height = .grow });
+                });
+                u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 200.0 }, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                    u.heading("Lately");
+                    this*.log_box = s.place("log"&, .{ .width = .grow, .height = .grow });
+                });
+            });
+            u.column(.{ .width = .{ .fixed = 330.0 }, .height = .grow, .gap = 16.0 }, proc() {
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                    u.heading("Title");
+                    u.caption("Enter sets it.");
+                    if u.text_field("title"&, this*.title mut&) {
+                        s*.win&.set_title(this*.title&.as_str());
+                        this.note("Title changed", L.accent);
+                    }
+                });
+                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                    u.heading("Clipboard");
+                    u.caption("Copy or paste through the system.");
+                    _ = u.text_field("clip"&, this*.clip mut&);
+                    u.row(.{ .width = .grow, .gap = 8.0 }, proc() {
+                        if u.button("Copy") {
+                            if s*.win mut&.set_clipboard(this*.clip&.as_str()) == .ok {
+                                this.note("Copied to the clipboard", L.good);
+                            } else {
+                                this.note("The clipboard said no", L.bad);
+                            }
+                        }
+                        if u.button("Paste") {
+                            this*.pasted mut&.drop(a);
+                            this*.pasted = .{ };
+                            switch s*.win mut&.clipboard(a) {
+                                .ok => got: do {
+                                    if got? => text: {
+                                        _ = this*.pasted mut&.append(a, text);
+                                        a.free(text);
+                                        this.note("Pasted from the clipboard", L.good);
+                                    } else {
+                                        this.note("The clipboard holds no text", L.faint);
+                                    }
+                                }
+                                .err do { this.note("The clipboard said no", L.bad) }
+                            }
+                            s.invalidate();
+                        }
+                    });
+                    this*.paste_box = s.place("pasted"&, .{ .width = .grow, .height = .grow });
+                });
+            });
+        });
+    });
+};
+
+// ---------------------------------------------------------------- pictures
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.icon_badge(t&, 0.0, 4.0, 48.0, .window);
+    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Window");
+    _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Resize it, move it to another screen, go fullscreen. The marks in the corners sit on its edges.");
+    // what was pasted
+    pr := s.rect_of(this*.paste_box);
+    if pr.w > 0.0 {
+        p := c.fit(pr, pr.w / k, pr.h / k);
+        w := pr.w / k;
+        h := pr.h / k;
+        p&.rect(0.0, 0.0, w, h, 10.0, L.well);
+        inner := p&.cut(12.0, 0.0, w - 24.0, h);
+        if this*.pasted&.len() == 0 {
+            inner&.label(w / 2.0, h / 2.0, 13.0, .regular, L.faint, .center, "What you paste shows here");
+        } else {
+            // its lines, as many as fit
+            text := this*.pasted&.as_str();
+            y: f32 = 24.0;
+            start: usize = 0;
+            for b: in text, i: usize in 0.. {
+                if b* == '\n' or i + 1 == text.len {
+                    end := i if b* == '\n' else i + 1;
+                    if y < h - 6.0 { _ = inner&.bytes(12.0, y, 14.0, .regular, L.text, text[start..end]) }
+                    y += 20.0;
+                    start = i + 1;
+                }
+            }
+        }
+    }
+    // corner marks on the drawable area's edges
+    w := f32.from(s*.size[0]);
+    h := f32.from(s*.size[1]);
+    m := 18.0 * k;
+    lw := kit.maxf(2.0, f32.from(i32.from(2.0 * k)));
+    col := L.accent.fade(0.9);
+    corners: [4][2]f32 = [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]];
+    for p: in corners& {
+        x := p[0]*;
+        y := p[1]*;
+        dx: f32 = 1.0 if x == 0.0 else -1.0;
+        dy: f32 = 1.0 if y == 0.0 else -1.0;
+        c.rect(x if dx > 0.0 else x - m, y if dy > 0.0 else y - lw, m, lw, 0.0, col);
+        c.rect(x if dx > 0.0 else x - lw, y if dy > 0.0 else y - m, lw, m, 0.0, col);
+    }
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    // the size, big; the scale; a patch of single pixels
+    r := s.rect_of(this*.size_box);
+    p := c.fit(r, r.w / k, r.h / k);
+    w := r.w / k;
+    h := r.h / k;
+    pw := s*.size[0];
+    ph := s*.size[1];
+    cy := h / 2.0 - 30.0;
+    p&.label(w / 2.0, cy, 56.0, .bold, L.text, .center, f"{pw} × {ph}");
+    p&.label(w / 2.0, cy + 46.0, 14.0, .regular, L.dim, .center, "pixels drawn");
+    nw := f32.from(pw) / k;
+    nh := f32.from(ph) / k;
+    pct := u32.from(k * 100.0 + 0.5);
+    chips: [3][48]u8 = undefined;
+    texts: [3]*[]u8 = [
+        f"Scale {pct}%".write_to(chips[0] mut&[..]).ok orelse chips[0]&[0..0],
+        f"{nw#.0f} × {nh#.0f} normal pixels".write_to(chips[1] mut&[..]).ok orelse chips[1]&[0..0],
+        ("Focused"& if this*.focused else "In the background"&),
+    ];
+    colors: [3]Color = [L.warn, L.accent, L.good if this*.focused else L.faint];
+    total: f32 = 0.0;
+    for t: in texts& { total += p&.measure(13.0, .bold, t*) + 34.0 + 10.0 }
+    x := w / 2.0 - (total - 10.0) / 2.0;
+    for t: in texts&, col: in colors& {
+        cw := p&.measure(13.0, .bold, t*) + 34.0;
+        kit.pill(p&, x + cw, cy + 88.0, t*, col*, 0.0);
+        x += cw + 10.0;
+    }
+    // single device pixels: lines and a checkerboard (grey when blurred)
+    patch := c.view(r.x + r.w - 96.0 * k - 8.0 * k, r.y + 8.0 * k, 1.0);
+    size := i32.from(88.0 * k);
+    stride := usize.from(s*.size[0]);
+    ox := i32.from(patch.ox);
+    oy := i32.from(patch.oy);
+    for yy: in 0..size {
+        for xx: in 0..size {
+            px := ox + xx;
+            py := oy + yy;
+            if px < 0 or py < 0 or px >= i32.from(s*.size[0]) or py >= i32.from(s*.size[1]) { continue }
+            on := false;
+            if yy < size / 2 { on = (xx & 1) == 0 } else { on = ((xx ^ yy) & 1) == 0 }
+            c*.pixels[usize.from(py) * stride + usize.from(px)]* = 0xe8ecf4 if on else 0x101318;
+        }
+    }
+    p&.label(w - 52.0, 112.0, 11.0, .regular, L.faint, .center, "pixel test");
+    // what happened lately, the newest first
+    lr := s.rect_of(this*.log_box);
+    lc := c.fit(lr, lr.w / k, lr.h / k);
+    lw := lr.w / k;
+    row: f32 = 0.0;
+    for i: in 0..LOG {
+        e := this*.log[(this*.log_at + LOG - 1 - i) % LOG]&;
+        if e*.len == 0 { continue }
+        y := 12.0 + row * 22.0;
+        if y > lr.h / k - 6.0 { break }
+        age := s*.now - e*.t;
+        fresh := kit.clamp01(1.0 - f32.from(age) / 1.5);
+        lc&.glow(6.0, y, 4.0, 4.0 + 6.0 * fresh, e*.color.fade(0.5 * fresh));
+        lc&.circle(6.0, y, 4.0, e*.color);
+        _ = lc&.bytes(20.0, y + 4.5, 13.0, .regular, L.text.mix(rgb(0xffffff), fresh), e*.what&[0..e*.len]);
+        secs := u32.from(age);
+        when: [24]u8 = undefined;
+        text := ("just now"& if secs < 1 else f"{secs} s ago".write_to(when mut&[..]).ok orelse when&[0..0] if secs < 60 else "a while ago"&);
+        lc&.label(lw, y, 12.0, .regular, L.faint, .right, f"{text}");
+        row += 1.0;
+    }
+    if row == 0.0 {
+        lc&.label(lw / 2.0, 40.0, 13.0, .regular, L.faint, .center, "Resizes, focus and scale changes show here.");
+    }
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Window"&, [1080, 680])? orelse return 1 };
+    app.shell mut&.use_clipboard();
+    _ = app.title mut&.append(std.heap.allocator, "Window"&);
+    _ = app.clip mut&.append(std.heap.allocator, "Hello from Nox"&);
+    app mut&.note("Opened", L.good);
+    media.run(app mut&, App.step);
+    return 0;
+};

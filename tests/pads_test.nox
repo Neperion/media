@@ -1,0 +1,115 @@
+// Gamepads without a gamepad: the state every backend shares
+// (platform/pads.nox), and how Linux's evdev codes become buttons and
+// axes (platform/evdev.nox), from made-up input.
+//
+//     nox run tests/pads_test.nox            (Linux)
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+pads := import("../platform/pads.nox");
+evdev := import("../platform/evdev.nox");
+
+Event := types.Event;
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+// The events waiting in `p`, as text, one per line.
+drain := proc(p: *mut pads.Pads, out: *mut [2048]u8) -> *[]u8 {
+    events: [64]Event = undefined;
+    n := p.take(events mut&[..], 0);
+    at: usize = 0;
+    for e: in events&[0..n] {
+        switch f"{e*}\n".write_to(out[at..]) {
+            .ok => text: do { at += text.len }
+            .err do { }
+        }
+    }
+    return out[0..at];
+};
+
+test_pads := proc() {
+    p := pads.Pads{ };
+    text: [2048]u8 = undefined;
+    id := p mut&.add("Pad ✓"&)? orelse 0;
+    check(id == 1, "first pad is 1"&);
+    p mut&.button(id, 0, true);
+    p mut&.button(id, 0, true);            // no change: no event
+    p mut&.axis(id, 0, 0.5);
+    got := drain(p mut&, text mut&);
+    check(got.eq(".pad_added(1)\n.pad_button(PadButtonEvent{ .pad = 1, .button = .south, .down = true })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = 0.5 })\n"&), "add, press, move"&);
+    check(p&.gamepads()[0].down(.south) and p&.gamepads()[0].axis(.left_x) == 0.5, "state"&);
+    // focus away: let go and centre; back: as held
+    p mut&.focus(false);
+    p mut&.axis(id, 0, 0.75);              // unseen while away
+    got = drain(p mut&, text mut&);
+    check(got.eq(".pad_button(PadButtonEvent{ .pad = 1, .button = .south, .down = false })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = 0.0 })\n"&), "focus lost"&);
+    p mut&.focus(true);
+    got = drain(p mut&, text mut&);
+    check(got.eq(".pad_button(PadButtonEvent{ .pad = 1, .button = .south, .down = true })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = 0.75 })\n"&), "focus back"&);
+    // a name cut at 64 bytes, not inside a character
+    long: [70]u8 = [0x61].repeat(70);
+    long[62] = 0xe2;                        // "✓" at 62..65
+    long[63] = 0x9c;
+    long[64] = 0x93;
+    id2 := p mut&.add(long&[..])? orelse 0;
+    check(p&.gamepads()[1].name().len == 62, "name cut before a character"&);
+    p mut&.remove(id);
+    got = drain(p mut&, text mut&);
+    check(got.eq(".pad_added(2)\n.pad_removed(1)\n"&), "remove"&);
+    check(p&.gamepads().len == 1 and p&.gamepads()[0]*.id == id2, "the other stays"&);
+    for _ in 0..7 {
+        _ = p mut&.add("more"&);
+    }
+    check(p&.gamepads().len == pads.MAX_PADS, "at most MAX_PADS"&);
+};
+
+test_evdev := proc() {
+    check(evdev.number_of("event12"&)? orelse 0 == 12, "event12"&);
+    check(evdev.number_of("mouse0"&) == null and evdev.number_of("event"&) == null and evdev.number_of("event1x"&) == null, "not events"&);
+    path: [32]u8 = undefined;
+    _ = evdev.path_of(307, path mut&);
+    check(path&[0..20].eq("/dev/input/event307\x00"&), "path"&);
+    // xpad names the Xbox X button BTN_X (0x133, "north"); hid-playstation
+    // and hid-nintendo go by position
+    check(evdev.button_of(0x133, false)? orelse 99 == 2 and evdev.button_of(0x134, false)? orelse 99 == 3, "xpad X west, Y north"&);
+    check(evdev.button_of(0x133, true)? orelse 99 == 3 and evdev.button_of(0x134, true)? orelse 99 == 2, "positional"&);
+    check(evdev.button_of(0x120, false) == null, "a joystick's trigger isn't a pad button"&);
+
+    p := pads.Pads{ };
+    text: [2048]u8 = undefined;
+    e := evdev.Evdev{ };
+    d := evdev.Device{ .fd = -1, .number = 3 };
+    d.id = p mut&.add("fake"&)? orelse 0;
+    d.role[0] = 0;              // ABS_X: left x, 0..255
+    d.high[0] = 255;
+    d.role[2] = 4;              // ABS_Z: left trigger, 0..1023
+    d.high[2] = 1023;
+    d.role[0x10] = 0x10;        // the hat
+    _ = drain(p mut&, text mut&);
+    e mut&.abs(p mut&, d mut&, 0, 255);
+    e mut&.abs(p mut&, d mut&, 2, 1023);
+    e mut&.abs(p mut&, d mut&, 0x10, -1);
+    e mut&.key(p mut&, d mut&, 0x130, true);
+    e mut&.key(p mut&, d mut&, 0x139, true);    // BTN_TR2 with no right trigger axis
+    got := drain(p mut&, text mut&);
+    check(got.eq(".pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = 1.0 })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_trigger, .value = 1.0 })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .dpad_left, .down = true })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .south, .down = true })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .right_trigger, .value = 1.0 })\n"&), "evdev codes"&);
+    e mut&.abs(p mut&, d mut&, 0, 0);
+    e mut&.abs(p mut&, d mut&, 0x10, 0);
+    e mut&.key(p mut&, d mut&, 0x138, true);    // BTN_TL2: the left trigger has an axis
+    got = drain(p mut&, text mut&);
+    check(got.eq(".pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = -1.0 })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .dpad_left, .down = false })\n"&), "back to rest"&);
+};
+
+main := proc() -> i32 {
+    test_pads();
+    test_evdev();
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

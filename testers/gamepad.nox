@@ -1,0 +1,594 @@
+// Gamepad tester: the controller drawn on screen, lighting up as it is
+// used: buttons, the d-pad, both sticks (with their recent path), the
+// triggers' travel, and its rumble motors.
+//
+//     nox run testers/gamepad.nox          (close the window to quit)
+//
+// In a page: testers/web/ (a page sees a controller once a button is pressed on it).
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+ui := import("../../nox-ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+rgb := kit.rgb;
+rgba := kit.rgba;
+L := kit.LOOK;
+
+// How a controller labels its face buttons.
+Style := union {
+    xbox:,          // A B X Y (and most controllers on a computer)
+    playstation:,   // cross, circle, square, triangle
+    nintendo:,      // B A Y X: A on the right
+};
+
+TRAIL := 40;
+
+Stick := struct {
+    trail: [TRAIL][2]f32 = [[0.0, 0.0]].repeat(TRAIL),
+    at: usize = 0,
+};
+
+Stick.add := proc(this: *mut Self, x: f32, y: f32) {
+    this*.trail[this*.at] = [x, y];
+    this*.at = (this*.at + 1) % TRAIL;
+};
+
+App := struct {
+    shell: kit.Shell,
+    selected: media.PadId = 0,
+    light: [media.PAD_BUTTONS]f32 = [0.0].repeat(media.PAD_BUTTONS),
+    sticks: [2]Stick = [Stick{ }, Stick{ }],
+    strength: f32 = 0.6,
+    rumble_until: f64 = 0.0,
+    rumble_low: f32 = 0.0,
+    rumble_high: f32 = 0.0,
+    rumbled: bool = true,           // the controller said it can
+    shaking: bool = false,          // rumbling: the body moves (not in the base then)
+    connected_at: f64 = -10.0,
+    // the pictures' boxes this frame
+    title_box: u32 = 0,
+    stage_box: u32 = 0,
+    sticks_box: u32 = 0,
+    triggers_box: u32 = 0,
+};
+
+App.pad := proc(this: *Self) -> ?*media.Gamepad {
+    if this*.shell.demo { return Demo& }
+    for p: in this*.shell.win&.gamepads() {
+        if p*.id == this*.selected { return p }
+    }
+    return null;
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .pad_added => id: do {
+                this*.selected = id;
+                this*.connected_at = s*.now;
+                s.invalidate();
+            }
+            .pad_removed do { s.invalidate() }
+            else { }
+        }
+    }
+    shaking := s*.now < this*.rumble_until;
+    if shaking != this*.shaking or s*.now - this*.connected_at < 1.6 { s.invalidate() }
+    this*.shaking = shaking;
+    // the selected one gone: the first one left
+    if this.pad() == null {
+        pads := s*.win&.gamepads();
+        if pads.len > 0 { this*.selected = pads[0]*.id }
+    }
+    pad := this.pad();
+    // lights: on at once, fading out
+    moving := false;
+    for l: in this*.light mut&, i: usize in 0.. {
+        on := false;
+        if pad? => p: { on = p*.buttons[i] }
+        if on {
+            l* = 1.0;
+        } else if l* > 0.0 {
+            l* -= s*.dt * 6.0;
+            if l* < 0.0 { l* = 0.0 }
+            moving = true;
+        }
+    }
+    if pad? => p: {
+        this*.sticks[0] mut&.add(p.axis(.left_x), p.axis(.left_y));
+        this*.sticks[1] mut&.add(p.axis(.right_x), p.axis(.right_y));
+        moving = true;
+    }
+    if s*.now < this*.rumble_until or s*.now - this*.connected_at < 1.5 { moving = true }
+    s*.animate = moving;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u, pad);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&, pad);
+        }
+        c := s.frame();
+        draw_moving(this, c&, pad);
+        s.present();
+    }
+    return s.next();
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 8.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            pads := s*.win&.gamepads();
+            if pads.len > 1 {
+                for p: in pads, i: usize in 0.. {
+                    u.scope(u64.from(i), proc() {
+                        style := u*.theme.primary if p*.id == this*.selected else u*.theme.button;
+                        if u.button_styled(f"Controller {i + 1}", style) { this*.selected = p*.id }
+                    });
+                }
+            }
+        });
+        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0) }), proc() {
+                this*.stage_box = s.place("stage"&, .{ .width = .grow, .height = .grow });
+            });
+            u.column(.{ .width = .{ .fixed = 300.0 }, .height = .grow, .gap = 16.0 }, proc() {
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                    u.heading("Sticks");
+                    this*.sticks_box = s.place("sticks"&, .{ .width = .grow, .height = .{ .fixed = 150.0 } });
+                });
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                    u.heading("Triggers");
+                    this*.triggers_box = s.place("triggers"&, .{ .width = .grow, .height = .{ .fixed = 58.0 } });
+                });
+                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                    u.heading("Rumble");
+                    u.caption("Each motor alone, then both.");
+                    u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
+                        u.label("Strength");
+                        _ = u.slider("strength"&, this*.strength mut&, 0.0, 1.0);
+                        pct := u32.from(this*.strength * 100.0 + 0.5);
+                        u.label(f"{pct}%");
+                    });
+                    u.row(.{ .width = .grow, .gap = 8.0 }, proc() {
+                        if u.button("Low") { this.rumble(this*.strength, 0.0) }
+                        if u.button("High") { this.rumble(0.0, this*.strength) }
+                        u.spacer();
+                        if u.button_primary("Both") { this.rumble(this*.strength, this*.strength) }
+                    });
+                    if !this*.rumbled {
+                        u.caption("This controller didn't take it.");
+                    }
+                });
+            });
+        });
+    });
+    _ = pad;
+};
+
+App.rumble := proc(this: *mut Self, low: f32, high: f32) {
+    pad := this.pad()? orelse return;
+    id := pad*.id;
+    this*.rumbled = this*.shell.win mut&.rumble(id, low, high, 0.6);
+    if this*.rumbled {
+        this*.rumble_until = this*.shell.now + 0.6;
+        this*.rumble_low = low;
+        this*.rumble_high = high;
+    }
+};
+
+// ---------------------------------------------------------------- pictures
+
+// Where the controller is drawn: 640 x 380 units in the stage's box.
+App.stage := proc(this: *Self, c: *Canvas) -> Canvas {
+    s := this*.shell&;
+    stage := c.fit(s.rect_of(this*.stage_box), 680.0, 400.0);
+    shake: f32 = 0.0;
+    if this*.shaking {
+        k := kit.maxf(this*.rumble_low, this*.rumble_high);
+        shake = f32.from(std.math.sin(s*.now * 95.0)) * 2.2 * k;
+    }
+    return stage&.view(20.0 + shake, 14.0, 1.0);
+};
+
+// What doesn't move: the title, the controller's body.
+draw_still := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
+    s := this*.shell&;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / s*.u.scale, tr.h / s*.u.scale);
+    kit.icon_badge(t&, 0.0, 4.0, 48.0, .gamepad);
+    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Gamepad");
+    if pad? => p: {
+        _ = t&.bytes(64.0, 47.0, 13.0, .regular, L.dim, p.name());
+        fresh := kit.clamp01(1.0 - f32.from(s*.now - this*.connected_at) / 1.5);
+        kit.pill(t&, tr.w / s*.u.scale - 4.0, 28.0, "Connected"&, L.good, fresh);
+    } else {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Waiting for a controller");
+        kit.pill(t&, tr.w / s*.u.scale - 4.0, 28.0, "Not connected"&, L.faint, 0.0);
+    }
+    if !this*.shaking {
+        pc := this.stage(c);
+        body(pc&, 1.0 if pad != null else 0.35);
+    }
+};
+
+// What moves: the controller's buttons, sticks and triggers, the plots.
+draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
+    s := this*.shell&;
+    pc := this.stage(c);
+    style := style_of(pad);
+    if pad? => p: {
+        if this*.shaking { body(pc&, 1.0) }
+        controller(this, pc&, p, style, 1.0);
+        if this*.shaking { waves(this, pc&, f32.from(s*.now)) }
+    } else {
+        idle := Pad0;
+        controller(this, pc&, idle&, style, 0.35);
+        stage := c.fit(s.rect_of(this*.stage_box), 680.0, 400.0);
+        kit.message(stage&, 340.0, 200.0, "No controller yet"&, "Plug one in or switch it on. In a page, press one of its buttons."&);
+    }
+
+    // the sticks' plots and the triggers' bars
+    k := s*.u.scale;
+    st := s.rect_of(this*.sticks_box);
+    sc := c.fit(st, st.w / k, st.h / k);
+    w := st.w / k;
+    if pad? => p: {
+        stick_plot(sc&, w * 0.25, 62.0, this*.sticks[0]&, p.axis(.left_x), p.axis(.left_y), p.down(.left_stick), "Left"&);
+        stick_plot(sc&, w * 0.75, 62.0, this*.sticks[1]&, p.axis(.right_x), p.axis(.right_y), p.down(.right_stick), "Right"&);
+    } else {
+        empty := Stick{ };
+        stick_plot(sc&, w * 0.25, 62.0, empty&, 0.0, 0.0, false, "Left"&);
+        stick_plot(sc&, w * 0.75, 62.0, empty&, 0.0, 0.0, false, "Right"&);
+    }
+    tg := s.rect_of(this*.triggers_box);
+    tc := c.fit(tg, tg.w / k, tg.h / k);
+    lt: f32 = 0.0;
+    rt: f32 = 0.0;
+    if pad? => p: {
+        lt = p.axis(.left_trigger);
+        rt = p.axis(.right_trigger);
+    }
+    kit.meter(tc&, 0.0, 0.0, tg.w / k, "Left"&, lt);
+    kit.meter(tc&, 0.0, 32.0, tg.w / k, "Right"&, rt);
+};
+
+static Pad0: media.Gamepad = .{ .id = 0 };
+
+// What `-- N picture.png demo` shows.
+static Demo: media.Gamepad = .{
+    .id = 1,
+    .buttons = [true, false, false, false, false, false, false, false, false, false, true, false, false, true, false, false],
+    .axes = [0.62, -0.38, -0.25, 0.7, 0.3, 0.85],
+};
+DEMO_NAME := "Xbox Wireless Controller";
+
+contains_any := proc(name: *[]u8, words: *[]*str) -> bool {
+    for w: in words {
+        if name.len < w*.len { continue }
+        for i: in 0..name.len - w*.len + 1 {
+            same := true;
+            for j: in 0..w*.len {
+                a := name[i + j]*;
+                if a >= 'A' and a <= 'Z' { a += 32 }
+                if a != w*[j]* {
+                    same = false;
+                    break;
+                }
+            }
+            if same { return true }
+        }
+    }
+    return false;
+};
+
+XBOX := ["xbox"&, "xinput"&, "microsoft"&];
+SONY := ["sony"&, "playstation"&, "dualsense"&, "dualshock"&, "wireless controller"&, "ps4"&, "ps5"&];
+NINTENDO := ["nintendo"&, "pro controller"&, "joy-con"&, "switch"&];
+
+style_of := proc(pad: ?*media.Gamepad) -> Style {
+    p := pad? orelse return .xbox;
+    name := p.name();
+    if contains_any(name, XBOX&[..]) { return .xbox }
+    if contains_any(name, SONY&[..]) { return .playstation }
+    if contains_any(name, NINTENDO&[..]) { return .nintendo }
+    return .xbox;
+};
+
+// ---- the controller, 640 x 360 units
+
+body_sd := proc(x: f32, y: f32) -> f32 {
+    core := kit.sd_box(x, y, 320.0, 150.0, 204.0, 80.0, 70.0);
+    left := kit.sd_segment(x, y, 186.0, 188.0, 140.0, 300.0) - 58.0;
+    right := kit.sd_segment(x, y, 454.0, 188.0, 500.0, 300.0) - 58.0;
+    d := kit.smin(core, kit.minf(left, right), 40.0);
+    // the curve between the grips
+    notch := kit.sd_circle(x, y, 320.0, 338.0, 108.0);
+    return -kit.smin(-d, notch, 30.0);
+};
+
+controller := proc(this: *mut App, c: *Canvas, p: *media.Gamepad, style: Style, alpha: f32) {
+    light := this*.light&;
+    lit := proc(b: media.PadButton) -> f32 {
+        return light[usize.from(media.PadButton.tag_of(b))]* if alpha >= 1.0 else 0.0;
+    };
+    accent := L.accent;
+    // triggers, then bumpers, behind the body
+    // triggers and bumpers: behind the body (cut by it)
+    trigger(c, 160.0, 0.0, "LT"&, p.axis(.left_trigger) if alpha >= 1.0 else 0.0, alpha);
+    trigger(c, 400.0, 0.0, "RT"&, p.axis(.right_trigger) if alpha >= 1.0 else 0.0, alpha);
+    bumper(c, 140.0, 46.0, "LB"&, lit(.left_shoulder), alpha);
+    bumper(c, 380.0, 46.0, "RB"&, lit(.right_shoulder), alpha);
+
+    // sticks
+    stick(c, 206.0, 146.0, p.axis(.left_x), p.axis(.left_y), lit(.left_stick), alpha);
+    stick(c, 380.0, 232.0, p.axis(.right_x), p.axis(.right_y), lit(.right_stick), alpha);
+    // the d-pad
+    dpad(c, 262.0, 232.0, lit(.dpad_up), lit(.dpad_down), lit(.dpad_left), lit(.dpad_right), alpha);
+    // face buttons
+    face(c, 436.0, 180.0, style, .south, lit(.south), alpha);
+    face(c, 472.0, 146.0, style, .east, lit(.east), alpha);
+    face(c, 400.0, 146.0, style, .west, lit(.west), alpha);
+    face(c, 436.0, 112.0, style, .north, lit(.north), alpha);
+    // the middle: guide, back, start, share
+    g := lit(.guide);
+    c.circle(320.0, 112.0, 18.0, L.part.mix(accent, g).fade(alpha));
+    c.ring(320.0, 112.0, 18.0, 1.5, L.part_edge.mix(accent, g).fade(alpha));
+    c.ring(320.0, 112.0, 8.5, 2.5, L.dim.mix(rgb(0xffffff), g).fade(alpha));
+    if g > 0.0 { c.glow(320.0, 112.0, 18.0, 14.0, accent.fade(g * 0.5 * alpha)) }
+    small(c, 286.0, 150.0, lit(.back), alpha, 0);
+    small(c, 354.0, 150.0, lit(.start), alpha, 1);
+    small(c, 320.0, 176.0, lit(.misc), alpha, 2);
+};
+
+// The controller's shell, its shadow, the sticks' wells.
+body := proc(c: *Canvas, alpha: f32) {
+    c.soft(60.0, 60.0, 580.0, 380.0, proc(x: f32, y: f32) -> f32 { return body_sd(x, y - 18.0) }, 28.0, rgba(0x00000090).fade(alpha));
+    c.shape_fade(70.0, 60.0, 570.0, 370.0, body_sd, L.body_top.fade(alpha), L.body_bottom.fade(alpha));
+    c.edge(70.0, 60.0, 570.0, 370.0, body_sd, 1.6, L.body_edge.fade(alpha * 0.9));
+    // a sheen along the top
+    c.soft(150.0, 70.0, 490.0, 96.0, proc(x: f32, y: f32) -> f32 { return kit.sd_box(x, y, 320.0, 86.0, 160.0, 5.0, 5.0) }, 14.0, rgba(0xffffff0e).fade(alpha));
+    well(c, 206.0, 146.0, alpha);
+    well(c, 380.0, 232.0, alpha);
+};
+
+well := proc(c: *Canvas, cx: f32, cy: f32, alpha: f32) {
+    c.circle(cx, cy, 46.0, L.well.fade(alpha));
+    c.ring(cx, cy, 46.0, 1.5, rgba(0x00000080).fade(alpha));
+    c.ring(cx, cy, 30.0, 1.0, L.faint.fade(alpha * 0.5));
+};
+
+// A shape behind the body: only where the body isn't.
+behind := proc(c: *Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    c.shape(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 {
+        return kit.maxf(kit.sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r), -body_sd(px, py));
+    }, color);
+};
+
+behind_edge := proc(c: *Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Color) {
+    c.shape(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 {
+        box := kit.sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r);
+        line := kit.maxf(box, -(box + width));
+        return kit.maxf(line, -body_sd(px, py));
+    }, color);
+};
+
+trigger := proc(c: *Canvas, x: f32, y: f32, name: *str, v: f32, alpha: f32) {
+    w: f32 = 80.0;
+    h: f32 = 40.0;
+    behind(c, x, y, w, h, 12.0, L.part.fade(alpha));
+    if v > 0.0 {
+        fill := h * kit.clamp01(v);
+        c.shape(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 {
+            box := kit.sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, 12.0);
+            return kit.maxf(kit.maxf(box, (y + h - fill) - py), -body_sd(px, py));
+        }, L.accent.fade(alpha * (0.45 + 0.55 * v)));
+    }
+    behind_edge(c, x, y, w, h, 12.0, 1.4, L.part_edge.fade(alpha));
+    c.label(x + w / 2.0, y + 16.0, 13.0, .bold, L.text.fade(alpha * (0.6 + 0.4 * v)), .center, name*);
+};
+
+bumper := proc(c: *Canvas, x: f32, y: f32, name: *str, v: f32, alpha: f32) {
+    w: f32 = 120.0;
+    h: f32 = 34.0;
+    if v > 0.0 {
+        c.soft(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 {
+            return kit.maxf(kit.sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, 15.0), -body_sd(px, py));
+        }, 12.0, L.accent.fade(v * 0.45 * alpha));
+    }
+    behind(c, x, y, w, h, 15.0, L.part.mix(L.accent, v).fade(alpha));
+    behind_edge(c, x, y, w, h, 15.0, 1.4, L.part_edge.mix(L.accent, v).fade(alpha));
+    c.label(x + w / 2.0, y + 12.0, 13.0, .bold, L.dim.mix(rgb(0xffffff), v).fade(alpha), .center, name*);
+};
+
+stick := proc(c: *Canvas, cx: f32, cy: f32, x: f32, y: f32, pressed: f32, alpha: f32) {
+    // the cap, moved by the stick (the well is the body's)
+    px := cx + x * 16.0;
+    py := cy + y * 16.0;
+    c.glow(px, py + 6.0, 30.0, 10.0, rgba(0x00000099).fade(alpha));
+    c.shape_fade(px - 31.0, py - 31.0, px + 31.0, py + 31.0, proc(qx: f32, qy: f32) -> f32 { return kit.sd_circle(qx, qy, px, py, 31.0) },
+        rgb(0x3c4352).mix(L.accent, pressed).fade(alpha), rgb(0x272c37).mix(rgb(0x4a77d6), pressed).fade(alpha));
+    c.ring(px, py, 31.0, 1.4, L.body_edge.mix(rgb(0xa9c4ff), pressed).fade(alpha));
+    c.ring(px, py, 22.0, 2.0, rgba(0x00000040).fade(alpha));
+    // where it points
+    m := kit.length(x, y);
+    if m > 0.08 and alpha >= 1.0 {
+        c.circle(px + x / m * 14.0, py + y / m * 14.0, 3.2, L.accent.mix(rgb(0xffffff), pressed).fade(kit.clamp01(m * 2.0)));
+    }
+};
+
+DPAD_ARM: f32 = 15.0;
+DPAD_REACH: f32 = 42.0;
+
+cross_sd := proc(x: f32, y: f32, cx: f32, cy: f32) -> f32 {
+    return kit.minf(kit.sd_box(x, y, cx, cy, DPAD_ARM, DPAD_REACH, 7.0), kit.sd_box(x, y, cx, cy, DPAD_REACH, DPAD_ARM, 7.0));
+};
+
+dpad := proc(c: *Canvas, cx: f32, cy: f32, up: f32, down: f32, left: f32, right: f32, alpha: f32) {
+    arm := DPAD_ARM;
+    reach := DPAD_REACH;
+    x0 := cx - reach;
+    y0 := cy - reach;
+    x1 := cx + reach;
+    y1 := cy + reach;
+    c.soft(x0, y0, x1, y1, proc(x: f32, y: f32) -> f32 { return cross_sd(x, y - 4.0, cx, cy) }, 6.0, rgba(0x00000070).fade(alpha));
+    c.shape(x0, y0, x1, y1, proc(x: f32, y: f32) -> f32 { return cross_sd(x, y, cx, cy) }, L.part.fade(alpha));
+    // each direction lights its arm
+    lights: [4]f32 = [up, down, left, right];
+    dirs: [4][2]f32 = [[0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]];
+    for l: in lights&, d: in dirs& {
+        dx := d[0]*;
+        dy := d[1]*;
+        if l* > 0.0 {
+            ax := cx + dx * (reach + 4.0) / 2.0;
+            ay := cy + dy * (reach + 4.0) / 2.0;
+            hw := arm if dx == 0.0 else (reach - 4.0) / 2.0;
+            hh := arm if dy == 0.0 else (reach - 4.0) / 2.0;
+            c.shape(ax - hw, ay - hh, ax + hw, ay + hh, proc(x: f32, y: f32) -> f32 {
+                return kit.maxf(cross_sd(x, y, cx, cy), kit.sd_box(x, y, ax, ay, hw, hh, 0.0));
+            }, L.accent.fade(l* * alpha));
+        }
+        // the arrow
+        tx := cx + dx * 27.0;
+        ty := cy + dy * 27.0;
+        col := L.dim.mix(rgb(0xffffff), l*).fade(alpha);
+        c.triangle(tx + dx * 6.0, ty + dy * 6.0, tx - dy * 6.0 - dx * 3.0, ty + dx * 6.0 - dy * 3.0, tx + dy * 6.0 - dx * 3.0, ty - dx * 6.0 - dy * 3.0, col);
+    }
+    c.edge(x0, y0, x1, y1, proc(x: f32, y: f32) -> f32 { return cross_sd(x, y, cx, cy) }, 1.4, L.part_edge.fade(alpha));
+    c.circle(cx, cy, 6.0, rgba(0x00000040).fade(alpha));
+};
+
+FaceStyle := struct { color: Color, letter: *str };
+
+face_style := proc(style: Style, b: media.PadButton) -> FaceStyle {
+    switch style {
+        .playstation do {
+            switch b {
+                .south do { return .{ .color = rgb(0x7ea6ff), .letter = ""& } }
+                .east do { return .{ .color = rgb(0xff6f86), .letter = ""& } }
+                .west do { return .{ .color = rgb(0xec8fdc), .letter = ""& } }
+                else { return .{ .color = rgb(0x4fd8b4), .letter = ""& } }
+            }
+        }
+        .nintendo do {
+            switch b {
+                .south do { return .{ .color = rgb(0xd5dae6), .letter = "B"& } }
+                .east do { return .{ .color = rgb(0xd5dae6), .letter = "A"& } }
+                .west do { return .{ .color = rgb(0xd5dae6), .letter = "Y"& } }
+                else { return .{ .color = rgb(0xd5dae6), .letter = "X"& } }
+            }
+        }
+        .xbox do {
+            switch b {
+                .south do { return .{ .color = rgb(0x4fd18b), .letter = "A"& } }
+                .east do { return .{ .color = rgb(0xff6b6b), .letter = "B"& } }
+                .west do { return .{ .color = rgb(0x5fa8ff), .letter = "X"& } }
+                else { return .{ .color = rgb(0xffc35a), .letter = "Y"& } }
+            }
+        }
+    }
+};
+
+face := proc(c: *Canvas, cx: f32, cy: f32, style: Style, b: media.PadButton, v: f32, alpha: f32) {
+    fs := face_style(style, b);
+    r: f32 = 18.0;
+    c.glow(cx, cy + 4.0, r, 6.0, rgba(0x00000080).fade(alpha));
+    if v > 0.0 { c.glow(cx, cy, r, 16.0, fs.color.fade(0.55 * v * alpha)) }
+    c.circle(cx, cy, r, L.part.mix(fs.color, v).fade(alpha));
+    c.ring(cx, cy, r, 1.4, L.part_edge.mix(fs.color, 0.35 + 0.65 * v).fade(alpha));
+    mark := fs.color.mix(rgb(0x14161c), v).fade(alpha);
+    if fs.letter.len > 0 {
+        c.label(cx, cy, 16.0, .bold, mark, .center, fs.letter*);
+        return;
+    }
+    // PlayStation's shapes
+    switch b {
+        .south do {
+            c.line(cx - 6.5, cy - 6.5, cx + 6.5, cy + 6.5, 2.4, mark);
+            c.line(cx - 6.5, cy + 6.5, cx + 6.5, cy - 6.5, 2.4, mark);
+        }
+        .east do { c.ring(cx, cy, 8.0, 2.4, mark) }
+        .west do { c.frame(cx - 7.0, cy - 7.0, 14.0, 14.0, 1.0, 2.4, mark) }
+        else {
+            c.line(cx, cy - 8.0, cx - 8.0, cy + 6.0, 2.4, mark);
+            c.line(cx - 8.0, cy + 6.0, cx + 8.0, cy + 6.0, 2.4, mark);
+            c.line(cx + 8.0, cy + 6.0, cx, cy - 8.0, 2.4, mark);
+        }
+    }
+};
+
+// back (0), start (1), share (2)
+small := proc(c: *Canvas, cx: f32, cy: f32, v: f32, alpha: f32, kind: u32) {
+    w: f32 = 26.0 if kind < 2 else 18.0;
+    h: f32 = 14.0 if kind < 2 else 9.0;
+    c.rect(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, L.part.mix(L.accent, v).fade(alpha));
+    c.frame(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, 1.2, L.part_edge.mix(L.accent, v).fade(alpha));
+    mark := L.dim.mix(rgb(0xffffff), v).fade(alpha);
+    if kind == 0 {
+        // two small windows
+        c.frame(cx - 5.0, cy - 3.5, 6.0, 5.0, 1.0, 1.1, mark);
+        c.frame(cx - 1.0, cy - 1.5, 6.0, 5.0, 1.0, 1.1, mark);
+    } else if kind == 1 {
+        // three lines
+        for i: in 0..3 {
+            yy := cy - 3.0 + f32.from(i) * 3.0;
+            c.line(cx - 4.5, yy, cx + 4.5, yy, 1.2, mark);
+        }
+    }
+};
+
+// Vibration around the grips while the motors run.
+waves := proc(this: *App, c: *Canvas, now: f32) {
+    left := this*.rumble_low;
+    right := this*.rumble_high;
+    for i: in 0..3 {
+        phase := (now * 2.4 + f32.from(i) / 3.0) - f32.from(i32.from(now * 2.4 + f32.from(i) / 3.0));
+        r := 70.0 + phase * 40.0;
+        a := (1.0 - phase) * 0.6;
+        if left > 0.0 { c.arc(140.0, 300.0, r, 2.2, 3.7, 3.0, L.accent.fade(a * left)) }
+        if right > 0.0 { c.arc(500.0, 300.0, r, -0.55, 0.95, 3.0, L.accent.fade(a * right)) }
+    }
+};
+
+// A stick's position in its circle, with the path it took lately.
+stick_plot := proc(c: *Canvas, cx: f32, cy: f32, s: *Stick, x: f32, y: f32, pressed: bool, name: *str) {
+    r: f32 = 52.0;
+    c.circle(cx, cy, r, L.well);
+    c.ring(cx, cy, r, 1.2, L.card_edge);
+    c.line(cx - r + 6.0, cy, cx + r - 6.0, cy, 1.0, L.faint.fade(0.5));
+    c.line(cx, cy - r + 6.0, cx, cy + r - 6.0, 1.0, L.faint.fade(0.5));
+    c.ring(cx, cy, r * 0.5, 1.0, L.faint.fade(0.35));
+    // the path: older points fainter
+    for i: in 1..TRAIL {
+        a := s*.trail[(s*.at + usize.from(i) - 1) % TRAIL];
+        b := s*.trail[(s*.at + usize.from(i)) % TRAIL];
+        k := f32.from(i) / f32.from(TRAIL);
+        c.line(cx + a[0] * (r - 6.0), cy + a[1] * (r - 6.0), cx + b[0] * (r - 6.0), cy + b[1] * (r - 6.0), 2.0, L.accent.fade(k * 0.6));
+    }
+    px := cx + x * (r - 6.0);
+    py := cy + y * (r - 6.0);
+    col := rgb(0xffffff) if pressed else L.accent;
+    c.glow(px, py, 6.0, 8.0, col.fade(0.5));
+    c.circle(px, py, 6.0, col);
+    c.label(cx, cy + r + 16.0, 12.0, .regular, L.dim, .center, f"{name}  {x#+.2f}, {y#+.2f}");
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Gamepad"&, [1080, 640])? orelse return 1 };
+    if app.shell.demo {
+        std.mem.copy(Demo.name_bytes mut&[0..DEMO_NAME.len], DEMO_NAME&);
+        Demo.name_len = DEMO_NAME.len;
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

@@ -1,0 +1,211 @@
+// media.text against what fontTools reads from the same fonts
+// (tests/make_text_refs.py wrote tests/fonts/*.txt):
+//
+//     nox run tests/text_test.nox          (from the repository's root)
+//
+// Glyph numbers, advances and bounds must match exactly; the area a glyph
+// covers when drawn must match its exact area within 1%. TrueType (the Go
+// fonts) and CFF (Inter's Latin letters, a subset). Also: kerning from
+// kern and GPOS, composite glyphs (with DejaVu Sans and the whole of Inter
+// when this system has them), the atlas, line breaking.
+// It writes the test fonts drawn through the atlas to /tmp/text-test.png.
+std := import("std.nox");
+using std.prelude;
+text := import("../text.nox");
+image := import("../image.nox");
+
+static failed: u32 = 0;
+static checks: u32 = 0;
+
+check := proc(ok: bool, what: Format) {
+    checks += 1;
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+// The numbers of a line, separated by spaces.
+numbers := proc(line: *[]u8, out: *mut []i64) -> usize {
+    n: usize = 0;
+    start: usize = 0;
+    for i: in 0..=line.len {
+        if i == line.len or line[i]* == ' ' {
+            if i > start and n < out.len {
+                out[n]* = i64.parse(line[start..i], 10).ok orelse 0;
+                n += 1;
+            }
+            start = i + 1;
+        }
+    }
+    return n;
+};
+
+with_lines := proc(bytes: *[]u8, each: proc(*[]u8)) {
+    start: usize = 0;
+    for i: in 0..bytes.len {
+        if bytes[i]* == '\n' {
+            each(bytes[start..i]);
+            start = i + 1;
+        }
+    }
+};
+
+check_font := proc(a: Allocator, s: std.Stream, name: *str, ext: *str) -> Result(Error) {
+    path := try f"tests/fonts/{name*}.{ext*}".allocate(a);
+    defer a.free(path);
+    refs_path := try f"tests/fonts/{name*}.txt".allocate(a);
+    defer a.free(refs_path);
+    return check_font_at(a, s, name, path, refs_path);
+};
+
+check_font_at := proc(a: Allocator, s: std.Stream, name: *str, path: *str, refs_path: *str) -> Result(Error) {
+    bytes := try std.fs.read_file(s, a, path);
+    defer a.free(bytes);
+    refs := try std.fs.read_file(s, a, refs_path);
+    defer a.free(refs);
+    parsed := text.Font.parse(bytes);
+    check(parsed == .ok, f"{name*}: parse");
+    font := parsed.ok orelse return .ok;
+    px: f32 = 64.0;
+    k := font&.scale(px);
+    with_lines(refs, proc(line: *[]u8) {
+        v: [9]i64 = undefined;
+        if numbers(line, v mut&[..]) != 9 { return }
+        code := u32.from(v[0]);
+        g := font&.glyph_index(code);
+        check(i64.from(g) == v[1], f"{name*} U+{code#x}: glyph {g}, want {v[1]}");
+        adv := font&.advance(g);
+        check(i64.from(adv) == v[2], f"{name*} U+{code#x}: advance {adv}, want {v[2]}");
+        traced := font&.outline(a, g);
+        check(traced == .ok, f"{name*} U+{code#x}: outline");
+        outline := traced.ok orelse return;
+        defer outline mut&.drop(a);
+        check(i64.from(outline.x_min) == v[3] and i64.from(outline.y_min) == v[4] and i64.from(outline.x_max) == v[5] and i64.from(outline.y_max) == v[6],
+            f"{name*} U+{code#x}: bounds {outline.x_min} {outline.y_min} {outline.x_max} {outline.y_max}, want {v[3]} {v[4]} {v[5]} {v[6]}");
+        drawn := text.rasterize(a, outline&, k, 0.0);
+        check(drawn == .ok, f"{name*} U+{code#x}: rasterize");
+        bitmap := drawn.ok orelse return;
+        defer bitmap mut&.drop(a);
+        ink: f64 = 0.0;
+        for p: in bitmap.pixels { ink += f64.from(p*) / 255.0 }
+        want := f64.from(v[8]) * f64.from(k) * f64.from(k);
+        err := (ink - want) / want;
+        check(err < 0.01 and err > -0.01, f"{name*} U+{code#x}: area drawn {ink#.2} px, exact {want#.2} px");
+    });
+    return .ok;
+};
+
+// Kerning pairs: code points, glyph numbers, the kerning in font units.
+check_kerning := proc(a: Allocator, s: std.Stream, name: *str, path: *str, refs_path: *str) -> Result(Error) {
+    bytes := try std.fs.read_file(s, a, path);
+    defer a.free(bytes);
+    refs := try std.fs.read_file(s, a, refs_path);
+    defer a.free(refs);
+    font := text.Font.parse(bytes).ok orelse panic(f"{name*}: parse");
+    with_lines(refs, proc(line: *[]u8) {
+        v: [5]i64 = undefined;
+        if numbers(line, v mut&[..]) != 5 { return }
+        l := font&.glyph_index(u32.from(v[0]));
+        r := font&.glyph_index(u32.from(v[1]));
+        kern := font&.kerning(l, r);
+        check(i64.from(l) == v[2] and i64.from(r) == v[3] and i64.from(kern) == v[4], f"{name*} kern {v[0]} {v[1]}: {kern}, want {v[4]}");
+    });
+    return .ok;
+};
+
+main := proc() -> Result(Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    try check_font(a, s, "Go-Regular"&, "ttf"&);
+    try check_font(a, s, "Go-Bold"&, "ttf"&);
+    try check_font(a, s, "Inter-Regular-latin"&, "otf"&);
+    try check_kerning(a, s, "Inter (Latin)"&, "tests/fonts/Inter-Regular-latin.otf"&, "tests/fonts/Inter-Regular-latin-kern.txt"&);
+
+    // kerning from the kern table, composite glyphs
+    dejavu := "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"&;
+    if std.fs.exists(s, dejavu) {
+        try check_font_at(a, s, "DejaVu Sans"&, dejavu, "tests/fonts/DejaVuSans-composite.txt"&);
+        try check_kerning(a, s, "DejaVu Sans"&, dejavu, "tests/fonts/DejaVuSans-kern.txt"&);
+    } else {
+        println("(no DejaVu Sans here: the kern table and composite glyphs not checked)");
+    }
+    // the whole of Inter: global and local subroutines, GPOS in extension lookups
+    inter := "/usr/share/fonts/opentype/inter/Inter-Regular.otf"&;
+    if std.fs.exists(s, inter) {
+        try check_font_at(a, s, "Inter"&, inter, "tests/fonts/Inter-Regular-system.txt"&);
+        try check_kerning(a, s, "Inter"&, inter, "tests/fonts/Inter-Regular-system-kern.txt"&);
+    } else {
+        println("(no Inter here: the whole font not checked)");
+    }
+
+    // the atlas and line layout, drawn into a picture
+    bytes := try std.fs.read_file(s, a, "tests/fonts/Go-Regular.ttf"&);
+    defer a.free(bytes);
+    font := text.Font.parse(bytes).ok orelse panic("parse");
+    atlas := text.Atlas.new(a, 512, 256).ok orelse panic("atlas");
+    defer atlas mut&.drop(a);
+    W: u32 = 640;
+    H: u32 = 200;
+    pic := image.Image.new(a, W, H).ok orelse panic("picture");
+    defer pic mut&.drop(a);
+    for p: in pic.pixels { p* = .{ .r = 255, .g = 255, .b = 255, .a = 255 } }
+    sample := "Sphinx of black quartz, judge my vow. 0123456789 éÅñçß€ AV To"&;
+    sizes := [12.0, 16.0, 24.0, 36.0];
+    y: f32 = 8.0;
+    for px: in sizes {
+        m := text.metrics(font&, px);
+        base := y + m.ascent;
+        pen: f32 = 8.0;
+        prev: u32 = 0;
+        i: usize = 0;
+        while i < sample.len {
+            (code:, n:) = text.next_char(sample, i);
+            i += n;
+            g := font&.glyph_index(code);
+            if prev != 0 { pen += font&.kerning(prev, g) * font&.scale(px) }
+            prev = g;
+            e := atlas mut&.glyph(a, font&, 0, g, px).ok orelse panic("atlas full");
+            gx := i32.from(pen + 0.5) + i32.from(e.left);
+            gy := i32.from(base + 0.5) + i32.from(e.top);
+            for row: in 0..u32.from(e.h) {
+                for col: in 0..u32.from(e.w) {
+                    cov := atlas.pixels[usize.from(u32.from(e.y) + row) * 512 + usize.from(u32.from(e.x) + col)]*;
+                    x := gx + i32.from(col);
+                    yy := gy + i32.from(row);
+                    if x >= 0 and yy >= 0 and x < i32.from(W) and yy < i32.from(H) {
+                        p := pic.pixels[usize.from(yy) * usize.from(W) + usize.from(x)];
+                        v := 255 - cov;
+                        if v < p*.r { p* = .{ .r = v, .g = v, .b = v, .a = 255 } }
+                    }
+                }
+            }
+            pen += font&.advance(g) * font&.scale(px);
+        }
+        whole := text.width(font&, px, sample);
+        check(whole > pen - 8.5 and whole < pen - 7.5, f"width at {px}: {whole}, drawn {pen - 8.0}");
+        y += m.line_height;
+    }
+    check(atlas.glyphs.count > 40 and atlas.changed, f"atlas holds {atlas.glyphs.count} glyphs");
+    png := image.png.encode(a, pic&).ok orelse panic("png");
+    defer a.free(png);
+    try std.fs.write_file(s, "/tmp/text-test.png"&, png);
+
+    // line breaking
+    lines: u32 = 0;
+    longest: f32 = 0.0;
+    paragraph := "The quick brown fox jumps over the lazy dog and keeps running far away"&;
+    text.break_lines(font&, 16.0, paragraph, 150.0, proc(start: usize, end: usize) {
+        lines += 1;
+        w := text.width(font&, 16.0, paragraph[start..end]);
+        if w > longest { longest = w }
+    });
+    check(lines >= 4 and longest <= 150.0, f"broken into {lines} lines, the longest {longest} px");
+
+    if failed > 0 {
+        println(f"{failed} of {checks} checks failed");
+        return .{ .os = .input_output };
+    }
+    println(f"all {checks} checks passed (picture: /tmp/text-test.png)");
+    return .ok;
+};

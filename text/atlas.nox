@@ -1,0 +1,103 @@
+// A glyph atlas: one coverage picture holding many glyphs, drawn once and
+// found again by font, glyph and size. What a GPU samples from, and what
+// a processor renderer copies from. Glyphs are packed in shelves (rows as
+// tall as their tallest glyph), with a pixel between them.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+truetype := import("truetype.nox");
+raster := import("raster.nox");
+
+TextError := types.TextError;
+Font := truetype.Font;
+
+export {
+    Atlas,
+    AtlasGlyph,
+}
+
+// Where a glyph is in the atlas, and where it goes against the pen: its
+// top left pixel at (pen x + left, baseline + top).
+AtlasGlyph := struct {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    left: i16,
+    top: i16,
+};
+
+Atlas := struct {
+    width: u32,
+    height: u32,
+    pixels: *mut []u8,          // 0 to 255, rows from the top
+    shelf_x: u32 = 1,
+    shelf_y: u32 = 1,
+    shelf_h: u32 = 0,
+    glyphs: HashMap(u64, AtlasGlyph) = .{ },
+    changed: bool = false,      // pixels were added since `changed` was last cleared
+};
+
+Atlas.new := proc(a: Allocator, width: u32, height: u32) -> Result(TextError, Self) {
+    pixels := a.alloc(u8, usize.from(width) * usize.from(height)).ok orelse return .out_of_memory;
+    for p: in pixels { p* = 0 }
+    return Self{ .width = width, .height = height, .pixels = pixels };
+};
+
+Atlas.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.pixels);
+    this*.glyphs mut&.drop(a);
+    this* = undefined;
+};
+
+// Forgets every glyph (when it is full and the text on screen changed).
+Atlas.clear := proc(this: *mut Self) {
+    for p: in this*.pixels { p* = 0 }
+    this*.glyphs mut&.clear();
+    this*.shelf_x = 1;
+    this*.shelf_y = 1;
+    this*.shelf_h = 0;
+    this*.changed = true;
+};
+
+key_of := proc(font_id: u32, glyph: u32, px: f32) -> u64 {
+    size := u64.from(u32.from(px * 16.0 + 0.5) & 0xfff);
+    return u64.from(font_id & 0xfff) << 44 | size << 32 | u64.from(glyph);
+};
+
+// The glyph `glyph` of `font` at `px` pixels to the em, drawn into the atlas
+// the first time. `font_id` tells fonts apart (the caller's numbering).
+Atlas.glyph := proc(this: *mut Self, a: Allocator, font: *Font, font_id: u32, glyph: u32, px: f32) -> Result(TextError, AtlasGlyph) {
+    key := key_of(font_id, glyph, px);
+    if this*.glyphs&.get(key)? => g: { return g }
+    outline := try font.outline(a, glyph);
+    defer outline mut&.drop(a);
+    bitmap := try raster.rasterize(a, outline&, font.scale(px), 0.0);
+    defer bitmap mut&.drop(a);
+    g := AtlasGlyph{ .x = 0, .y = 0, .w = 0, .h = 0, .left = i16.from(bitmap.left), .top = i16.from(bitmap.top) };
+    if bitmap.width > 0 {
+        w := bitmap.width;
+        h := bitmap.height;
+        if this*.shelf_x + w + 1 > this*.width {
+            // a new shelf under this one
+            this*.shelf_y += this*.shelf_h + 1;
+            this*.shelf_x = 1;
+            this*.shelf_h = 0;
+        }
+        if w + 2 > this*.width or this*.shelf_y + h + 1 > this*.height { return .atlas_full }
+        g.x = u16.from(this*.shelf_x);
+        g.y = u16.from(this*.shelf_y);
+        g.w = u16.from(w);
+        g.h = u16.from(h);
+        for row: in 0..h {
+            src := usize.from(row) * usize.from(w);
+            dst := usize.from(this*.shelf_y + row) * usize.from(this*.width) + usize.from(this*.shelf_x);
+            std.mem.copy(this*.pixels[dst..dst + usize.from(w)], bitmap.pixels[src..src + usize.from(w)]);
+        }
+        this*.shelf_x += w + 1;
+        if h > this*.shelf_h { this*.shelf_h = h }
+        this*.changed = true;
+    }
+    if this*.glyphs mut&.put(a, key, g) == .err { return .out_of_memory }
+    return g;
+};

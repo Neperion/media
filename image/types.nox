@@ -1,0 +1,77 @@
+// The picture every codec reads into and writes from.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    Image,
+    Rgba,
+    ImageError,
+    Format,
+}
+
+// A pixel: red, green, blue and opacity, 0 to 255, in that order in
+// memory (what GPUs call RGBA8; colours are sRGB, opacity not
+// premultiplied).
+Rgba := struct.ordered { r: u8, g: u8, b: u8, a: u8 };
+
+Format := union { qoi:, bmp:, png: };
+
+ImageError := union {
+    unknown_format:,
+    truncated:,                 // the file ends too soon
+    corrupt: *str,              // the bytes contradict the format
+    unsupported: *str,          // a part of the format this library doesn't read
+    too_large:,                 // more pixels than it will allocate (over 2^28)
+    out_of_memory:,
+};
+
+ImageError.describe := proc(self: Self) -> *str {
+    switch self {
+        .unknown_format do { return "not a picture format this library knows"& }
+        .truncated do { return "the picture's file ends too soon"& }
+        .corrupt => why: do { return why }
+        .unsupported => why: do { return why }
+        .too_large do { return "the picture is too large"& }
+        .out_of_memory do { return "out of memory"& }
+    }
+};
+
+MAX_PIXELS: u64 = 1 << 28;
+
+// `width` x `height` pixels, rows from the top.
+Image := struct {
+    width: u32,
+    height: u32,
+    pixels: *mut []Rgba,
+};
+
+// A picture of that size, its pixels undefined.
+Image.new := proc(a: std.mem.Allocator, width: u32, height: u32) -> Result(ImageError, Self) {
+    n := u64.from(width) * u64.from(height);
+    if n > MAX_PIXELS {
+        return .too_large;
+    }
+    pixels := a.alloc(Rgba, usize.from(n)).ok orelse return .out_of_memory;
+    return Self{ .width = width, .height = height, .pixels = pixels };
+};
+
+Image.drop := proc(this: *mut Self, a: std.mem.Allocator) {
+    a.free(this*.pixels);
+    this* = undefined;
+};
+
+Image.at := proc(this: *Self, x: u32, y: u32) -> Rgba {
+    return this*.pixels[usize.from(y) * usize.from(this*.width) + usize.from(x)]*;
+};
+
+// The pixels as 0xRRGGBB, over `background` where they are see-through
+// (what media's Window.present shows).
+Image.to_rgb := proc(this: *Self, out: *mut []u32, background: Rgba) {
+    for p: in this*.pixels, o: in out {
+        a := u32.from(p*.a);
+        r := (u32.from(p*.r) * a + u32.from(background.r) * (255 - a) + 127) / 255;
+        g := (u32.from(p*.g) * a + u32.from(background.g) * (255 - a) + 127) / 255;
+        b := (u32.from(p*.b) * a + u32.from(background.b) * (255 - a) + 127) / 255;
+        o* = r << 16 | g << 8 | b;
+    }
+};

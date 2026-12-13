@@ -1,0 +1,119 @@
+// Key numbers of each system, turned into `Key` (USB HID usage numbers),
+// and X11's keysyms into characters.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+Key := types.Key;
+
+export {
+    from_evdev,
+    from_x11,
+    from_windows,
+    keysym_char,
+}
+
+// Linux's key codes (linux/input-event-codes.h) to HID usages, filled
+// while compiling.
+EVDEV := evdev_table();
+
+evdev_table := proc() -> [256]u16 {
+    t: [256]u16 = [0].repeat(256);
+    t[1] = 41;                                          // escape
+    for i: in 0..10 { t[2 + i] = u16.from(30 + i) }     // 1..9, 0
+    t[12] = 45; t[13] = 46; t[14] = 42; t[15] = 43;     // minus equals backspace tab
+    row1 := [20, 26, 8, 21, 23, 28, 24, 12, 18, 19];    // q w e r t y u i o p
+    for k: in row1, i: in 0.. { t[16 + i] = u16.from(k) }
+    t[26] = 47; t[27] = 48; t[28] = 40; t[29] = 224;    // [ ] enter left_ctrl
+    row2 := [4, 22, 7, 9, 10, 11, 13, 14, 15];         // a s d f g h j k l
+    for k: in row2, i: in 0.. { t[30 + i] = u16.from(k) }
+    t[39] = 51; t[40] = 52; t[41] = 53; t[42] = 225; t[43] = 49;
+    row3 := [29, 27, 6, 25, 5, 17, 16];                 // z x c v b n m
+    for k: in row3, i: in 0.. { t[44 + i] = u16.from(k) }
+    t[51] = 54; t[52] = 55; t[53] = 56; t[54] = 229; t[55] = 85;
+    t[56] = 226; t[57] = 44; t[58] = 57;
+    for i: in 0..10 { t[59 + i] = u16.from(58 + i) }    // f1..f10
+    t[69] = 83; t[70] = 71;
+    t[71] = 95; t[72] = 96; t[73] = 97; t[74] = 86;     // kp 7 8 9 -
+    t[75] = 92; t[76] = 93; t[77] = 94; t[78] = 87;     // kp 4 5 6 +
+    t[79] = 89; t[80] = 90; t[81] = 91; t[82] = 98; t[83] = 99;
+    t[86] = 100; t[87] = 68; t[88] = 69;                // non-US \, f11, f12
+    t[96] = 88; t[97] = 228; t[98] = 84; t[99] = 70; t[100] = 230;
+    t[102] = 74; t[103] = 82; t[104] = 75; t[105] = 80; t[106] = 79;
+    t[107] = 77; t[108] = 81; t[109] = 78; t[110] = 73; t[111] = 76;
+    t[117] = 103; t[119] = 72;                          // kp =, pause
+    t[125] = 227; t[126] = 231; t[127] = 101;           // supers, menu
+    for i: in 0..12 { t[183 + i] = u16.from(104 + i) }  // f13..f24
+    return t;
+};
+
+from_evdev := proc(code: u32) -> Key {
+    if code >= 256 {
+        return .unknown;
+    }
+    return Key.from(EVDEV[code]);
+};
+
+// An X server on Linux numbers keys as Linux does, plus 8.
+from_x11 := proc(code: u8) -> Key {
+    if code < 8 {
+        return .unknown;
+    }
+    return from_evdev(u32.from(code - 8));
+};
+
+// The character an X keysym types, if it types one: Latin-1 keysyms are
+// their code point, and 0x01000000 + n is the code point n. Keys that
+// edit (backspace, enter, tab) type nothing: their key event says it.
+keysym_char := proc(sym: u32) -> ?u32 {
+    if (sym >= 0x20 and sym <= 0x7e) or (sym >= 0xa0 and sym <= 0xff) {
+        return sym;
+    }
+    if sym >= 0x01000100 and sym <= 0x0110ffff {
+        return sym - 0x01000000;
+    }
+    if sym >= 0xffb0 and sym <= 0xffb9 {
+        return sym - 0xffb0 + '0';                      // the keypad's digits
+    }
+    switch sym {
+        0xffaa do { return '*' }
+        0xffab do { return '+' }
+        0xffad do { return '-' }
+        0xffae do { return '.' }
+        0xffaf do { return '/' }
+        0x20ac do { return 0x20ac }                     // the euro sign's old keysym
+        else { return null }
+    }
+};
+
+// Windows's key events carry the key's scan code (set 1, as Linux's
+// numbers below 89), with a flag for the keys that send 0xE0 first, and
+// the virtual key.
+from_windows := proc(scan: u32, extended: bool, vk: u32) -> Key {
+    if vk == 0x13 { return .pause }
+    if vk == 0x90 { return .num_lock }
+    if !extended {
+        if scan == 0x54 { return .print_screen }        // Alt+Print Screen
+        return from_evdev(scan);
+    }
+    switch scan {
+        0x1c do { return .kp_enter }
+        0x1d do { return .right_ctrl }
+        0x35 do { return .kp_divide }
+        0x37 do { return .print_screen }
+        0x38 do { return .right_alt }
+        0x47 do { return .home }
+        0x48 do { return .up }
+        0x49 do { return .page_up }
+        0x4b do { return .left }
+        0x4d do { return .right }
+        0x4f do { return .end }
+        0x50 do { return .down }
+        0x51 do { return .page_down }
+        0x52 do { return .insert }
+        0x53 do { return .delete }
+        0x5b do { return .left_super }
+        0x5c do { return .right_super }
+        0x5d do { return .menu }
+        else { return .unknown }
+    }
+};

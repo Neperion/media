@@ -1,0 +1,126 @@
+// Sound out on Linux, through ALSA's library (libasound): on desktops it
+// goes on to PipeWire or PulseAudio by ALSA's "default" device. A thread
+// of the library's own writes each block, asking the program's render
+// procedure for it.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+thread := std.thread;
+atomic := std.atomic;
+types := import("types.nox");
+
+export {
+    Speakers,
+}
+
+MediaError := types.MediaError;
+SoundOptions := types.SoundOptions;
+
+Pcm := struct.opaque;
+
+extern "asound" snd_pcm_open: proc(pcm: *mut ?*mut Pcm, name: c.str, stream: c.int, mode: c.int) -> c.int;
+extern "asound" snd_pcm_set_params: proc(pcm: *mut Pcm, format: c.int, access: c.int, channels: c.uint, rate: c.uint, soft_resample: c.int, latency: c.uint) -> c.int;
+extern "asound" snd_pcm_get_params: proc(pcm: *mut Pcm, buffer_size: *mut c.ulong, period_size: *mut c.ulong) -> c.int;
+extern "asound" snd_pcm_writei: proc(pcm: *mut Pcm, buffer: [*]u8, frames: c.ulong) -> c.long;
+extern "asound" snd_pcm_recover: proc(pcm: *mut Pcm, err: c.int, silent: c.int) -> c.int;
+extern "asound" snd_pcm_drop: proc(pcm: *mut Pcm) -> c.int;
+extern "asound" snd_pcm_close: proc(pcm: *mut Pcm) -> c.int;
+extern "asound" snd_strerror: proc(err: c.int) -> c.str;
+
+PLAYBACK: c.int = 0;
+FORMAT_FLOAT_LE: c.int = 14;
+ACCESS_RW_INTERLEAVED: c.int = 3;
+MAX_FRAMES := 4096;
+
+// ALSA's words for an error code (its text lives as long as the program).
+describe := proc(err: c.int) -> *str {
+    text := snd_strerror(err);
+    n: usize = 0;
+    while text.ptr[n]* != 0 { n += 1 }
+    return text.ptr[0..n];
+};
+
+close_after := proc(pcm: *mut Pcm, e: MediaError) -> MediaError {
+    _ = snd_pcm_close(pcm);
+    return e;
+};
+
+// What the sound thread shares with the program.
+Shared := struct {
+    pcm: *mut Pcm,
+    running: atomic.Value(bool),
+    channels: usize,
+    period: usize,          // frames a block
+};
+
+// Sound going to the speakers. `render(state, block)` is called on the
+// library's sound thread for each block of interleaved samples, from -1
+// to 1, which it must fill: whatever it reads from `state` it must share
+// with the program's own threads safely.
+Speakers := struct {
+    shared: *mut Shared,
+    worker: thread.Thread,
+    rate: u32,
+    channels: u32,
+};
+
+with T: type {
+    Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
+        a := std.heap.allocator;
+        pcm: ?*mut Pcm = null;
+        err := snd_pcm_open(pcm mut&, "default", PLAYBACK, 0);
+        if err < 0 {
+            return .{ .sound = describe(err) };
+        }
+        device := pcm?;
+        latency := c.uint.from(u32.from(options.latency * 1.0e6));
+        err = snd_pcm_set_params(device, FORMAT_FLOAT_LE, ACCESS_RW_INTERLEAVED, c.uint.from(options.channels), c.uint.from(options.rate), 1, latency);
+        if err < 0 {
+            _ = snd_pcm_close(device);
+            return .{ .sound = describe(err) };
+        }
+        buffer_size: c.ulong = 0;
+        period_size: c.ulong = 0;
+        _ = snd_pcm_get_params(device, buffer_size mut&, period_size mut&);
+        period := std.math.clamp(usize.from(period_size), 64, MAX_FRAMES);
+        shared := a.create(Shared).ok orelse return close_after(device, .out_of_memory);
+        shared* = .{ .pcm = device, .running = .{ .raw = true }, .channels = usize.from(options.channels), .period = period };
+        feed := proc(s: *mut Shared, user: *mut T) {
+            block: [MAX_FRAMES * 8]f32 = undefined;
+            n := s*.period * s*.channels;
+            part := block mut&[0..std.math.min(n, block.len)];
+            frames := part.len / s*.channels;
+            while s*.running&.load(.acquire) {
+                render(user, part);
+                written := snd_pcm_writei(s*.pcm, ([*]u8).from(part.ptr), c.ulong.from(frames));
+                if written < 0 {
+                    // an underrun or a suspend: start again
+                    if snd_pcm_recover(s*.pcm, c.int.from(written), 1) < 0 {
+                        break;
+                    }
+                }
+            }
+        };
+        switch thread.Thread.spawn(a, feed, (shared, state)) {
+            .ok => worker: do {
+                return Self{ .shared = shared, .worker = worker, .rate = options.rate, .channels = options.channels };
+            }
+            .err do {
+                _ = snd_pcm_close(device);
+                a.destroy(shared);
+                return .{ .sound = "can't start the sound thread"& };
+            }
+        }
+    };
+}
+
+// Stops the sound (at once: what is queued is dropped).
+Speakers.close := proc(this: *mut Self) {
+    shared := this*.shared;
+    shared*.running mut&.store(false, .release);
+    this*.worker.join();
+    _ = snd_pcm_drop(shared*.pcm);
+    _ = snd_pcm_close(shared*.pcm);
+    std.heap.allocator.destroy(shared);
+    this* = undefined;
+};

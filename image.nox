@@ -1,0 +1,58 @@
+// media.image: pictures read from and written to files, in Nox: PNG, QOI
+// and BMP. Usable without the rest of the media
+// library.
+//
+//     image := import("media/image.nox");
+//     pic := try image.decode(a, bytes);        // the format from its first bytes
+//     defer pic mut&.drop(a);
+//     pic.pixels[y * pic.width + x]*            // an image.Rgba
+std := import("std.nox");
+using std.prelude;
+types := import("image/types.nox");
+qoi_codec := import("image/qoi.nox");
+bmp_codec := import("image/bmp.nox");
+png_codec := import("image/png.nox");
+
+export {
+    Image,
+    Rgba,
+    ImageError,
+    Format,
+    decode,
+    format_of,
+    qoi,
+    bmp,
+    png,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Format := types.Format;
+qoi := qoi_codec;
+bmp := bmp_codec;
+png := png_codec;
+
+// Which format the bytes are in, from their first bytes.
+format_of := proc(bytes: *[]u8) -> ?Format {
+    if bytes.starts_with("qoif"&) {
+        return .qoi;
+    }
+    if bytes.len >= 2 and bytes[0]* == 'B' and bytes[1]* == 'M' {
+        return .bmp;
+    }
+    if bytes.starts_with("\x89PNG\r\n\x1a\n"&) {
+        return .png;
+    }
+    return null;
+};
+
+// Reads a picture in any format this library knows.
+decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    format := format_of(bytes)? orelse return .unknown_format;
+    switch format {
+        .qoi do { return qoi.decode(a, bytes) }
+        .bmp do { return bmp.decode(a, bytes) }
+        .png do { return png.decode(a, bytes) }
+    }
+};

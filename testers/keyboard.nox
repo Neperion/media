@@ -1,0 +1,546 @@
+// Keyboard tester: a whole keyboard drawn on screen. Keys light up while
+// held and stay marked once tested; after a key types something, its cap
+// shows what it types on this keyboard's layout. Below: the text typed and
+// the last key with its modifiers.
+//
+//     nox run testers/keyboard.nox         (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../media.nox");
+ui := import("../../nox-ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+rgb := kit.rgb;
+rgba := kit.rgba;
+L := kit.LOOK;
+
+// A key on the drawing: its usage number, where (in keys from the top
+// left), its legends.
+Cap := struct {
+    key: u16,
+    x: f32,
+    y: f32,
+    w: f32 = 1.0,
+    h: f32 = 1.0,
+    main: *str,
+    top: *str = ""&,        // the shifted symbol, above
+    name: *str = ""&,       // its full name, when the legend is short for it
+};
+
+SUPER := "Win"& if builtin.target.os == .windows else "Super"&;
+
+// The keys every layout has where they are.
+CAPS := [
+    Cap{ .key = 41, .x = 0.0, .y = 0.0, .main = "Esc"&, .name = "Escape"& },
+    Cap{ .key = 58, .x = 2.0, .y = 0.0, .main = "F1"& }, Cap{ .key = 59, .x = 3.0, .y = 0.0, .main = "F2"& },
+    Cap{ .key = 60, .x = 4.0, .y = 0.0, .main = "F3"& }, Cap{ .key = 61, .x = 5.0, .y = 0.0, .main = "F4"& },
+    Cap{ .key = 62, .x = 6.5, .y = 0.0, .main = "F5"& }, Cap{ .key = 63, .x = 7.5, .y = 0.0, .main = "F6"& },
+    Cap{ .key = 64, .x = 8.5, .y = 0.0, .main = "F7"& }, Cap{ .key = 65, .x = 9.5, .y = 0.0, .main = "F8"& },
+    Cap{ .key = 66, .x = 11.0, .y = 0.0, .main = "F9"& }, Cap{ .key = 67, .x = 12.0, .y = 0.0, .main = "F10"& },
+    Cap{ .key = 68, .x = 13.0, .y = 0.0, .main = "F11"& }, Cap{ .key = 69, .x = 14.0, .y = 0.0, .main = "F12"& },
+    Cap{ .key = 70, .x = 15.5, .y = 0.0, .main = "PrtSc"&, .name = "Print Screen"& },
+    Cap{ .key = 71, .x = 16.5, .y = 0.0, .main = "ScrLk"&, .name = "Scroll Lock"& },
+    Cap{ .key = 72, .x = 17.5, .y = 0.0, .main = "Pause"& },
+
+    Cap{ .key = 53, .x = 0.0, .y = 1.5, .main = "`"&, .top = "~"&, .name = "Grave"& },
+    Cap{ .key = 30, .x = 1.0, .y = 1.5, .main = "1"&, .top = "!"& }, Cap{ .key = 31, .x = 2.0, .y = 1.5, .main = "2"&, .top = "@"& },
+    Cap{ .key = 32, .x = 3.0, .y = 1.5, .main = "3"&, .top = "#"& }, Cap{ .key = 33, .x = 4.0, .y = 1.5, .main = "4"&, .top = "$"& },
+    Cap{ .key = 34, .x = 5.0, .y = 1.5, .main = "5"&, .top = "%"& }, Cap{ .key = 35, .x = 6.0, .y = 1.5, .main = "6"&, .top = "^"& },
+    Cap{ .key = 36, .x = 7.0, .y = 1.5, .main = "7"&, .top = "&"& }, Cap{ .key = 37, .x = 8.0, .y = 1.5, .main = "8"&, .top = "*"& },
+    Cap{ .key = 38, .x = 9.0, .y = 1.5, .main = "9"&, .top = "("& }, Cap{ .key = 39, .x = 10.0, .y = 1.5, .main = "0"&, .top = ")"& },
+    Cap{ .key = 45, .x = 11.0, .y = 1.5, .main = "-"&, .top = "_"&, .name = "Minus"& },
+    Cap{ .key = 46, .x = 12.0, .y = 1.5, .main = "="&, .top = "+"&, .name = "Equals"& },
+    Cap{ .key = 42, .x = 13.0, .y = 1.5, .w = 2.0, .main = "Backspace"& },
+    Cap{ .key = 73, .x = 15.5, .y = 1.5, .main = "Ins"&, .name = "Insert"& },
+    Cap{ .key = 74, .x = 16.5, .y = 1.5, .main = "Home"& },
+    Cap{ .key = 75, .x = 17.5, .y = 1.5, .main = "PgUp"&, .name = "Page Up"& },
+    Cap{ .key = 83, .x = 19.0, .y = 1.5, .main = "Num"&, .name = "Num Lock"& },
+    Cap{ .key = 84, .x = 20.0, .y = 1.5, .main = "/"&, .name = "Keypad /"& },
+    Cap{ .key = 85, .x = 21.0, .y = 1.5, .main = "*"&, .name = "Keypad *"& },
+    Cap{ .key = 86, .x = 22.0, .y = 1.5, .main = "-"&, .name = "Keypad -"& },
+
+    Cap{ .key = 43, .x = 0.0, .y = 2.5, .w = 1.5, .main = "Tab"& },
+    Cap{ .key = 20, .x = 1.5, .y = 2.5, .main = "Q"& }, Cap{ .key = 26, .x = 2.5, .y = 2.5, .main = "W"& },
+    Cap{ .key = 8, .x = 3.5, .y = 2.5, .main = "E"& }, Cap{ .key = 21, .x = 4.5, .y = 2.5, .main = "R"& },
+    Cap{ .key = 23, .x = 5.5, .y = 2.5, .main = "T"& }, Cap{ .key = 28, .x = 6.5, .y = 2.5, .main = "Y"& },
+    Cap{ .key = 24, .x = 7.5, .y = 2.5, .main = "U"& }, Cap{ .key = 12, .x = 8.5, .y = 2.5, .main = "I"& },
+    Cap{ .key = 18, .x = 9.5, .y = 2.5, .main = "O"& }, Cap{ .key = 19, .x = 10.5, .y = 2.5, .main = "P"& },
+    Cap{ .key = 47, .x = 11.5, .y = 2.5, .main = "["&, .top = "{"&, .name = "Left Bracket"& },
+    Cap{ .key = 48, .x = 12.5, .y = 2.5, .main = "]"&, .top = "}"&, .name = "Right Bracket"& },
+    Cap{ .key = 76, .x = 15.5, .y = 2.5, .main = "Del"&, .name = "Delete"& },
+    Cap{ .key = 77, .x = 16.5, .y = 2.5, .main = "End"& },
+    Cap{ .key = 78, .x = 17.5, .y = 2.5, .main = "PgDn"&, .name = "Page Down"& },
+    Cap{ .key = 95, .x = 19.0, .y = 2.5, .main = "7"&, .name = "Keypad 7"& },
+    Cap{ .key = 96, .x = 20.0, .y = 2.5, .main = "8"&, .name = "Keypad 8"& },
+    Cap{ .key = 97, .x = 21.0, .y = 2.5, .main = "9"&, .name = "Keypad 9"& },
+    Cap{ .key = 87, .x = 22.0, .y = 2.5, .h = 2.0, .main = "+"&, .name = "Keypad +"& },
+
+    Cap{ .key = 57, .x = 0.0, .y = 3.5, .w = 1.75, .main = "Caps Lock"& },
+    Cap{ .key = 4, .x = 1.75, .y = 3.5, .main = "A"& }, Cap{ .key = 22, .x = 2.75, .y = 3.5, .main = "S"& },
+    Cap{ .key = 7, .x = 3.75, .y = 3.5, .main = "D"& }, Cap{ .key = 9, .x = 4.75, .y = 3.5, .main = "F"& },
+    Cap{ .key = 10, .x = 5.75, .y = 3.5, .main = "G"& }, Cap{ .key = 11, .x = 6.75, .y = 3.5, .main = "H"& },
+    Cap{ .key = 13, .x = 7.75, .y = 3.5, .main = "J"& }, Cap{ .key = 14, .x = 8.75, .y = 3.5, .main = "K"& },
+    Cap{ .key = 15, .x = 9.75, .y = 3.5, .main = "L"& },
+    Cap{ .key = 51, .x = 10.75, .y = 3.5, .main = ";"&, .top = ":"&, .name = "Semicolon"& },
+    Cap{ .key = 52, .x = 11.75, .y = 3.5, .main = "'"&, .top = "\""&, .name = "Apostrophe"& },
+    Cap{ .key = 92, .x = 19.0, .y = 3.5, .main = "4"&, .name = "Keypad 4"& },
+    Cap{ .key = 93, .x = 20.0, .y = 3.5, .main = "5"&, .name = "Keypad 5"& },
+    Cap{ .key = 94, .x = 21.0, .y = 3.5, .main = "6"&, .name = "Keypad 6"& },
+
+    Cap{ .key = 29, .x = 2.25, .y = 4.5, .main = "Z"& }, Cap{ .key = 27, .x = 3.25, .y = 4.5, .main = "X"& },
+    Cap{ .key = 6, .x = 4.25, .y = 4.5, .main = "C"& }, Cap{ .key = 25, .x = 5.25, .y = 4.5, .main = "V"& },
+    Cap{ .key = 5, .x = 6.25, .y = 4.5, .main = "B"& }, Cap{ .key = 17, .x = 7.25, .y = 4.5, .main = "N"& },
+    Cap{ .key = 16, .x = 8.25, .y = 4.5, .main = "M"& },
+    Cap{ .key = 54, .x = 9.25, .y = 4.5, .main = ","&, .top = "<"&, .name = "Comma"& },
+    Cap{ .key = 55, .x = 10.25, .y = 4.5, .main = "."&, .top = ">"&, .name = "Period"& },
+    Cap{ .key = 56, .x = 11.25, .y = 4.5, .main = "/"&, .top = "?"&, .name = "Slash"& },
+    Cap{ .key = 229, .x = 12.25, .y = 4.5, .w = 2.75, .main = "Shift"&, .name = "Right Shift"& },
+    Cap{ .key = 82, .x = 16.5, .y = 4.5, .main = "↑"&, .name = "Up"& },
+    Cap{ .key = 89, .x = 19.0, .y = 4.5, .main = "1"&, .name = "Keypad 1"& },
+    Cap{ .key = 90, .x = 20.0, .y = 4.5, .main = "2"&, .name = "Keypad 2"& },
+    Cap{ .key = 91, .x = 21.0, .y = 4.5, .main = "3"&, .name = "Keypad 3"& },
+    Cap{ .key = 88, .x = 22.0, .y = 4.5, .h = 2.0, .main = "Enter"&, .name = "Keypad Enter"& },
+
+    Cap{ .key = 224, .x = 0.0, .y = 5.5, .w = 1.25, .main = "Ctrl"&, .name = "Left Ctrl"& },
+    Cap{ .key = 227, .x = 1.25, .y = 5.5, .w = 1.25, .main = SUPER, .name = "Left Super"& },
+    Cap{ .key = 226, .x = 2.5, .y = 5.5, .w = 1.25, .main = "Alt"&, .name = "Left Alt"& },
+    Cap{ .key = 44, .x = 3.75, .y = 5.5, .w = 6.25, .main = ""&, .name = "Space"& },
+    Cap{ .key = 230, .x = 10.0, .y = 5.5, .w = 1.25, .main = "Alt"&, .name = "Right Alt"& },
+    Cap{ .key = 231, .x = 11.25, .y = 5.5, .w = 1.25, .main = SUPER, .name = "Right Super"& },
+    Cap{ .key = 101, .x = 12.5, .y = 5.5, .w = 1.25, .main = "Menu"& },
+    Cap{ .key = 228, .x = 13.75, .y = 5.5, .w = 1.25, .main = "Ctrl"&, .name = "Right Ctrl"& },
+    Cap{ .key = 80, .x = 15.5, .y = 5.5, .main = "←"&, .name = "Left"& },
+    Cap{ .key = 81, .x = 16.5, .y = 5.5, .main = "↓"&, .name = "Down"& },
+    Cap{ .key = 79, .x = 17.5, .y = 5.5, .main = "→"&, .name = "Right"& },
+    Cap{ .key = 98, .x = 19.0, .y = 5.5, .w = 2.0, .main = "0"&, .name = "Keypad 0"& },
+    Cap{ .key = 99, .x = 21.0, .y = 5.5, .main = "."&, .name = "Keypad ."& },
+];
+
+// ANSI: a long left Shift, the backslash above Enter.
+ANSI := [
+    Cap{ .key = 49, .x = 13.5, .y = 2.5, .w = 1.5, .main = "\\"&, .top = "|"&, .name = "Backslash"& },
+    Cap{ .key = 40, .x = 12.75, .y = 3.5, .w = 2.25, .main = "Enter"& },
+    Cap{ .key = 225, .x = 0.0, .y = 4.5, .w = 2.25, .main = "Shift"&, .name = "Left Shift"& },
+];
+
+// ISO: a tall Enter, a key more beside each Shift.
+ISO := [
+    Cap{ .key = 40, .x = 13.5, .y = 2.5, .w = 1.5, .h = 2.0, .main = "Enter"& },
+    Cap{ .key = 49, .x = 12.75, .y = 3.5, .main = "#"&, .top = "~"&, .name = "Hash"& },
+    Cap{ .key = 225, .x = 0.0, .y = 4.5, .w = 1.25, .main = "Shift"&, .name = "Left Shift"& },
+    Cap{ .key = 100, .x = 1.25, .y = 4.5, .main = "\\"&, .top = "|"&, .name = "Key beside Shift"& },
+];
+
+KEYS := 256;
+UNIT: f32 = 48.0;           // a key's place, in units
+GAP: f32 = 5.0;
+BOARD_W: f32 = 23.0 * 48.0;
+BOARD_H: f32 = 6.5 * 48.0;
+LAYOUTS := ["ANSI"&, "ISO"&];
+
+App := struct {
+    shell: kit.Shell,
+    light: [KEYS]f32 = [0.0].repeat(KEYS),
+    held: [KEYS]bool = [false].repeat(KEYS),
+    tested: [KEYS]bool = [false].repeat(KEYS),
+    learned: [KEYS]u32 = [0].repeat(KEYS),      // what it typed (0: nothing yet)
+    layout: usize = 0,                          // 0 ANSI, 1 ISO
+    last: ?media.KeyEvent = null,
+    last_learnable: u16 = 0,                    // the last key down, while no modifier is held
+    typed: [400]u8 = [0].repeat(400),
+    typed_len: usize = 0,
+    // the pictures' boxes
+    title_box: u32 = 0,
+    board_box: u32 = 0,
+    text_box: u32 = 0,
+    last_box: u32 = 0,
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .key => k: do { this.on_key(k) }
+            .text => ch: do { this.on_text(ch) }
+            .focus => on: do {
+                if !on { this*.held = [false].repeat(KEYS) }
+            }
+            else { }
+        }
+    }
+    if s*.demo and s*.frames == 0 { demo(this) }
+    moving := false;
+    for l: in this*.light mut&, i: usize in 0.. {
+        if this*.held[i] {
+            l* = 1.0;
+        } else if l* > 0.0 {
+            l* -= s*.dt * 5.0;
+            if l* < 0.0 { l* = 0.0 }
+            moving = true;
+        }
+    }
+    s*.animate = moving or this*.typed_len > 0;     // (the caret blinks)
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+App.on_key := proc(this: *mut Self, k: media.KeyEvent) {
+    n := usize.from(media.Key.tag_of(k.key));
+    if n >= KEYS { return }
+    this*.held[n] = k.down;
+    if k.down {
+        this*.last = k;
+        if !this*.tested[n] {
+            this*.tested[n] = true;
+            this*.shell mut&.invalidate();
+        }
+        // ISO's extra key: an ISO keyboard
+        if n == 100 and this*.layout == 0 {
+            this*.layout = 1;
+            this*.shell mut&.invalidate();
+        }
+        plain := !k.mods.shift and !k.mods.ctrl and !k.mods.alt and !k.mods.super;
+        this*.last_learnable = u16.from(n) if plain else 0;
+        if k.key == .backspace { this.erase() }
+        if k.key == .enter or k.key == .kp_enter { this.type_code(0x21b5) }   // ↵
+    } else if this*.last? => l: {
+        if l.key == k.key { this*.last = k }
+    }
+};
+
+App.on_text := proc(this: *mut Self, ch: u32) {
+    if ch < 0x20 or ch == 0x7f { return }
+    this.type_code(ch);
+    n := usize.from(this*.last_learnable);
+    // what the key types on this layout (letters as capitals)
+    if n != 0 and n != 44 and (n < 89 or n > 99) {
+        up := ch;
+        if (ch >= 'a' and ch <= 'z') or (ch >= 0xe0 and ch <= 0xfe and ch != 0xf7) { up = ch - 32 }
+        if this*.learned[n] != up {
+            this*.learned[n] = up;
+            this*.shell mut&.invalidate();
+        }
+    }
+    this*.last_learnable = 0;
+};
+
+App.type_code := proc(this: *mut Self, ch: u32) {
+    bytes: [4]u8 = undefined;
+    n := std.unicode.utf8_encode(ch, bytes mut&).ok orelse return;
+    if this*.typed_len + n > this*.typed.len {
+        // keep the newer half
+        keep := this*.typed.len / 2;
+        from := this*.typed_len - keep;
+        while from < this*.typed_len and (this*.typed[from] & 0xc0) == 0x80 { from += 1 }
+        std.mem.copy(this*.typed mut&[0..this*.typed_len - from], this*.typed&[from..this*.typed_len]);
+        this*.typed_len -= from;
+    }
+    std.mem.copy(this*.typed mut&[this*.typed_len..this*.typed_len + n], bytes&[0..n]);
+    this*.typed_len += n;
+};
+
+App.erase := proc(this: *mut Self) {
+    while this*.typed_len > 0 {
+        this*.typed_len -= 1;
+        if (this*.typed[this*.typed_len] & 0xc0) != 0x80 { break }
+    }
+};
+
+App.tested_count := proc(this: *Self) -> (u32, u32) {
+    total: u32 = 0;
+    done: u32 = 0;
+    for c: in CAPS& {
+        total += 1;
+        if this*.tested[usize.from(c*.key)] { done += 1 }
+    }
+    extra := ISO&[..] if this*.layout == 1 else ANSI&[..];
+    for c: in extra {
+        total += 1;
+        if this*.tested[usize.from(c*.key)] { done += 1 }
+    }
+    return (done, total);
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            u.box(.{ .width = .{ .fixed = 150.0 } }, proc() {
+                if u.tabs("layout"&, LAYOUTS&[..], this*.layout mut&) { s.invalidate() }
+            });
+            if u.button("Start again") {
+                this*.tested = [false].repeat(KEYS);
+                this*.learned = [0].repeat(KEYS);
+                this*.typed_len = 0;
+                this*.last = null;
+                s.invalidate();
+            }
+        });
+        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(18.0) }), proc() {
+            this*.board_box = s.place("board"&, .{ .width = .grow, .height = .grow });
+        });
+        u.row(.{ .width = .grow, .height = .{ .fixed = 150.0 }, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                u.row(.{ .width = .grow, .align_y = .center }, proc() {
+                    u.heading("Typed");
+                    u.spacer();
+                    if u.button("Clear") { this*.typed_len = 0 }
+                });
+                this*.text_box = s.place("typed"&, .{ .width = .grow, .height = .grow });
+            });
+            u.box(kit.card(.{ .width = .{ .fixed = 420.0 }, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
+                this*.last_box = s.place("last"&, .{ .width = .grow, .height = .grow });
+            });
+        });
+    });
+};
+
+// ---------------------------------------------------------------- pictures
+
+App.caps := proc(this: *Self) -> [2]*[]Cap {
+    return [CAPS&[..], ISO&[..] if this*.layout == 1 else ANSI&[..]];
+};
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.icon_badge(t&, 0.0, 4.0, 48.0, .keyboard);
+    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Keyboard");
+    (done:, total:) = this.tested_count();
+    if done == 0 {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Press any key. Keys light up while held and stay marked once tested.");
+    } else if done == total {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.good, f"All {total} keys tested");
+    } else {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, f"{done} of {total} keys tested");
+    }
+    b := board(this, c);
+    for list: in this.caps()& {
+        for cap: in list* {
+            draw_cap(this, b&, cap, 0.0);
+        }
+    }
+};
+
+board := proc(this: *App, c: *Canvas) -> Canvas {
+    return c.fit(this*.shell&.rect_of(this*.board_box), BOARD_W, BOARD_H);
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    b := board(this, c);
+    for list: in this.caps()& {
+        for cap: in list* {
+            l := this*.light[usize.from(cap*.key)];
+            if l > 0.0 { draw_cap(this, b&, cap, l) }
+        }
+    }
+    k := s*.u.scale;
+    // the text typed, its end and a blinking caret
+    tr := s.rect_of(this*.text_box);
+    tc := c.fit(tr, tr.w / k, tr.h / k);
+    tw := tr.w / k;
+    th := tr.h / k;
+    tc&.rect(0.0, 0.0, tw, th, 10.0, L.well);
+    tc&.frame(0.0, 0.0, tw, th, 10.0, 1.0, L.card_edge);
+    inner := tc&.cut(14.0, 0.0, tw - 28.0, th);
+    text := this*.typed&[0..this*.typed_len];
+    size: f32 = 22.0;
+    width := inner&.measure(size, .regular, text);
+    x := 14.0;
+    if width > tw - 40.0 { x = tw - 26.0 - width }
+    base := th / 2.0 + size * 0.36;
+    if this*.typed_len == 0 {
+        _ = inner&.text(14.0, base, size, .regular, L.faint, "Type here…");
+    } else {
+        _ = inner&.bytes(x, base, size, .regular, L.text, text);
+    }
+    blink := f32.from(s*.now * 1.8) - f32.from(i32.from(s*.now * 1.8));
+    if blink < 0.55 {
+        cx := (x + width + 2.0) if this*.typed_len > 0 else 14.0;
+        tc&.rect(cx, th / 2.0 - 14.0, 2.0, 28.0, 1.0, L.accent);
+    }
+    // the last key, big, with its modifiers
+    lr := s.rect_of(this*.last_box);
+    lc := c.fit(lr, lr.w / k, lr.h / k);
+    last_key(this, lc&, lr.w / k, lr.h / k);
+};
+
+// A key's shape (ISO's Enter: two boxes, the lower one narrower).
+cap_sd := proc(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, iso_enter: bool) -> f32 {
+    if !iso_enter { return kit.sd_box(px, py, x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, 7.0) }
+    upper := kit.sd_box(px, py, x + w / 2.0, y + (UNIT - GAP) / 2.0, w / 2.0, (UNIT - GAP) / 2.0, 7.0);
+    lx := x + 0.25 * UNIT;
+    lower := kit.sd_box(px, py, lx + (x + w - lx) / 2.0, y + h / 2.0, (x + w - lx) / 2.0, h / 2.0, 7.0);
+    return kit.minf(upper, lower);
+};
+
+// One key: `lit` 0 (as tested or not) to 1 (held).
+draw_cap := proc(this: *App, c: *Canvas, cap: *Cap, lit: f32) {
+    n := usize.from(cap*.key);
+    tested := this*.tested[n];
+    x := cap*.x * UNIT + GAP / 2.0;
+    y := cap*.y * UNIT + GAP / 2.0;
+    w := cap*.w * UNIT - GAP;
+    h := cap*.h * UNIT - GAP;
+    iso := cap*.key == 40 and cap*.h > 1.0;
+    accent := L.accent;
+    good := rgb(0x3fbf7f);
+    // the side of the key, then its top (lower when pressed)
+    side := rgb(0x161a22).mix(rgb(0x1d4a35), 0.6 if tested else 0.0).mix(rgb(0x26407a), lit);
+    top0 := rgb(0x2b313d).mix(rgb(0x24473a), 0.55 if tested else 0.0);
+    top1 := rgb(0x232832).mix(rgb(0x1f3c31), 0.55 if tested else 0.0);
+    sink := 2.0 * lit;
+    if lit > 0.0 {
+        c.soft(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 { return cap_sd(px, py, x, y, w, h, iso) }, 12.0, accent.fade(0.45 * lit));
+    }
+    c.shape(x, y, x + w, y + h, proc(px: f32, py: f32) -> f32 { return cap_sd(px, py, x, y, w, h, iso) }, side);
+    c.shape_fade(x, y, x + w, y + h - 4.0 + sink, proc(px: f32, py: f32) -> f32 {
+        return cap_sd(px, py + 4.0 - sink, x, y, w, h, iso) + 2.5;
+    }, top0.mix(rgb(0x7ea6ff), lit), top1.mix(accent, lit));
+    edge := rgba(0xffffff14).mix(rgba(0xb5ccff90), lit);
+    if tested and lit == 0.0 { edge = good.fade(0.35) }
+    c.edge(x, y, x + w, y + h - 4.0 + sink, proc(px: f32, py: f32) -> f32 { return cap_sd(px, py + 4.0 - sink, x, y, w, h, iso) + 2.5 }, 1.0, edge);
+    // the legends
+    ink := L.dim.mix(rgb(0xdfe9df), 0.5 if tested else 0.0).mix(rgb(0xffffff), lit);
+    cx := x + w / 2.0;
+    cy := y + (UNIT - GAP) / 2.0 - 2.0 + sink;
+    legend(this, c, cap, x, y, w, h, cx, cy, ink, 1.0, sink);
+};
+
+// The legends of a key (`big`: how much bigger than on the board).
+legend := proc(this: *App, c: *Canvas, cap: *Cap, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, ink: Color, big: f32, sink: f32) {
+    n := usize.from(cap*.key);
+    if this*.learned[n] != 0 {
+        buf: [4]u8 = undefined;
+        m := std.unicode.utf8_encode(this*.learned[n], buf mut&).ok orelse 0;
+        c.label(cx, cy, 17.0 * big, .bold, ink, .center, f"{buf&[0..m]}");
+        return;
+    }
+    if cap*.top.len > 0 {
+        c.label(cx, cy - 8.0 * big, 11.0 * big, .regular, ink.fade(0.75), .center, cap*.top*);
+        c.label(cx, cy + 8.0 * big, 13.5 * big, .bold, ink, .center, cap*.main*);
+        return;
+    }
+    // one character big; F1 to F12 a little smaller
+    chars: usize = 0;
+    for b: in cap*.main {
+        if (b* & 0xc0) != 0x80 { chars += 1 }
+    }
+    if chars == 1 {
+        c.label(cx, cy, 15.0 * big, .bold, ink, .center, cap*.main*);
+        return;
+    }
+    if cap*.main[0]* == 'F' and cap*.main[1]* >= '0' and cap*.main[1]* <= '9' {
+        c.label(cx, cy, 13.0 * big, .bold, ink, .center, cap*.main*);
+        return;
+    }
+    // long names: small, at the bottom left
+    c.label(x + 9.0 * big, y + h - 14.0 * big + sink, 11.0 * big, .regular, ink, .left, cap*.main*);
+};
+
+App.cap_of := proc(this: *Self, key: u16) -> ?*Cap {
+    for list: in this.caps()& {
+        for cap: in list* {
+            if cap*.key == key { return cap }
+        }
+    }
+    return null;
+};
+
+MODS := ["Shift"&, "Ctrl"&, "Alt"&, SUPER, "Caps"&];
+
+// The last key, big, its name, and the modifiers held with it.
+last_key := proc(this: *App, c: *Canvas, w: f32, h: f32) {
+    if this*.last? => l: {
+        n := media.Key.tag_of(l.key);
+        size: f32 = 92.0;
+        y := (h - size) / 2.0;
+        cap := this.cap_of(n);
+        // the cap
+        c.shadow(0.0, y + 6.0, size, size, 14.0, 12.0, rgba(0x00000080));
+        c.rect(0.0, y, size, size, 14.0, rgb(0x26407a) if l.down else rgb(0x161a22));
+        c.rect_fade(5.0, y + 4.0, size - 10.0, size - 14.0, 11.0, rgb(0x7ea6ff) if l.down else rgb(0x2b313d), L.accent if l.down else rgb(0x232832));
+        ink := rgb(0xffffff) if l.down else L.text;
+        name_buf: [32]u8 = undefined;
+        name: *[]u8 = name_buf&[0..0];
+        if cap? => cp: {
+            legend(this, c, cp, 5.0, y + 4.0, size - 10.0, size - 14.0, size / 2.0, y + 4.0 + (size - 14.0) / 2.0, ink, 1.6, 0.0);
+            name = cp*.name if cp*.name.len > 0 else cp*.main;
+            if this*.learned[usize.from(n)] != 0 and cp*.name.len == 0 {
+                m := std.unicode.utf8_encode(this*.learned[usize.from(n)], (*mut [4]u8).from(name_buf mut&)).ok orelse 0;
+                name = name_buf&[0..m];
+            }
+        } else {
+            c.label(size / 2.0, y + size / 2.0 - 4.0, 18.0, .bold, ink, .center, f"{n}");
+            name = f"Key {n}".write_to(name_buf mut&[..]).ok orelse name_buf&[0..0];
+        }
+        // its name and state
+        tx := size + 22.0;
+        _ = c.bytes(tx, y + 24.0, 20.0, .bold, L.text, name);
+        state := "held"& if l.down and !l.repeat else "repeating"& if l.repeat else "released"&;
+        _ = c.text(tx, y + 46.0, 13.0, .regular, L.dim, f"Usage {n}  ·  {state}");
+        // the modifiers
+        held: [5]bool = [l.mods.shift, l.mods.ctrl, l.mods.alt, l.mods.super, l.mods.caps_lock];
+        mx := tx;
+        for m: in MODS&, on: in held& {
+            mw := c.measure(12.0, .bold, m*) + 20.0;
+            if on* {
+                c.rect(mx, y + 64.0, mw, 26.0, 13.0, L.accent);
+                c.label(mx + mw / 2.0, y + 77.0, 12.0, .bold, rgb(0xffffff), .center, m**);
+            } else {
+                c.frame(mx, y + 64.0, mw, 26.0, 13.0, 1.0, L.card_edge);
+                c.label(mx + mw / 2.0, y + 77.0, 12.0, .bold, L.faint, .center, m**);
+            }
+            mx += mw + 6.0;
+        }
+    } else {
+        c.label(w / 2.0, h / 2.0 - 10.0, 15.0, .bold, L.dim, .center, "No key yet");
+        c.label(w / 2.0, h / 2.0 + 14.0, 13.0, .regular, L.faint, .center, "The last key pressed shows here.");
+    }
+};
+
+// What `-- N picture.png demo` shows: a German keyboard, half tested.
+demo := proc(this: *mut App) {
+    this*.layout = 1;
+    for c: in CAPS& {
+        if c*.key < 60 or (c*.key >= 224 and c*.key <= 226) { this*.tested[usize.from(c*.key)] = true }
+    }
+    this*.tested[40] = true;
+    this*.tested[225] = true;
+    learned := [[28, 'Z'], [29, 'Y'], [47, 0xdc], [48, '+'], [51, 0xd6], [52, 0xc4], [45, 0xdf], [46, 0xb4], [53, '^'], [49, '#'], [56, '-']];
+    for l: in learned& { this*.learned[usize.from(l[0]*)] = u32.from(l[1]*) }
+    text := "Schöne Grüße aus Berlin";
+    std.mem.copy(this*.typed mut&[0..text.len], text&);
+    this*.typed_len = text.len;
+    this*.held[225] = true;
+    this*.held[4] = true;
+    this*.last = media.KeyEvent{ .key = .a, .down = true, .repeat = false, .mods = .{ .shift = true, .ctrl = false, .alt = false, .super = false, .caps_lock = false, ._5 = 0 } };
+    this*.shell mut&.invalidate();
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Keyboard"&, [1180, 640])? orelse return 1 };
+    media.run(app mut&, App.step);
+    return 0;
+};

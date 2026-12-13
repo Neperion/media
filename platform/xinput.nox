@@ -1,0 +1,148 @@
+// Gamepads on Windows through XInput (xinput1_4.dll, Windows 8 and
+// later): Xbox controllers and those that act like one, four at most.
+// XInput has no events: `update` looks at each pad, and at the empty
+// slots once a second (looking at an empty one is slow).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+pads := import("pads.nox");
+
+export {
+    XInput,
+}
+
+PadId := types.PadId;
+PadButton := types.PadButton;
+PadAxis := types.PadAxis;
+
+// XINPUT_STATE
+PadState := struct.ordered {
+    packet: u32,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    left_x: i16,
+    left_y: i16,
+    right_x: i16,
+    right_y: i16,
+};
+
+// XINPUT_VIBRATION
+Vibration := struct.ordered {
+    low: u16,               // the left, low-frequency motor
+    high: u16,
+};
+
+extern "xinput1_4" XInputGetState: proc.callconv(.winapi)(index: u32, state: *mut PadState) -> u32;
+extern "xinput1_4" XInputSetState: proc.callconv(.winapi)(index: u32, vibration: *mut Vibration) -> u32;
+
+SLOTS := 4;
+
+// XINPUT_GAMEPAD_* bits and the PadButton each is.
+BITS: [14][2]u16 = [
+    [0x1000, 0],            // A: south
+    [0x2000, 1],            // B: east
+    [0x4000, 2],            // X: west
+    [0x8000, 3],            // Y: north
+    [0x0020, 4],            // back
+    [0x0010, 6],            // start
+    [0x0040, 7],            // left stick
+    [0x0080, 8],            // right stick
+    [0x0100, 9],            // left shoulder
+    [0x0200, 10],           // right shoulder
+    [0x0001, 11],           // up
+    [0x0002, 12],           // down
+    [0x0004, 13],           // left
+    [0x0008, 14],           // right
+];
+
+XInput := struct {
+    ids: [SLOTS]PadId = [0].repeat(SLOTS),          // 0: nothing there
+    packets: [SLOTS]u32 = [0].repeat(SLOTS),
+    rumble_until: [SLOTS]f64 = [0.0].repeat(SLOTS),
+    next_look: f64 = 0.0,           // at the empty slots
+};
+
+slot_name := proc(slot: usize) -> *str {
+    switch slot {
+        0 do { return "XInput controller 1"& }
+        1 do { return "XInput controller 2"& }
+        2 do { return "XInput controller 3"& }
+        else { return "XInput controller 4"& }
+    }
+};
+
+stick := proc(v: i16) -> f32 {
+    return std.math.clamp(f32.from(v) / 32767.0, -1.0, 1.0);
+};
+
+// What the pads say now, into `p`. `now`: seconds (media.seconds()).
+XInput.update := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
+    look_empty := now >= this*.next_look;
+    if look_empty {
+        this*.next_look = now + 1.0;
+    }
+    for slot: in 0..SLOTS {
+        if this*.ids[slot] == 0 and !look_empty {
+            continue;
+        }
+        state := PadState{ .packet = 0, .buttons = 0, .left_trigger = 0, .right_trigger = 0, .left_x = 0, .left_y = 0, .right_x = 0, .right_y = 0 };
+        if XInputGetState(u32.from(slot), state mut&) != 0 {
+            if this*.ids[slot] != 0 {
+                p.remove(this*.ids[slot]);           // unplugged
+                this*.ids[slot] = 0;
+            }
+            continue;
+        }
+        if this*.ids[slot] == 0 {
+            this*.ids[slot] = p.add(slot_name(slot))? orelse continue;
+            this*.packets[slot] = state.packet + 1;  // (tell its state)
+        }
+        if this*.rumble_until[slot] > 0.0 and now >= this*.rumble_until[slot] {
+            this*.rumble_until[slot] = 0.0;
+            still := Vibration{ .low = 0, .high = 0 };
+            _ = XInputSetState(u32.from(slot), still mut&);
+        }
+        if state.packet == this*.packets[slot] {
+            continue;               // nothing changed
+        }
+        this*.packets[slot] = state.packet;
+        id := this*.ids[slot];
+        for bit: in BITS& {
+            p.button(id, usize.from(bit[1]*), state.buttons & bit[0]* != 0);
+        }
+        p.axis(id, 0, stick(state.left_x));
+        p.axis(id, 1, -stick(state.left_y));       // (XInput's y is up)
+        p.axis(id, 2, stick(state.right_x));
+        p.axis(id, 3, -stick(state.right_y));
+        p.axis(id, 4, f32.from(state.left_trigger) / 255.0);
+        p.axis(id, 5, f32.from(state.right_trigger) / 255.0);
+    }
+};
+
+// Whether any pad is plugged in (then a waiting window wakes to look).
+XInput.any := proc(this: *Self) -> bool {
+    for id: in this*.ids& {
+        if id* != 0 {
+            return true;
+        }
+    }
+    return false;
+};
+
+XInput.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, duration: f32, now: f64) -> bool {
+    for id: in this*.ids&, slot: in 0.. {
+        if pad != 0 and id* == pad {
+            motors := Vibration{
+                .low = u16.from(std.math.clamp(low, 0.0, 1.0) * 65535.0),
+                .high = u16.from(std.math.clamp(high, 0.0, 1.0) * 65535.0),
+            };
+            if XInputSetState(u32.from(slot), motors mut&) != 0 {
+                return false;
+            }
+            this*.rumble_until[slot] = now + f64.from(std.math.max(duration, 0.0));
+            return true;
+        }
+    }
+    return false;
+};

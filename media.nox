@@ -1,0 +1,113 @@
+// media: a window, its keyboard and mouse, and sound, for Nox programs on
+// Linux (X11), Windows, macOS and in a page, written in Nox down to each
+// system's own interfaces.
+//
+//     media := import("media/media.nox");
+//
+//     win := try media.Window.open(.{ .title = "Hello"&, .size = [640, 360] });
+//     defer win mut&.close();
+//     events: [64]media.Event = undefined;
+//     running := true;
+//     while running {
+//         for e: in win mut&.poll(events mut&[..]) {
+//             switch e* {
+//                 .quit do { running = false }
+//                 .key => k: do { if k.key == .escape { running = false } }
+//                 else { }
+//             }
+//         }
+//         ...draw...
+//     }
+//
+// Gamepads come through `poll` too (`.pad_added`, `.pad_button`,
+// `.pad_axis`, `.pad_removed`); `win&.gamepads()` is their state.
+//
+// Sound: `media.Speakers.open(.{ }, mixer mut&, Mixer.render)` calls
+// `Mixer.render(mixer, block)` for every block the speakers need.
+//
+// Siblings, each usable alone (`import("media/image.nox")`) and here too:
+// media.image (pictures), media.sound (sound files), media.text (fonts).
+// A program only gets the parts it uses.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+types := import("platform/types.nox");
+image := import("image.nox");
+sound := import("sound.nox");
+text := import("text.nox");
+
+web := builtin.target.arch == .wasm32;
+windows := builtin.target.os == .windows;
+// this target's backend
+backend := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/x11.nox");
+sound_backend := import("platform/web.nox" if web else "platform/wasapi.nox" if windows else "platform/alsa.nox");
+clock := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/clock.nox");
+
+export {
+    Window,
+    Speakers,
+    Key,
+    Button,
+    Mods,
+    KeyEvent,
+    MouseMove,
+    MouseButton,
+    Wheel,
+    PadId,
+    PadButton,
+    PadAxis,
+    PAD_BUTTONS,
+    PAD_AXES,
+    Gamepad,
+    PadButtonEvent,
+    PadAxisEvent,
+    Event,
+    WindowOptions,
+    WindowHandle,
+    SoundOptions,
+    MediaError,
+    seconds,
+    run,
+    image,
+    sound,
+    text,
+}
+
+Window := backend.Window;
+Speakers := sound_backend.Speakers;
+seconds := clock.seconds;
+Key := types.Key;
+Button := types.Button;
+Mods := types.Mods;
+KeyEvent := types.KeyEvent;
+MouseMove := types.MouseMove;
+MouseButton := types.MouseButton;
+Wheel := types.Wheel;
+PadId := types.PadId;
+PadButton := types.PadButton;
+PadAxis := types.PadAxis;
+PAD_BUTTONS := types.PAD_BUTTONS;
+PAD_AXES := types.PAD_AXES;
+Gamepad := types.Gamepad;
+PadButtonEvent := types.PadButtonEvent;
+PadAxisEvent := types.PadAxisEvent;
+Event := types.Event;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+SoundOptions := types.SoundOptions;
+MediaError := types.MediaError;
+
+with T: type {
+    // Runs the program's frames: `frame(state)` again and again until it
+    // returns false. On the desktop `run` returns then. In a page it
+    // returns at once and the page calls `frame` at each of its animation
+    // frames, so `state` must outlive the procedure that calls `run`
+    // (a `static`, or allocated): use `run` as the last thing `main` does.
+    run := proc(state: *mut T, frame: proc(*mut T) -> bool) {
+        if web {
+            backend.register_frame(state, frame);
+        } else {
+            while frame(state) { }
+        }
+    };
+}

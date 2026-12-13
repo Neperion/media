@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hello from Nox</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
+  #app { position: fixed; inset: 0; }
+  #note { position: fixed; left: 8px; bottom: 6px; opacity: 0.7; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="note">Click for sound · C captures the mouse · Escape stops</div>
+<script type="module">
+// Build: nox build --target wasm32-freestanding -O fast examples/hello.nox -o examples/web/hello.wasm
+// Serve this folder with js/media.js, js/media-sound.js and the
+// compiler's lib/js/nox.js beside index.html.
+import { load } from "./nox.js";
+import { Media } from "./media.js";
+const media = new Media(document.getElementById("app"));
+const program = await load(fetch("hello.wasm"), media.imports());
+window.noxMedia = media;
+await media.start(program);
+</script>
+</body>
+</html>

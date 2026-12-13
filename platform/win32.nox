@@ -1,0 +1,793 @@
+// The window on Windows, through user32 and gdi32 (declared here, so no
+// header is needed). Window messages go to `window_proc`, which queues them
+// as events in the window's state; `poll` pumps the messages and hands the
+// queue out.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+pads := import("pads.nox");
+xinput := import("xinput.nox");
+keymap := import("keymap.nox");
+
+export {
+    Window,
+    seconds,
+}
+
+Event := types.Event;
+Key := types.Key;
+Mods := types.Mods;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+
+Handle := [*mut]u8;
+WndProc := *proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+
+WndClassEx := struct.ordered {
+    size: u32,
+    style: u32,
+    proc_: WndProc,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: ?Handle,
+    icon: ?Handle,
+    cursor: ?Handle,
+    background: ?Handle,
+    menu_name: ?[*]u16,
+    class_name: [*]u16,
+    icon_small: ?Handle,
+};
+
+Point := struct.ordered { x: i32, y: i32 };
+Rect := struct.ordered { left: i32, top: i32, right: i32, bottom: i32 };
+Msg := struct.ordered { hwnd: ?Handle, message: u32, wparam: usize, lparam: isize, time: u32, pt: Point, private: u32 };
+MonitorInfo := struct.ordered { size: u32, monitor: Rect, work: Rect, flags: u32 };
+RawInputDevice := struct.ordered { usage_page: u16, usage: u16, flags: u32, target: ?Handle };
+// RAWINPUT for a mouse, on 64-bit Windows: the header, then RAWMOUSE.
+RawMouse := struct.ordered {
+    kind: u32,
+    size: u32,
+    device: usize,
+    wparam: usize,
+    flags: u16,
+    pad: u16,
+    buttons: u32,
+    raw_buttons: u32,
+    dx: i32,
+    dy: i32,
+    extra: u32,
+};
+BitmapInfoHeader := struct.ordered {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_ppm: i32,
+    y_ppm: i32,
+    clr_used: u32,
+    clr_important: u32,
+};
+
+extern "kernel32" GetModuleHandleW: proc.callconv(.winapi)(name: ?[*]u16) -> ?Handle;
+extern "kernel32" QueryPerformanceCounter: proc.callconv(.winapi)(count: *mut i64) -> i32;
+extern "kernel32" QueryPerformanceFrequency: proc.callconv(.winapi)(freq: *mut i64) -> i32;
+extern "kernel32" MultiByteToWideChar: proc.callconv(.winapi)(page: u32, flags: u32, text: [*]u8, len: i32, wide: [*mut]u16, cap: i32) -> i32;
+extern "kernel32" GlobalAlloc: proc.callconv(.winapi)(flags: u32, bytes: usize) -> ?Handle;
+extern "kernel32" GlobalLock: proc.callconv(.winapi)(memory: Handle) -> ?[*mut]u8;
+extern "kernel32" GlobalUnlock: proc.callconv(.winapi)(memory: Handle) -> i32;
+extern "kernel32" GlobalFree: proc.callconv(.winapi)(memory: Handle) -> ?Handle;
+extern "kernel32" Sleep: proc.callconv(.winapi)(ms: u32);
+extern "user32" OpenClipboard: proc.callconv(.winapi)(owner: ?Handle) -> i32;
+extern "user32" CloseClipboard: proc.callconv(.winapi)() -> i32;
+extern "user32" EmptyClipboard: proc.callconv(.winapi)() -> i32;
+extern "user32" GetClipboardData: proc.callconv(.winapi)(format: u32) -> ?Handle;
+extern "user32" SetClipboardData: proc.callconv(.winapi)(format: u32, memory: Handle) -> ?Handle;
+extern "user32" RegisterClassExW: proc.callconv(.winapi)(class: *WndClassEx) -> u16;
+extern "user32" CreateWindowExW: proc.callconv(.winapi)(ex_style: u32, class: [*]u16, title: [*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?Handle, menu: ?Handle, instance: ?Handle, param: ?Handle) -> ?Handle;
+extern "user32" DestroyWindow: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "user32" ShowWindow: proc.callconv(.winapi)(hwnd: Handle, cmd: i32) -> i32;
+extern "user32" DefWindowProcW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+extern "user32" PeekMessageW: proc.callconv(.winapi)(msg: *mut Msg, hwnd: ?Handle, min: u32, max: u32, remove: u32) -> i32;
+extern "user32" WaitMessage: proc.callconv(.winapi)() -> i32;
+extern "user32" MsgWaitForMultipleObjects: proc.callconv(.winapi)(count: u32, handles: ?*Handle, all: i32, ms: u32, wake: u32) -> u32;
+extern "user32" TranslateMessage: proc.callconv(.winapi)(msg: *Msg) -> i32;
+extern "user32" DispatchMessageW: proc.callconv(.winapi)(msg: *Msg) -> isize;
+extern "user32" SetWindowLongPtrW: proc.callconv(.winapi)(hwnd: Handle, index: i32, value: isize) -> isize;
+extern "user32" GetWindowLongPtrW: proc.callconv(.winapi)(hwnd: Handle, index: i32) -> isize;
+extern "user32" SetWindowTextW: proc.callconv(.winapi)(hwnd: Handle, text: [*]u16) -> i32;
+extern "user32" AdjustWindowRectEx: proc.callconv(.winapi)(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
+extern "user32" GetClientRect: proc.callconv(.winapi)(hwnd: Handle, rect: *mut Rect) -> i32;
+extern "user32" GetWindowRect: proc.callconv(.winapi)(hwnd: Handle, rect: *mut Rect) -> i32;
+extern "user32" ClientToScreen: proc.callconv(.winapi)(hwnd: Handle, point: *mut Point) -> i32;
+extern "user32" SetWindowPos: proc.callconv(.winapi)(hwnd: Handle, after: ?Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+extern "user32" MonitorFromWindow: proc.callconv(.winapi)(hwnd: Handle, flags: u32) -> ?Handle;
+extern "user32" GetMonitorInfoW: proc.callconv(.winapi)(monitor: Handle, info: *mut MonitorInfo) -> i32;
+extern "user32" LoadCursorW: proc.callconv(.winapi)(instance: ?Handle, name: usize) -> ?Handle;
+extern "user32" SetCursor: proc.callconv(.winapi)(cursor: ?Handle) -> ?Handle;
+extern "user32" ClipCursor: proc.callconv(.winapi)(rect: ?*Rect) -> i32;
+extern "user32" SetCursorPos: proc.callconv(.winapi)(x: i32, y: i32) -> i32;
+extern "user32" TrackMouseEvent: proc.callconv(.winapi)(track: *mut TrackMouse) -> i32;
+extern "user32" SetCapture: proc.callconv(.winapi)(hwnd: Handle) -> ?Handle;
+extern "user32" ReleaseCapture: proc.callconv(.winapi)() -> i32;
+extern "user32" GetKeyState: proc.callconv(.winapi)(vk: i32) -> i16;
+extern "user32" RegisterRawInputDevices: proc.callconv(.winapi)(devices: *RawInputDevice, count: u32, size: u32) -> i32;
+extern "user32" GetRawInputData: proc.callconv(.winapi)(input: isize, command: u32, data: ?[*mut]u8, size: *mut u32, header_size: u32) -> u32;
+extern "user32" GetDC: proc.callconv(.winapi)(hwnd: Handle) -> ?Handle;
+extern "user32" ReleaseDC: proc.callconv(.winapi)(hwnd: Handle, dc: Handle) -> i32;
+extern "user32" SetProcessDpiAwarenessContext: proc.callconv(.winapi)(context: isize) -> i32;
+extern "user32" GetDpiForWindow: proc.callconv(.winapi)(hwnd: Handle) -> u32;
+extern "user32" AdjustWindowRectExForDpi: proc.callconv(.winapi)(rect: *mut Rect, style: u32, menu: i32, ex_style: u32, dpi: u32) -> i32;
+extern "gdi32" SetDIBitsToDevice: proc.callconv(.winapi)(dc: Handle, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: [*]u8, info: *BitmapInfoHeader, usage: u32) -> i32;
+
+WM_SIZE: u32 = 0x0005;
+WM_SETFOCUS: u32 = 0x0007;
+WM_KILLFOCUS: u32 = 0x0008;
+WM_CLOSE: u32 = 0x0010;
+WM_ERASEBKGND: u32 = 0x0014;
+WM_SETCURSOR: u32 = 0x0020;
+WM_MOUSELEAVE: u32 = 0x02a3;
+WM_DPICHANGED: u32 = 0x02e0;
+TME_LEAVE: u32 = 2;
+
+// TRACKMOUSEEVENT: asks for WM_MOUSELEAVE when the pointer leaves the window.
+TrackMouse := struct {
+    size: u32,
+    flags: u32,
+    window: Handle,
+    hover_time: u32,
+};
+WM_INPUT: u32 = 0x00ff;
+WM_KEYDOWN: u32 = 0x0100;
+WM_KEYUP: u32 = 0x0101;
+WM_CHAR: u32 = 0x0102;
+WM_SYSKEYDOWN: u32 = 0x0104;
+WM_SYSKEYUP: u32 = 0x0105;
+WM_SYSCHAR: u32 = 0x0106;
+WM_MOUSEMOVE: u32 = 0x0200;
+WM_LBUTTONDOWN: u32 = 0x0201;
+WM_LBUTTONUP: u32 = 0x0202;
+WM_RBUTTONDOWN: u32 = 0x0204;
+WM_RBUTTONUP: u32 = 0x0205;
+WM_MBUTTONDOWN: u32 = 0x0207;
+WM_MBUTTONUP: u32 = 0x0208;
+WM_MOUSEWHEEL: u32 = 0x020a;
+WM_XBUTTONDOWN: u32 = 0x020b;
+WM_XBUTTONUP: u32 = 0x020c;
+WM_MOUSEHWHEEL: u32 = 0x020e;
+
+WS_OVERLAPPEDWINDOW: u32 = 0x00cf0000;
+WS_THICKFRAME: u32 = 0x00040000;
+WS_MAXIMIZEBOX: u32 = 0x00010000;
+WS_POPUP: u32 = 0x80000000;
+WS_VISIBLE: u32 = 0x10000000;
+CW_USEDEFAULT: i32 = -2147483648;
+GWLP_USERDATA: i32 = -21;
+GWL_STYLE: i32 = -16;
+SWP_NOMOVE: u32 = 0x0002;
+SWP_NOZORDER: u32 = 0x0004;
+SWP_NOACTIVATE: u32 = 0x0010;
+SWP_FRAMECHANGED: u32 = 0x0020;
+IDC_ARROW: usize = 32512;
+
+CLASS_NAME: [.]u16 = ['N', 'o', 'x', 'M', 'e', 'd', 'i', 'a', 0];
+QUEUE := 512;
+
+// What the window procedure keeps: allocated, so its address stays while
+// the `Window` value moves.
+State := struct {
+    hwnd: Handle,
+    instance: Handle,
+    queue: [QUEUE]Event = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    area: [2]u32,
+    captured: bool = false,
+    focused: bool = true,
+    pointer: [2]f32 = [0.0, 0.0],
+    pointer_known: bool = false,
+    held: [256]bool = [false].repeat(256),
+    high_surrogate: u16 = 0,
+    arrow: ?Handle = null,
+    fullscreen: bool = false,
+    saved_style: isize = 0,
+    saved_rect: Rect = Rect{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    scale: f32 = 1.0,               // the monitor's dpi / 96
+    scaled: bool = false,           // keeps its size in normal pixels (WindowOptions.scaled)
+    pads: pads.Pads = .{ },
+    xinput: xinput.XInput = .{ },
+};
+
+State.push := proc(this: *mut Self, e: Event) {
+    if this*.count == QUEUE {
+        return;                 // full: the program hasn't polled for long
+    }
+    this*.queue[(this*.head + this*.count) % QUEUE] = e;
+    this*.count += 1;
+};
+
+State.mods := proc(this: *Self) -> Mods {
+    down := proc(vk: i32) -> bool { return GetKeyState(vk) < 0; };
+    return Mods{
+        .shift = down(0x10),
+        .ctrl = down(0x11),
+        .alt = down(0x12),
+        .super = down(0x5b) or down(0x5c),
+        .caps_lock = GetKeyState(0x14) & 1 != 0,
+        ._5 = 0,
+    };
+};
+
+Window := struct {
+    state: *mut State,
+    captured: bool = false,
+};
+
+// Seconds on the performance counter.
+seconds := proc() -> f64 {
+    count: i64 = 0;
+    freq: i64 = 1;
+    _ = QueryPerformanceCounter(count mut&);
+    _ = QueryPerformanceFrequency(freq mut&);
+    return f64.from(count) / f64.from(freq);
+};
+
+static registered: bool = false;
+
+// Text as UTF-16 with its 0, cut to fit.
+wide := proc(text: *str, out: *mut [256]u16) -> [*]u16 {
+    n := 0;
+    if text.len > 0 {
+        n = MultiByteToWideChar(65001, 0, text.ptr, i32.from(std.math.min(text.len, 200)), out[0..].ptr, 255);
+    }
+    out*[usize.from(std.math.max(n, 0))] = 0;
+    return out[0..].ptr;
+};
+
+destroyed := proc(hwnd: Handle) -> MediaError {
+    _ = DestroyWindow(hwnd);
+    return .out_of_memory;
+};
+
+style_of := proc(resizable: bool) -> u32 {
+    if resizable {
+        return WS_OVERLAPPEDWINDOW;
+    }
+    return WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+};
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    instance := GetModuleHandleW(null)? orelse return .{ .window = "no module handle"& };
+    if !registered {
+        // sizes in pixels, whatever the screen's scale (Windows 10 1703 and later)
+        _ = SetProcessDpiAwarenessContext(-4);
+        class := WndClassEx{
+            .size = u32.from(WndClassEx.size),
+            .style = 0x0001 | 0x0002 | 0x0020,              // redraw on resize, own DC
+            .proc_ = window_proc&,
+            .cls_extra = 0,
+            .wnd_extra = 0,
+            .instance = instance,
+            .icon = null,
+            .cursor = LoadCursorW(null, IDC_ARROW),
+            .background = null,
+            .menu_name = null,
+            .class_name = CLASS_NAME[&],
+            .icon_small = null,
+        };
+        if RegisterClassExW(class&) == 0 {
+            return .{ .window = "can't register the window class"& };
+        }
+        registered = true;
+    }
+    width := std.math.max(options.size[0], 1);
+    height := std.math.max(options.size[1], 1);
+    style := style_of(options.resizable);
+    frame := Rect{ .left = 0, .top = 0, .right = i32.from(width), .bottom = i32.from(height) };
+    _ = AdjustWindowRectEx(frame mut&, style, 0, 0);
+    title: [256]u16 = undefined;
+    hwnd := CreateWindowExW(0, CLASS_NAME[&], wide(options.title, title mut&), style, CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top, null, null, instance, null)? orelse return .{ .window = "can't create the window"& };
+    dpi := GetDpiForWindow(hwnd);
+    if options.scaled and dpi != 0 and dpi != 96 {
+        // the size in normal pixels, at the scale of the monitor it is on
+        // (before it shows, and before window_proc sees it)
+        scale := scale_of(dpi);
+        outer := frame_size(scaled_size(width, scale), scaled_size(height, scale), style, dpi);
+        _ = SetWindowPos(hwnd, null, 0, 0, outer[0], outer[1], SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    state := std.heap.allocator.create(State).ok orelse return destroyed(hwnd);
+    state* = .{ .hwnd = hwnd, .instance = instance, .area = [width, height], .arrow = LoadCursorW(null, IDC_ARROW) };
+    _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, isize.from(usize.from(state)));
+    state*.scale = scale_of(dpi);
+    state*.scaled = options.scaled;
+    client := Rect{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+    _ = GetClientRect(hwnd, client mut&);
+    if client.right > 0 and client.bottom > 0 {
+        state*.area = [u32.from(client.right), u32.from(client.bottom)];
+    }
+    // relative mouse motion, for capture
+    mouse := RawInputDevice{ .usage_page = 1, .usage = 2, .flags = 0, .target = hwnd };
+    _ = RegisterRawInputDevices(mouse&, 1, u32.from(RawInputDevice.size));
+    _ = ShowWindow(hwnd, 5);
+    this := Self{ .state = state };
+    if options.fullscreen {
+        this&.fullscreen(true);
+    }
+    return this;
+};
+
+Window.close := proc(this: *mut Self) {
+    if this*.captured {
+        this.capture(false);
+    }
+    state := this*.state;
+    _ = SetWindowLongPtrW(state*.hwnd, GWLP_USERDATA, 0);
+    _ = DestroyWindow(state*.hwnd);
+    std.heap.allocator.destroy(state);
+    this* = undefined;
+};
+
+Window.set_title := proc(this: *Self, title: *str) {
+    text: [256]u16 = undefined;
+    _ = SetWindowTextW(this*.state*.hwnd, wide(title, text mut&));
+};
+
+Window.size := proc(this: *Self) -> [2]u32 {
+    return this*.state*.area;
+};
+
+// How many of the window's pixels a normal (96 dpi) pixel takes: the
+// scale set for the monitor the window is on. A `.scale` event says when
+// it changes (the window moved to another monitor, or the setting
+// changed); Windows then resizes the window to keep its size on screen.
+Window.scale := proc(this: *Self) -> f32 {
+    return this*.state*.scale;
+};
+
+// `n` normal pixels in pixels at `scale`.
+scaled_size := proc(n: u32, scale: f32) -> u32 {
+    return std.math.max(u32.from(f32.from(n) * scale + 0.5), 1);
+};
+
+// The window's outer size for a drawable area of `width` × `height` at `dpi`.
+frame_size := proc(width: u32, height: u32, style: u32, dpi: u32) -> [2]i32 {
+    r := Rect{ .left = 0, .top = 0, .right = i32.from(width), .bottom = i32.from(height) };
+    _ = AdjustWindowRectExForDpi(r mut&, style, 0, 0, dpi);
+    return [r.right - r.left, r.bottom - r.top];
+};
+
+scale_of := proc(dpi: u32) -> f32 {
+    if dpi == 0 {
+        return 1.0;
+    }
+    return f32.from(dpi) / 96.0;
+};
+
+// Borderless, over the whole monitor (or back).
+Window.fullscreen := proc(this: *Self, on: bool) {
+    s := this*.state;
+    hwnd := s*.hwnd;
+    if on == s*.fullscreen {
+        return;
+    }
+    if on {
+        s*.saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        _ = GetWindowRect(hwnd, s*.saved_rect mut&);
+        info := MonitorInfo{ .size = u32.from(MonitorInfo.size), .monitor = s*.saved_rect, .work = s*.saved_rect, .flags = 0 };
+        if MonitorFromWindow(hwnd, 2)? => monitor: {
+            _ = GetMonitorInfoW(monitor, info mut&);
+        }
+        r := info.monitor;
+        _ = SetWindowLongPtrW(hwnd, GWL_STYLE, isize.truncate(u64.from(WS_POPUP | WS_VISIBLE)));
+        _ = SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+    } else {
+        r := s*.saved_rect;
+        _ = SetWindowLongPtrW(hwnd, GWL_STYLE, s*.saved_style);
+        _ = SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    s*.fullscreen = on;
+};
+
+// Hides the pointer and keeps it in the window; motion comes from raw
+// input (the mouse's own counts, without the pointer's acceleration).
+Window.capture := proc(this: *mut Self, on: bool) {
+    s := this*.state;
+    if on == s*.captured {
+        return;
+    }
+    s*.captured = on;
+    this*.captured = on;
+    if on {
+        clip_and_center(s);
+        _ = SetCursor(null);
+    } else {
+        _ = ClipCursor(null);
+        _ = SetCursor(s*.arrow);
+    }
+};
+
+clip_and_center := proc(s: *mut State) {
+    r := Rect{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+    _ = GetClientRect(s*.hwnd, r mut&);
+    top_left := Point{ .x = r.left, .y = r.top };
+    bottom_right := Point{ .x = r.right, .y = r.bottom };
+    _ = ClientToScreen(s*.hwnd, top_left mut&);
+    _ = ClientToScreen(s*.hwnd, bottom_right mut&);
+    screen := Rect{ .left = top_left.x, .top = top_left.y, .right = bottom_right.x, .bottom = bottom_right.y };
+    _ = ClipCursor(screen&);
+    _ = SetCursorPos((screen.left + screen.right) / 2, (screen.top + screen.bottom) / 2);
+};
+
+Window.handle := proc(this: *Self) -> WindowHandle {
+    return .{ .win32 = .{ .hinstance = this*.state*.instance, .hwnd = this*.state*.hwnd } };
+};
+
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
+    hwnd := this*.state*.hwnd;
+    dc := GetDC(hwnd)? orelse return;
+    info := BitmapInfoHeader{
+        .size = u32.from(BitmapInfoHeader.size),
+        .width = i32.from(width),
+        .height = -i32.from(height),        // rows from the top
+        .planes = 1,
+        .bit_count = 32,
+        .compression = 0,
+        .size_image = 0,
+        .x_ppm = 0,
+        .y_ppm = 0,
+        .clr_used = 0,
+        .clr_important = 0,
+    };
+    _ = SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, ([*]u8).from(pixels.ptr), info&, 0);
+    _ = ReleaseDC(hwnd, dc);
+};
+
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, false);
+};
+
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, true);
+};
+
+Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
+    s := this*.state;
+    msg: Msg = undefined;
+    while true {
+        while PeekMessageW(msg mut&, null, 0, 0, 1) != 0 {
+            _ = TranslateMessage(msg&);
+            _ = DispatchMessageW(msg&);
+        }
+        s*.pads mut&.focus(s*.focused);
+        s*.xinput mut&.update(s*.pads mut&, seconds());
+        if !wait or s*.count > 0 or s*.pads.queued > 0 {
+            break;
+        }
+        // XInput has no events: wake to look at the pads (and for new ones)
+        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if s*.xinput&.any() else 1000, 0x04ff);
+    }
+    this*.captured = s*.captured;
+    n := std.math.min(events.len, s*.count);
+    for i: in 0..n {
+        events[i]* = s*.queue[(s*.head + i) % QUEUE];
+    }
+    s*.head = (s*.head + n) % QUEUE;
+    s*.count -= n;
+    n = s*.pads mut&.take(events, n);
+    return events[0..n];
+};
+
+// The gamepads plugged in, as the events so far said.
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    return this*.state*.pads&.gamepads();
+};
+
+// Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small
+// one, from 0 to 1, for `duration` seconds. False when it can't.
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    return this*.state*.xinput mut&.rumble(pad, low, high, duration, seconds());
+};
+
+low := proc(x: isize) -> i32 {
+    return i32.from(i16.bitcast(u16.truncate(usize.bitcast(x))));
+};
+
+high := proc(x: isize) -> i32 {
+    return i32.from(i16.bitcast(u16.truncate(usize.bitcast(x) >> 16)));
+};
+
+button_event := proc(s: *mut State, button: u8, down: bool, lparam: isize) {
+    if down {
+        _ = SetCapture(s*.hwnd);
+    } else {
+        _ = ReleaseCapture();
+    }
+    s.push(.{ .button = .{ .button = types.Button.from(button), .down = down, .x = f32.from(low(lparam)), .y = f32.from(high(lparam)) } });
+};
+
+window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize {
+    at := GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if at == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    s := (*mut State).from(usize.bitcast(at));
+    switch msg {
+        WM_CLOSE do {
+            s.push(.quit);
+            return 0;
+        }
+        WM_SIZE do {
+            size := [u32.from(low(lparam) & 0xffff), u32.from(high(lparam) & 0xffff)];
+            if size[0] > 0 and size[1] > 0 and (size[0] != s*.area[0] or size[1] != s*.area[1]) {
+                s*.area = size;
+                s.push(.{ .resized = size });
+                if s*.captured { clip_and_center(s) }
+            }
+            return 0;
+        }
+        WM_SETFOCUS do {
+            if !s*.focused {
+                s*.focused = true;
+                s.push(.{ .focus = true });
+            }
+            return 0;
+        }
+        WM_DPICHANGED do {
+            dpi := u32.from(wparam >> 16 & 0xffff);
+            scale := scale_of(dpi);
+            if scale != s*.scale {
+                s*.scale = scale;
+                s.push(.{ .scale = scale });
+            }
+            // where Windows suggests; a `scaled` window takes its size too
+            // (the same in normal pixels), another keeps its pixels; the
+            // fullscreen one stays on its monitor's whole area (WM_SIZE
+            // follows any change)
+            if !s*.fullscreen {
+                r := (*Rect).from(usize.bitcast(lparam))*;
+                size := [r.right - r.left, r.bottom - r.top];
+                if !s*.scaled {
+                    style := u32.truncate(usize.bitcast(GetWindowLongPtrW(hwnd, GWL_STYLE)));
+                    size = frame_size(s*.area[0], s*.area[1], style, dpi);
+                }
+                _ = SetWindowPos(hwnd, null, r.left, r.top, size[0], size[1], SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        WM_KILLFOCUS do {
+            // keys held when the focus goes would stay down otherwise
+            for down: in s*.held mut&, code: in 0.. {
+                if down* {
+                    down* = false;
+                    s.push(.{ .key = .{ .key = Key.from(u16.from(code)), .down = false, .repeat = false, .mods = s.mods() } });
+                }
+            }
+            // the capture ends with the focus, as in a page: the program
+            // captures again (at a click, say)
+            if s*.captured {
+                s*.captured = false;
+                _ = ClipCursor(null);
+                _ = SetCursor(s*.arrow);
+            }
+            if s*.focused {
+                s*.focused = false;
+                s.push(.{ .focus = false });
+            }
+            return 0;
+        }
+        WM_ERASEBKGND do { return 1 }
+        WM_SETCURSOR do {
+            if s*.captured and low(lparam) == 1 {            // HTCLIENT
+                _ = SetCursor(null);
+                return 1;
+            }
+        }
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP do {
+            bits := usize.bitcast(lparam);
+            scan := u32.from((bits >> 16) & 0xff);
+            extended := bits & (1 << 24) != 0;
+            down := msg == WM_KEYDOWN or msg == WM_SYSKEYDOWN;
+            repeat := down and bits & (1 << 30) != 0;
+            key := keymap.from_windows(scan, extended, u32.truncate(wparam));
+            code := usize.from(Key.tag_of(key));
+            if code < 256 { s*.held[code] = down }
+            s.push(.{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = s.mods() } });
+            if msg == WM_SYSKEYDOWN or msg == WM_SYSKEYUP {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);        // Alt+F4, Alt+Space
+            }
+            return 0;
+        }
+        WM_CHAR do {
+            unit := u32.truncate(wparam);
+            if unit >= 0xd800 and unit < 0xdc00 {
+                s*.high_surrogate = u16.truncate(unit);
+                return 0;
+            }
+            ch := unit;
+            if unit >= 0xdc00 and unit < 0xe000 {
+                ch = 0x10000 + ((u32.from(s*.high_surrogate) - 0xd800) << 10) + (unit - 0xdc00);
+            }
+            if ch >= 0x20 and ch != 0x7f {
+                s.push(.{ .text = ch });
+            }
+            return 0;
+        }
+        WM_SYSCHAR do { return 0 }
+        WM_MOUSELEAVE do {
+            s*.pointer_known = false;       // where it comes back in moves it by 0
+            return 0;
+        }
+        WM_MOUSEMOVE do {
+            if s*.captured {
+                return 0;               // raw input says how far it moved
+            }
+            x := f32.from(low(lparam));
+            y := f32.from(high(lparam));
+            if !s*.pointer_known {
+                // back in the window: tell us when it leaves again
+                track := TrackMouse{ .size = u32.truncate(TrackMouse.size), .flags = TME_LEAVE, .window = hwnd, .hover_time = 0 };
+                _ = TrackMouseEvent(track mut&);
+            }
+            dx := x - s*.pointer[0] if s*.pointer_known else 0.0;
+            dy := y - s*.pointer[1] if s*.pointer_known else 0.0;
+            s*.pointer = [x, y];
+            s*.pointer_known = true;
+            s.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy } });
+            return 0;
+        }
+        WM_INPUT do {
+            if !s*.captured {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            raw := std.mem.zeroes(RawMouse);
+            size := u32.from(RawMouse.size);
+            got := GetRawInputData(lparam, 0x10000003, ([*mut]u8).from(raw mut&), size mut&, 24);
+            if got != 0xffffffff and got >= 44 and raw.kind == 0 {
+                dx := raw.dx;
+                dy := raw.dy;
+                if raw.flags & 1 == 0 and (dx != 0 or dy != 0) {
+                    s.push(.{ .motion = .{ .x = s*.pointer[0], .y = s*.pointer[1], .dx = f32.from(dx), .dy = f32.from(dy) } });
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_LBUTTONDOWN do { button_event(s, 1, true, lparam); return 0 }
+        WM_LBUTTONUP do { button_event(s, 1, false, lparam); return 0 }
+        WM_MBUTTONDOWN do { button_event(s, 2, true, lparam); return 0 }
+        WM_MBUTTONUP do { button_event(s, 2, false, lparam); return 0 }
+        WM_RBUTTONDOWN do { button_event(s, 3, true, lparam); return 0 }
+        WM_RBUTTONUP do { button_event(s, 3, false, lparam); return 0 }
+        WM_XBUTTONDOWN, WM_XBUTTONUP do {
+            which := u8.from((wparam >> 16) & 0xffff == 1);
+            button_event(s, 5 - which, msg == WM_XBUTTONDOWN, lparam);
+            return 1;
+        }
+        WM_MOUSEWHEEL do {
+            notches := f32.from(high(isize.bitcast(wparam))) / 120.0;
+            s.push(.{ .wheel = .{ .dx = 0.0, .dy = notches } });
+            return 0;
+        }
+        WM_MOUSEHWHEEL do {
+            notches := f32.from(high(isize.bitcast(wparam))) / 120.0;
+            s.push(.{ .wheel = .{ .dx = notches, .dy = 0.0 } });
+            return 0;
+        }
+        else { }
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+};
+
+// ---- the clipboard (as text: CF_UNICODETEXT, lines ending in CR LF)
+
+CF_UNICODETEXT: u32 = 13;
+GMEM_MOVEABLE: u32 = 2;
+
+// Another program may hold the clipboard for a moment: a few tries.
+open_clipboard := proc(hwnd: Handle) -> bool {
+    for _ in 0..10 {
+        if OpenClipboard(hwnd) != 0 {
+            return true;
+        }
+        Sleep(5);
+    }
+    return false;
+};
+
+// Puts `text` (UTF-8) on the clipboard.
+Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError) {
+    // UTF-16, each line ending in CR LF, and a 0
+    units: usize = 1;
+    previous: u32 = 0;
+    with it := std.unicode.code_points(text) while it mut&.next()? => cp: {
+        units += 2 if cp >= 0x1_0000 or (cp == 10 and previous != 13) else 1;
+        previous = cp;
+    }
+    memory := GlobalAlloc(GMEM_MOVEABLE, units * 2)? orelse return .out_of_memory;
+    locked := GlobalLock(memory);
+    if locked == null {
+        _ = GlobalFree(memory);
+        return .out_of_memory;
+    }
+    wide := ([*mut]u16).from(locked? orelse return .out_of_memory);
+    at: usize = 0;
+    previous = 0;
+    with it := std.unicode.code_points(text) while it mut&.next()? => cp: {
+        if cp == 10 and previous != 13 {
+            wide[at]* = 13;
+            at += 1;
+        }
+        if cp >= 0x1_0000 {
+            wide[at]* = u16.truncate(0xd800 + ((cp - 0x1_0000) >> 10));
+            wide[at + 1]* = u16.truncate(0xdc00 + (cp & 0x3ff));
+            at += 2;
+        } else {
+            wide[at]* = u16.truncate(cp);
+            at += 1;
+        }
+        previous = cp;
+    }
+    wide[at]* = 0;
+    _ = GlobalUnlock(memory);
+    if !open_clipboard(this*.state*.hwnd) {
+        _ = GlobalFree(memory);
+        return .{ .window = "the clipboard is busy"& };
+    }
+    _ = EmptyClipboard();
+    if SetClipboardData(CF_UNICODETEXT, memory) == null {
+        _ = GlobalFree(memory);         // (the clipboard didn't take it)
+    }
+    _ = CloseClipboard();
+    return .ok;
+};
+
+// The clipboard's text (UTF-8, lines ending in LF, allocated with `a`),
+// null if it holds none.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut []u8) {
+    if !open_clipboard(this*.state*.hwnd) {
+        return .{ .window = "the clipboard is busy"& };
+    }
+    defer _ = CloseClipboard();
+    memory := GetClipboardData(CF_UNICODETEXT)? orelse return null;
+    wide := ([*]u16).from(GlobalLock(memory)? orelse return null);
+    defer _ = GlobalUnlock(memory);
+    n: usize = 0;
+    while wide[n]* != 0 {
+        n += 1;
+    }
+    out := std.List(u8){ };
+    k: usize = 0;
+    while k < n {
+        cp := u32.from(wide[k]*);
+        k += 1;
+        if cp >= 0xd800 and cp < 0xdc00 and k < n and wide[k]* >= 0xdc00 and wide[k]* < 0xe000 {
+            cp = 0x1_0000 + ((cp - 0xd800) << 10) + (u32.from(wide[k]*) - 0xdc00);
+            k += 1;
+        } else if cp >= 0xd800 and cp < 0xe000 {
+            cp = std.unicode.replacement;       // half a pair
+        }
+        if cp == 13 and k < n and wide[k]* == 10 {
+            continue;                           // CR LF: just LF
+        }
+        bytes: [4]u8 = undefined;
+        len := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
+        switch out mut&.extend(a, bytes&[0..len]) {
+            .ok do { }
+            .err do {
+                out mut&.drop(a);
+                return .out_of_memory;
+            }
+        }
+    }
+    // (exactly its length, for whoever frees it)
+    switch out mut&.to_owned_slice(a) {
+        .ok => text: do { return text }
+        .err do {
+            out mut&.drop(a);
+            return .out_of_memory;
+        }
+    }
+};
