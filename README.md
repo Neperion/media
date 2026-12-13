@@ -90,7 +90,7 @@ for e: in win mut&.poll(events mut&[..]) {
 - `win&.fullscreen(true)`, `win&.set_title(t)`.
 - `win&.handle()` is a `std.WindowHandle` (also named `media.WindowHandle`):
   xcb, Xlib, Wayland, Win32, a Metal layer, or a page's canvas, what a GPU
-  library needs to draw in the window. nox-gpu takes it as is.
+  library needs to draw in the window. gpu takes it as is.
 - `win mut&.present(pixels, width, height)` shows a picture made on the
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
   a GPU.
@@ -297,8 +297,8 @@ nox run testers/gamepad.nox
 nox run testers/keyboard.nox -- 30 keyboard.png demo    # 30 frames with made-up input, the last kept as a picture
 ```
 
-The testers use [nox-ui](../nox-ui) for their panels, buttons and
-sliders: it sits next to this library (`../nox-ui`), as in the
+The testers use [ui](../ui) for their panels, buttons and
+sliders: it sits next to this library (`../ui`), as in the
 repositories' folder. `testers/kit/` holds what they share. `shell.nox`
 runs the window, the UI and the frames. A frame redraws only what moves
 over a base kept from the last change, so the testers run at 60 frames a

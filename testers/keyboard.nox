@@ -8,7 +8,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 media := import("../media.nox");
-ui := import("../../nox-ui/ui.nox");
+ui := import("../../ui/ui.nox");
 kit := import("kit/kit.nox");
 
 Canvas := kit.Canvas;

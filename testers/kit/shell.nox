@@ -1,4 +1,4 @@
-// What every tester shares: its window, its UI (nox-ui) and the canvas its
+// What every tester shares: its window, its UI (the ui library) and the canvas its
 // pictures are drawn with, the look, and the pace of its frames.
 //
 //     App.step := proc(this: *mut Self) -> bool {
@@ -24,7 +24,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 media := import("../../media.nox");
-ui := import("../../../nox-ui/ui.nox");
+ui := import("../../../ui/ui.nox");
 canvas := import("canvas.nox");
 
 export {
@@ -92,7 +92,7 @@ LOOK := Look{
     .part_edge = rgb(0x3b4252),
 };
 
-// nox-ui's dark theme in the testers' colours (the window is see-through:
+// ui's dark theme in the testers' colours (the window is see-through:
 // the shell paints it first).
 theme := proc() -> ui.Theme {
     t := ui.Theme.dark();

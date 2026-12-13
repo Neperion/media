@@ -205,7 +205,7 @@ WindowOptions := struct {
 
 // What a GPU library needs to draw in a window: std's WindowHandle (the
 // system's own handles: xcb, Xlib, Wayland, Win32, a Metal layer, or a
-// page's canvas by its id in media.js), so that nox-gpu takes it as is.
+// page's canvas by its id in media.js), so that gpu takes it as is.
 WindowHandle := std.WindowHandle;
 
 SoundOptions := struct {

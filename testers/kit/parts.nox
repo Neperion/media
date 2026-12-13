@@ -2,7 +2,7 @@
 // pills, meters, a message in an empty place.
 std := import("std.nox");
 using std.prelude;
-ui := import("../../../nox-ui/ui.nox");
+ui := import("../../../ui/ui.nox");
 canvas := import("canvas.nox");
 shell := import("shell.nox");
 

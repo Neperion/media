@@ -3,7 +3,7 @@
 // simple line layout. Usable without the rest of the media
 // library.
 //
-//     text := import("nox-media/text.nox");
+//     text := import("media/text.nox");
 //     font := try text.Font.parse(bytes);         // bytes kept as long as the font
 //     g := font&.glyph_index('A');
 //     outline := try font&.outline(a, g);

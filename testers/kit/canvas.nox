@@ -9,7 +9,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 math := std.math;
-ui := import("../../../nox-ui/ui.nox");
+ui := import("../../../ui/ui.nox");
 text := import("../../text.nox");
 
 export {
@@ -34,8 +34,8 @@ Color := ui.Color;
 rgb := ui.rgb;
 rgba := ui.rgba;
 
-INTER := builtin.read_file("../../../nox-ui/fonts/Inter-Regular-ui.otf");
-INTER_SEMIBOLD := builtin.read_file("../../../nox-ui/fonts/Inter-SemiBold-ui.otf");
+INTER := builtin.read_file("../../../ui/fonts/Inter-Regular-ui.otf");
+INTER_SEMIBOLD := builtin.read_file("../../../ui/fonts/Inter-SemiBold-ui.otf");
 CAP_HEIGHT: f32 = 0.7275;          // Inter's capital letters, of the em
 
 Font := union { regular:, bold: };
@@ -106,7 +106,7 @@ smin := proc(a: f32, b: f32, k: f32) -> f32 {
 
 // ---------------------------------------------------------------- fonts
 
-// Inter, regular and semibold (nox-ui's built-in letters), at any size.
+// Inter, regular and semibold (ui's built-in letters), at any size.
 Fonts := struct {
     regular: text.Font,
     bold: text.Font,
