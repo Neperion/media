@@ -432,7 +432,7 @@ legend := proc(this: *App, c: *Canvas, cap: *Cap, x: f32, y: f32, w: f32, h: f32
     if this*.learned[n] != 0 {
         buf: [4]u8 = undefined;
         m := std.unicode.utf8_encode(this*.learned[n], buf mut&).ok orelse 0;
-        c.label(cx, cy, 17.0 * big, .bold, ink, .center, f"{buf&[0..m]}");
+        c.label(cx, cy, 17.0 * big, .bold, ink, .center, f"{buf&[0..m]#s}");
         return;
     }
     if cap*.top.len > 0 {

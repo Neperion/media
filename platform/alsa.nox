@@ -37,7 +37,7 @@ describe := proc(err: c.int) -> *str {
     text := snd_strerror(err);
     n: usize = 0;
     while text.ptr[n]* != 0 { n += 1 }
-    return text.ptr[0..n];
+    return (*str).from(text.ptr[0..n]);
 };
 
 close_after := proc(pcm: *mut Pcm, e: MediaError) -> MediaError {

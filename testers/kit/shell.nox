@@ -132,7 +132,7 @@ Shell := struct {
     running: bool = true,
     frames: usize = 0,
     stop_after: usize = 0,          // `-- N`: stop after N frames (tests)
-    shot: ?*str = null,             // `-- N picture.png`: and keep the last frame
+    shot: ?*[]u8 = null,            // `-- N picture.png`: and keep the last frame
     demo: bool = false,             // `-- N picture.png demo`: show made-up input (pictures for the README)
     backdrop_size: [2]u32 = [0, 0],
     backdrop_scale: f32 = 0.0,
@@ -334,7 +334,7 @@ Shell.close := proc(this: *mut Self) -> bool {
 };
 
 // Keeps the last frame as a picture (tests: `nox run testers/x.nox -- 30 x.png`).
-save := proc(path: *str, w: u32, h: u32) {
+save := proc(path: *[]u8, w: u32, h: u32) {
     if web { return }
     a := std.heap.allocator;
     pic := media.image.Image.new(a, w, h).ok orelse return;

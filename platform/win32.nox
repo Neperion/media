@@ -697,8 +697,8 @@ open_clipboard := proc(hwnd: Handle) -> bool {
     return false;
 };
 
-// Puts `text` (UTF-8) on the clipboard.
-Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError) {
+// Puts `text` on the clipboard.
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
     // UTF-16, each line ending in CR LF, and a 0
     units: usize = 1;
     previous: u32 = 0;
@@ -744,9 +744,9 @@ Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError)
     return .ok;
 };
 
-// The clipboard's text (UTF-8, lines ending in LF, allocated with `a`),
-// null if it holds none.
-Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut []u8) {
+// The clipboard's text (lines ending in LF, allocated with `a`; U+FFFD
+// for half a surrogate pair), null if it holds none.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
     if !open_clipboard(this*.state*.hwnd) {
         return .{ .window = "the clipboard is busy"& };
     }
@@ -782,9 +782,9 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
             }
         }
     }
-    // (exactly its length, for whoever frees it)
+    // (exactly its length, for whoever frees it; UTF-8, as it was encoded)
     switch out mut&.to_owned_slice(a) {
-        .ok => text: do { return text }
+        .ok => bytes: do { return (*mut str).from(bytes) }
         .err do {
             out mut&.drop(a);
             return .out_of_memory;

@@ -120,7 +120,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                     u.heading("Title");
                     u.caption("Enter sets it.");
                     if u.text_field("title"&, this*.title mut&) {
-                        s*.win&.set_title(this*.title&.as_str());
+                        s*.win&.set_title(this*.title.text);
                         this.note("Title changed", L.accent);
                     }
                 });
@@ -130,7 +130,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                     _ = u.text_field("clip"&, this*.clip mut&);
                     u.row(.{ .width = .grow, .gap = 8.0 }, proc() {
                         if u.button("Copy") {
-                            if s*.win mut&.set_clipboard(this*.clip&.as_str()) == .ok {
+                            if s*.win mut&.set_clipboard(this*.clip.text) == .ok {
                                 this.note("Copied to the clipboard", L.good);
                             } else {
                                 this.note("The clipboard said no", L.bad);
@@ -183,7 +183,7 @@ draw_still := proc(this: *mut App, c: *Canvas) {
             inner&.label(w / 2.0, h / 2.0, 13.0, .regular, L.faint, .center, "What you paste shows here");
         } else {
             // its lines, as many as fit
-            text := this*.pasted&.as_str();
+            text := this*.pasted.text;
             y: f32 = 24.0;
             start: usize = 0;
             for b: in text, i: usize in 0.. {
@@ -230,9 +230,9 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
     nh := f32.from(ph) / k;
     pct := u32.from(k * 100.0 + 0.5);
     chips: [3][48]u8 = undefined;
-    texts: [3]*[]u8 = [
-        f"Scale {pct}%".write_to(chips[0] mut&[..]).ok orelse chips[0]&[0..0],
-        f"{nw#.0f} × {nh#.0f} normal pixels".write_to(chips[1] mut&[..]).ok orelse chips[1]&[0..0],
+    texts: [3]*str = [
+        f"Scale {pct}%".write_to(chips[0] mut&[..]).ok orelse ""&,
+        f"{nw#.0f} × {nh#.0f} normal pixels".write_to(chips[1] mut&[..]).ok orelse ""&,
         ("Focused"& if this*.focused else "In the background"&),
     ];
     colors: [3]Color = [L.warn, L.accent, L.good if this*.focused else L.faint];
@@ -278,7 +278,7 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
         _ = lc&.bytes(20.0, y + 4.5, 13.0, .regular, L.text.mix(rgb(0xffffff), fresh), e*.what&[0..e*.len]);
         secs := u32.from(age);
         when: [24]u8 = undefined;
-        text := ("just now"& if secs < 1 else f"{secs} s ago".write_to(when mut&[..]).ok orelse when&[0..0] if secs < 60 else "a while ago"&);
+        text := ("just now"& if secs < 1 else f"{secs} s ago".write_to(when mut&[..]).ok orelse ""& if secs < 60 else "a while ago"&);
         lc&.label(lw, y, 12.0, .regular, L.faint, .right, f"{text}");
         row += 1.0;
     }

@@ -25,6 +25,7 @@ export {
     WindowHandle,
     SoundOptions,
     MediaError,
+    clipboard_text,
 }
 
 // A key, by where it is on the keyboard, not by what it types: `.w` is the
@@ -229,4 +230,16 @@ MediaError.describe := proc(self: Self) -> *str {
         .sound => why: do { return why }
         .out_of_memory do { return "out of memory"& }
     }
+};
+
+// Text another program put on the clipboard, as `bytes` it handed over
+// (allocated with `a`): the same memory when they are UTF-8, else a copy
+// with U+FFFD for each byte that isn't (and `bytes` freed).
+clipboard_text := proc(a: Allocator, bytes: *mut []u8) -> ?*mut str {
+    if (*mut str).parse(bytes).ok => text: {
+        return text;
+    }
+    copy := f"{bytes#s}".allocate(a);
+    a.free(bytes);
+    return copy.ok;
 };

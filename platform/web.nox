@@ -177,26 +177,26 @@ Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, du
 
 // ---- the clipboard (as text)
 
-// Puts `text` (UTF-8) on the clipboard, through navigator.clipboard. The
+// Puts `text` on the clipboard, through navigator.clipboard. The
 // browser lets a page write it only shortly after a click or a key, so
 // call this when the user asks for a copy (Ctrl+C, a button).
-Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError) {
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
     media_clipboard_set(text.ptr, u32.from(text.len));
     return .ok;
 };
 
-// The clipboard's text (UTF-8, allocated with `a`), null if it holds none.
+// The clipboard's text (allocated with `a`), null if it holds none.
 // A page can't read the clipboard when it likes: this is the text the user
 // last pasted into the page, or else the last set_clipboard's. The text of
 // a paste is here by the time the program sees its Ctrl+V key event.
-Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut []u8) {
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
     length := media_clipboard_length();
     if length < 0 {
         return null;
     }
     out := a.alloc(u8, usize.from(length)).ok orelse return .out_of_memory;
     media_clipboard_copy(out[0..].ptr, u32.from(out.len));
-    return out;
+    return types.clipboard_text(a, out)? orelse return .out_of_memory;
 };
 
 // A page can't wait: the same as `poll`.

@@ -231,7 +231,7 @@ Window := struct {
     keysyms: ?*mut KeyboardMapping = null,
     min_keycode: u8,
     max_keycode: u8,
-    copied: ?*mut []u8 = null,      // the clipboard's text while it is ours
+    copied: ?*mut str = null,       // the clipboard's text while it is ours
     stash: [64]?*mut GenericEvent = [null].repeat(64),     // events that came while waiting for a paste
     stash_first: usize = 0,
     stash_count: usize = 0,
@@ -839,12 +839,11 @@ Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
 
 // ---- the clipboard (X's CLIPBOARD selection, as text)
 
-// Puts `text` (UTF-8) on the clipboard: the window keeps a copy and gives
-// it to the programs that paste, while the clipboard is its.
-Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError) {
+// Puts `text` on the clipboard: the window keeps a copy and gives it to
+// the programs that paste, while the clipboard is its.
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
     a := std.heap.allocator;
-    copy := a.alloc(u8, text.len).ok orelse return .out_of_memory;
-    std.mem.copy(copy, text);
+    copy := a.dupe_str(text).ok orelse return .out_of_memory;
     if this*.copied? => old: {
         a.free(old);
     }
@@ -854,14 +853,13 @@ Window.set_clipboard := proc(this: *mut Self, text: *[]u8) -> Result(MediaError)
     return .ok;
 };
 
-// The clipboard's text (UTF-8, allocated with `a`), null if it holds none.
-// Another program's comes through the X server: this waits for it, a
-// second at most.
-Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut []u8) {
+// The clipboard's text (allocated with `a`; U+FFFD for bytes another
+// program gave that aren't UTF-8), null if it holds none. Another
+// program's comes through the X server: this waits for it, a second at
+// most.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
     if this*.copied? => text: {
-        copy := a.alloc(u8, text.len).ok orelse return .out_of_memory;
-        std.mem.copy(copy, text);
-        return copy;
+        return a.dupe_str(text).ok orelse return .out_of_memory;
     }
     _ = xcb_convert_selection(this*.conn, this*.id, this*.atoms.clipboard, this*.atoms.utf8_string, this*.atoms.paste, 0);
     _ = xcb_flush(this*.conn);
@@ -877,7 +875,7 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
         value := xcb_get_property_value(first)[0..usize.from(first*.value_len)];
         copy := a.alloc(u8, value.len).ok orelse return .out_of_memory;
         std.mem.copy(copy, value);
-        return copy;
+        return types.clipboard_text(a, copy)? orelse return .out_of_memory;
     }
     // a large text: in pieces, each when its property changes (INCR)
     out := std.List(u8){ };
@@ -891,7 +889,7 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
         if done {
             // (exactly its length, for whoever frees it)
             switch out mut&.to_owned_slice(a) {
-                .ok => text: do { return text }
+                .ok => bytes: do { return types.clipboard_text(a, bytes)? orelse return .out_of_memory }
                 .err do {
                     out mut&.drop(a);
                     return .out_of_memory;

@@ -29,7 +29,8 @@ main := proc() -> i32 {
         if args.len < 3 {
             return 2;
         }
-        _ = win mut&.set_clipboard(args[2]*).ok orelse return 1;
+        text := (*str).parse(args[2]*).ok orelse return 2;     // (text, not just bytes)
+        _ = win mut&.set_clipboard(text).ok orelse return 1;
     }
     if what.eq("copy"&) {
         // the text stays on the clipboard while the window is open
