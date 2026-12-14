@@ -30,7 +30,13 @@ jobs:
         if: steps.nox-cache.outputs.cache-hit != 'true'
         run: cd nox && sh bootstrap/build.sh
       - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libasound2-dev gcc-mingw-w64-x86-64 clang lld libclang-rt-18-dev-wasm32
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libasound2-dev gcc-mingw-w64-x86-64 clang lld
+          # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
+          v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
+          sudo apt-get install -y libclang-rt-$v-dev-wasm32
       - name: Tests
         working-directory: media
         run: |
