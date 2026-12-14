@@ -449,7 +449,7 @@ legend := proc(this: *App, c: *Canvas, cap: *Cap, x: f32, y: f32, w: f32, h: f32
         c.label(cx, cy, 15.0 * big, .bold, ink, .center, cap*.main*);
         return;
     }
-    if cap*.main[0]* == 'F' and cap*.main[1]* >= '0' and cap*.main[1]* <= '9' {
+    if cap*.main.len >= 2 and cap*.main[0]* == 'F' and cap*.main[1]* >= '0' and cap*.main[1]* <= '9' {
         c.label(cx, cy, 13.0 * big, .bold, ink, .center, cap*.main*);
         return;
     }

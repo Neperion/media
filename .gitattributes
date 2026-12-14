@@ -1,0 +1,15 @@
+# LF everywhere, so checkouts on Windows match
+* text=auto eol=lf
+
+# test data and fonts
+*.png binary
+*.bmp binary
+*.qoi binary
+*.rgba binary
+*.f32 binary
+*.s16 binary
+*.wav binary
+*.flac binary
+*.ogg binary
+*.ttf binary
+*.otf binary

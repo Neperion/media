@@ -1,0 +1,48 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/ui
+          path: ui
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libasound2-dev gcc-mingw-w64-x86-64 clang lld libclang-rt-18-dev-wasm32
+      - name: Tests
+        working-directory: media
+        run: |
+          nox run tests/image_test.nox
+          nox run tests/sound_test.nox
+          nox run tests/text_test.nox
+          nox run tests/pads_test.nox
+      - name: Build the examples and testers (Linux, Windows, page)
+        working-directory: media
+        run: |
+          for f in examples/*.nox testers/*.nox; do
+            nox build "$f" -o /tmp/out
+            nox build "$f" --target x86_64-windows -o /tmp/out.exe
+            nox build "$f" --target wasm32-freestanding -O fast -o /tmp/out.wasm
+          done

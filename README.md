@@ -13,8 +13,8 @@ system's own interfaces, with no SDL or other C library in between.
 | Linux, Wayland | wayland-client + xdg-shell | | later |
 
 The system libraries it calls (libxcb, libasound) are declared in Nox
-(`extern "xcb"`), so building needs no headers and no `-dev` packages,
-and no `--cflag` or `-l`.
+(`extern "xcb"`), so building reads no C headers and needs no `--cflag`
+or `-l` (the linker still wants the libraries' plain names, see below).
 
 Siblings, each a library of its own, in Nox and usable without the rest:
 
@@ -29,6 +29,25 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 alone. Either way a build holds only what the program uses.
 
 PNG uses `std.compress` (inflate, in Nox's standard library).
+
+## Getting started
+
+You need [Nox](https://github.com/Neperion/nox) (its README says how to
+install it or build it from source with a C compiler) and a C compiler.
+The libraries import each other by path, so clone them side by side in
+one folder:
+
+```sh
+git clone https://github.com/Neperion/nox      # or install a release
+git clone https://github.com/Neperion/media
+git clone https://github.com/Neperion/ui         # only for the testers
+```
+
+media needs only Nox's standard library. On Linux the linker needs the
+plain library names of libxcb and libasound (Debian and Ubuntu:
+`sudo apt install libxcb1-dev libasound2-dev`; Fedora: `libxcb-devel
+alsa-lib-devel`); no headers are read. The testers draw with
+[ui](https://github.com/Neperion/ui).
 
 ## Use
 
@@ -297,7 +316,7 @@ nox run testers/gamepad.nox
 nox run testers/keyboard.nox -- 30 keyboard.png demo    # 30 frames with made-up input, the last kept as a picture
 ```
 
-The testers use [ui](../ui) for their panels, buttons and
+The testers use [ui](https://github.com/Neperion/ui) for their panels, buttons and
 sliders: it sits next to this library (`../ui`), as in the
 repositories' folder. `testers/kit/` holds what they share. `shell.nox`
 runs the window, the UI and the frames. A frame redraws only what moves
