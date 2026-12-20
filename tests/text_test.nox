@@ -237,7 +237,7 @@ check_color := proc(a: Allocator, s: std.Stream) -> Result(Error) {
     system := try text.system_fonts(s, a);
     defer system mut&.drop(a);
     for f: in system.list.elems {
-        check(std.fs.exists(s, f*.path), f"system font {f*.path} is there");
+        check(std.fs.exists(s, f*.path), f"system font {f*.path#s} is there");
     }
     if std.fs.exists(s, wqy) {
         has := false;
