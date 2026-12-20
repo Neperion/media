@@ -20,7 +20,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 
 | Library | What | State |
 |---|---|---|
-| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), QOI, BMP: read; PNG (stored, not compressed yet), QOI, BMP: write | works |
+| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF (with its animation), QOI, BMP: read; PNG (stored, not compressed yet), QOI, BMP: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it): read; WAV (16-bit or float): write | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking | works |
 
@@ -158,6 +158,49 @@ for e: in win mut&.poll(events mut&[..]) {
 - `win mut&.present(pixels, width, height)` shows a picture made on the
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
   a GPU.
+
+### Files: drops, dialogs, links
+
+```nox
+switch e {
+    .drag_over => at: do { highlight(at) }        // files or text held over the window
+    .drag_left do { highlight_off() }
+    .drop => at: do {
+        files := win mut&.files();                  // .paths (UTF-8 bytes each), .text
+        for i: in 0..files.paths.len {
+            bytes := try win mut&.read_file(i, a);  // the file's contents, a page's too
+            defer a.free(bytes);
+        }
+    }
+    .chosen => picked: do { if picked { open_all(win mut&.files()) } }
+    else { }
+}
+try win mut&.choose_file(.{ .title = "Open a picture"&, .filters = filters&[..] });  // answered by `.chosen`
+try win mut&.open_link("https://neperion.github.io/noxlang/"&);                     // in the browser
+```
+
+- A drop brings files (their paths) or text, whichever the other program
+  offers, files first; `.drop` comes once they are there, with where the
+  pointer was. Linux: XDND (the version every X11 desktop speaks), files
+  from `text/uri-list` (only `file://` ones on this machine; other links
+  come as text). Windows: OLE's drop target (`IDropTarget`), or
+  `WM_DROPFILES` when the thread already chose COM's multithreaded mode.
+  A page: dropped files are read into memory before `.drop`, and `paths`
+  holds their names only.
+- `choose_file(FileDialog{...})`: open one or more files, a folder, or a
+  place to save (`.save`, `.name` offered), with `FileFilter`s
+  (`.{ .name = "Pictures"&, .patterns = "*.png;*.jpg"& }`). The answer is
+  the `.chosen` event (`true` with `files()` filled, `false` when
+  cancelled); the window keeps running meanwhile, except on Windows, where
+  the dialog is modal and `.chosen` comes once it closes. Linux: the
+  desktop portal (`org.freedesktop.portal.FileChooser`, over D-Bus by
+  media itself: GNOME, KDE and others, Flatpak too), else `zenity`, else
+  `kdialog`. Windows: `IFileOpenDialog` / `IFileSaveDialog`. A page: the
+  browser's file picker, opening only (no `.save`, no `.folder`), and only
+  shortly after a click or a key.
+- `open_link(url)`: Linux: the portal's `OpenURI`, else `xdg-open`.
+  Windows: `ShellExecuteW`. A page: a new tab (browsers allow it only
+  shortly after a click or a key).
 
 ### The clipboard
 
@@ -359,12 +402,23 @@ state must outlive `main` (a `static`, or allocated).
 ```nox
 image := import("../media/image.nox");
 bytes := try std.fs.read_file(s, a, "sprites.png"&);
-pic := try image.decode(a, bytes);          // PNG, QOI or BMP, from its first bytes
+pic := try image.decode(a, bytes);          // PNG, JPEG, GIF, QOI or BMP, from its first bytes
 defer pic mut&.drop(a);
 // pic.width, pic.height, pic.pixels: *mut []image.Rgba (r, g, b, a: what GPUs call RGBA8)
 pic&.to_rgb(screen, .{ .r = 0, .g = 0, .b = 0, .a = 255 });   // for Window.present
 file := try image.qoi.encode(a, pic&);      // also image.png.encode, image.bmp.encode
+anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, .delay in ms), .loops (0: forever)
+defer anim mut&.drop(a);
 ```
+
+- JPEG: baseline and progressive, any chroma subsampling (smoothly
+  upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
+  inverted ones too), turned upright by its EXIF orientation. Within 3
+  levels of libjpeg's output (Pillow's), a 12-megapixel photo in about
+  0.3 s (-O fast). Not read: arithmetic coding, lossless and 12-bit JPEG.
+- GIF: `decode` gives the first frame; `decode_frames` every frame as it
+  is seen (disposal, transparency, interlacing, local palettes), with
+  browsers' timing (a delay under 20 ms plays as 100 ms).
 
 ### Sound files
 
@@ -447,6 +501,7 @@ Windows and in a page:
 | `testers/keyboard.nox` | A whole keyboard, ANSI or ISO (it switches itself when the key beside left Shift is pressed). Keys light up while held and stay marked once tested. Once a key has typed something, its cap shows what it types on your layout. Below: the text typed, and the last key with its modifiers. |
 | `testers/mouse.nox` | A play area where the pointer leaves a trail and clicks ripple out in each button's colour. A mouse drawn beside it lights its buttons and turns its wheel. Also: click counts (and double or triple clicks), the pointer's speed, capture (moves as distances, shown by a cursor of its own), and every pointer shape, shown while over its name. |
 | `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
+| `testers/files.nox` | Files or text dragged onto it (a highlight and a dot while held over, a ring where they land), Open files, Open a folder and Save as through the system's dialogs, a button opening the Nox website in the browser, the files listed, and the first picture among them shown (a GIF animated) or the text. |
 | `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, and what happened lately (moves and the pointer coming and going too). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
 
 ```sh
@@ -472,11 +527,12 @@ headless Chrome and keeps a picture of it.
 - `platform/types.nox`: `Key`, `Button`, `Mods`, `Event`, options, `WindowHandle`, `MediaError`.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
 - `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
-- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`: Windows.
+- `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`).
+- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links): Windows.
 - `platform/pads.nox`: gamepads as every backend keeps them (events while focused).
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
-- `image.nox`, `image/`: media.image (`types.nox`, `png.nox`, `qoi.nox`, `bmp.nox`).
+- `image.nox`, `image/`: media.image (`types.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `qoi.nox`, `bmp.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`).
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
@@ -484,7 +540,7 @@ headless Chrome and keeps a picture of it.
 - `examples/clipboard.nox`: copy and paste from the command line.
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
-  ImageMagick (`tests/make_images.py` makes them; `--check` reads back what the
+  ImageMagick (JPEGs within 3 levels of Pillow's, GIF frames and loops) (`tests/make_images.py` makes them; `--check` reads back what the
   test wrote).
 - `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
   against the samples Python's `wave` module reads (the `.f32` files), Ogg
@@ -509,6 +565,8 @@ headless Chrome and keeps a picture of it.
 - `tests/ime_test.nox`: D-Bus messages written and read back, IBus's
   address file, and the input context against a pretend IBus on a socket
   pair (keys taken or not, chosen text, composition, keys handed back).
+- `tests/files_test.nox`: dropped file lists: `text/uri-list` with escapes,
+  hosts and other links, text that isn't UTF-8, plain paths.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
 

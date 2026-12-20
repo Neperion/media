@@ -53,6 +53,13 @@ extern "media" media_pad_ids: proc(index: u32) -> u32;
 extern "media" media_pad_can_rumble: proc(index: u32) -> bool;     // vendor << 16 | product, 0 when not said
 extern "media" media_pad_rumble: proc(index: u32, low: f32, high: f32, ms: f64) -> bool;
 extern "media" media_clipboard_set: proc(text: [*]u8, len: u32);
+extern "media" media_files_count: proc(id: u32) -> u32;
+extern "media" media_file_name: proc(id: u32, index: u32, out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_file_size: proc(id: u32, index: u32) -> f64;
+extern "media" media_file_copy: proc(id: u32, index: u32, out: [*mut]u8);
+extern "media" media_files_text: proc(id: u32, out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_choose_file: proc(id: u32, multiple: bool, accept: [*]u8, accept_len: u32);
+extern "media" media_open_link: proc(url: [*]u8, url_len: u32) -> bool;
 extern "media" media_clipboard_length: proc() -> i32;
 extern "media" media_clipboard_copy: proc(out: [*mut]u8, len: u32);
 
@@ -71,6 +78,7 @@ Window := struct {
     composing: [512]u8 = [0].repeat(512),               // what an input method composes
     composing_len: usize = 0,
     composing_caret: usize = 0,
+    file_list: types.FileList = .{ },   // the last drop or chooser's names and text (Window.files)
 };
 
 Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
@@ -87,6 +95,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
 
 Window.close := proc(this: *mut Self) {
     media_window_close(this*.id);
+    this*.file_list mut&.drop(std.heap.allocator);
     this* = undefined;
 };
 
@@ -237,6 +246,8 @@ Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
                     this*.composing_len = usize.from(n);
                     this*.composing_caret = usize.from(caret);
                 }
+                .drop do { this.take_files() }
+                .chosen do { this.take_files() }
                 else { }
             }
         }
@@ -345,6 +356,81 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
     return types.clipboard_text(a, out)? orelse return .out_of_memory;
 };
 
+// ---- drops, the file chooser, links
+
+// The names and text media.js holds for the last drop or chooser.
+Window.take_files := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    this*.file_list mut&.clear();
+    name: [1024]u8 = undefined;
+    for i: in 0..media_files_count(this*.id) {
+        n := media_file_name(this*.id, i, name mut&[0..].ptr, u32.from(name.len));
+        _ = this*.file_list mut&.add_path(a, name&[0..std.math.min(usize.from(n), name.len)]);
+    }
+    length := media_files_text(this*.id, name mut&[0..].ptr, 0);
+    if length > 0 {
+        if a.alloc(u8, usize.from(length)).ok => text: {
+            _ = media_files_text(this*.id, text.ptr, length);
+            _ = this*.file_list mut&.add_text(a, text);
+            a.free(text);
+        }
+    }
+};
+
+// What was dropped last, or chosen in the file chooser: in a page, the
+// files' names (a page sees no paths).
+Window.files := proc(this: *mut Self) -> types.Files {
+    return this*.file_list mut&.files(std.heap.allocator);
+};
+
+// The bytes of the `i`th file dropped (or chosen), allocated with `a`:
+// the browser read them before the program heard of the drop.
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    size := media_file_size(this*.id, u32.truncate(i));
+    if size < 0.0 { return .{ .file = "no such file"& } }
+    out := a.alloc(u8, usize.from(size)).ok orelse return .out_of_memory;
+    media_file_copy(this*.id, u32.truncate(i), out.ptr);
+    return out;
+};
+
+// The browser's file chooser, to open files; `.chosen` says when it
+// closed. A page may only show it soon after a click or a key (asked
+// otherwise, nothing shows). Saving isn't done in a page (`.file` error):
+// offer the bytes as a download instead.
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    if dialog.save or dialog.folder {
+        return .{ .file = "a page can't ask where to save, or for a folder"& };
+    }
+    // "*.png;*.jpg" -> ".png,.jpg"
+    accept: [512]u8 = [0].repeat(512);
+    n: usize = 0;
+    for f: in dialog.filters {
+        for b: in f*.patterns {
+            if n + 1 >= accept.len { break }
+            c := b*;
+            if c == '*' { continue }
+            if c == ';' { c = ',' }
+            if c == ',' and (n == 0 or accept[n - 1] == ',') { continue }
+            accept[n] = c;
+            n += 1;
+        }
+        if n > 0 and n < accept.len and accept[n - 1] != ',' {
+            accept[n] = ',';
+            n += 1;
+        }
+    }
+    media_choose_file(this*.id, dialog.multiple, accept&[0..].ptr, u32.truncate(n));
+    return .ok;
+};
+
+// Opens `url` in a new tab (only soon after a click or a key: else the
+// browser blocks it, and this says so).
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    _ = this;
+    if !media_open_link(url.ptr, u32.from(url.len)) { return .{ .window = "the browser blocked the new tab"& } }
+    return .ok;
+};
+
 // A page can't wait: the same as `poll`.
 Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     return this.poll(events);
@@ -376,6 +462,10 @@ decode := proc(r: *[6]f64) -> ?Event {
         10 do { return .composition }
         11 do { return Event{ .pointer_inside = r*[1] != 0.0 } }
         12 do { return .sound_devices }
+        13 do { return Event{ .drag_over = [f32.from(r*[1]), f32.from(r*[2])] } }
+        14 do { return .drag_left }
+        15 do { return Event{ .drop = [f32.from(r*[1]), f32.from(r*[2])] } }
+        16 do { return Event{ .chosen = r*[1] != 0.0 } }
         else { return null }
     }
 };

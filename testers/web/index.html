@@ -27,6 +27,7 @@
   <a href="#mouse">Mouse</a>
   <a href="#sound">Sound</a>
   <a href="#window">Window</a>
+  <a href="#files">Files</a>
   <div class="note">Nox programs, drawn on the processor, in WebAssembly</div>
 </nav>
 <div id="app"></div>
@@ -37,7 +38,7 @@
 // js/media-sound.js and the compiler's lib/js/nox.js beside index.html.
 import { load } from "./nox.js";
 import { Media } from "./media.js";
-const names = ["gamepad", "keyboard", "mouse", "sound", "window"];
+const names = ["gamepad", "keyboard", "mouse", "sound", "window", "files"];
 const pick = location.hash.slice(1);
 const name = names.includes(pick) ? pick : "gamepad";
 for (const a of document.querySelectorAll("nav a")) {

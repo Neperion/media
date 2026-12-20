@@ -1,5 +1,5 @@
 // media.image: pictures read from and written to files, in Nox: PNG, QOI
-// and BMP. Usable without the rest of the media
+// and BMP (read and written), JPEG and GIF (read). Usable without the rest of the media
 // library.
 //
 //     image := import("media/image.nox");
@@ -12,6 +12,8 @@ types := import("image/types.nox");
 qoi_codec := import("image/qoi.nox");
 bmp_codec := import("image/bmp.nox");
 png_codec := import("image/png.nox");
+jpeg_codec := import("image/jpeg.nox");
+gif_codec := import("image/gif.nox");
 
 export {
     Image,
@@ -23,6 +25,8 @@ export {
     qoi,
     bmp,
     png,
+    jpeg,
+    gif,
 }
 
 Image := types.Image;
@@ -32,6 +36,8 @@ Format := types.Format;
 qoi := qoi_codec;
 bmp := bmp_codec;
 png := png_codec;
+jpeg := jpeg_codec;
+gif := gif_codec;
 
 // Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {
@@ -44,6 +50,12 @@ format_of := proc(bytes: *[]u8) -> ?Format {
     if bytes.starts_with("\x89PNG\r\n\x1a\n"&) {
         return .png;
     }
+    if bytes.len >= 3 and bytes[0]* == 0xff and bytes[1]* == 0xd8 and bytes[2]* == 0xff {
+        return .jpeg;
+    }
+    if bytes.starts_with("GIF87a"&) or bytes.starts_with("GIF89a"&) {
+        return .gif;
+    }
     return null;
 };
 
@@ -54,5 +66,7 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
         .qoi do { return qoi.decode(a, bytes) }
         .bmp do { return bmp.decode(a, bytes) }
         .png do { return png.decode(a, bytes) }
+        .jpeg do { return jpeg.decode(a, bytes) }
+        .gif do { return gif.decode(a, bytes) }
     }
 };

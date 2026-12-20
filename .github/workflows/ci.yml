@@ -49,6 +49,7 @@ jobs:
           nox run tests/ime_test.nox
           nox run tests/mixer_test.nox
           nox run tests/pulse_test.nox
+          nox run tests/files_test.nox
       - name: Point ui at this media
         # ui's build.nox fetches media at a pinned commit: the testers use ui
         # with the media under test instead (one copy of it)

@@ -39,7 +39,8 @@ const KEYS = (() => {
 // middle, right, back, forward).
 const BUTTON = [1, 2, 3, 4, 5];
 
-const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12;
+const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
+    DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16;
 
 // Gamepads, the Gamepad API's "standard" layout: its button i is
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
@@ -273,6 +274,34 @@ export class Media {
                     self.clip = bytes;
                     navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).catch(() => { });
                 },
+                media_files_count(id) { return self.windows[id]?.files.names.length ?? 0; },
+                media_file_name(id, index, out, cap) {
+                    const name = self.windows[id]?.files.names[index] ?? "";
+                    const bytes = new TextEncoder().encode(name);
+                    new Uint8Array(self.memory.buffer, out >>> 0, Math.min(bytes.length, cap >>> 0)).set(bytes.subarray(0, cap >>> 0));
+                    return bytes.length;
+                },
+                media_file_size(id, index) { return self.windows[id]?.files.datas[index]?.length ?? -1; },
+                media_file_copy(id, index, out) {
+                    const data = self.windows[id]?.files.datas[index];
+                    if (data) new Uint8Array(self.memory.buffer, out >>> 0, data.length).set(data);
+                },
+                media_files_text(id, out, cap) {
+                    const bytes = new TextEncoder().encode(self.windows[id]?.files.text ?? "");
+                    new Uint8Array(self.memory.buffer, out >>> 0, Math.min(bytes.length, cap >>> 0)).set(bytes.subarray(0, cap >>> 0));
+                    return bytes.length;
+                },
+                media_choose_file(id, multiple, accept, acceptLen) {
+                    const w = self.windows[id];
+                    if (w) self.chooseFile(w, Boolean(multiple), text(accept, acceptLen));
+                },
+                media_open_link(url, urlLen) {
+                    // (null when the browser blocked it: only soon after a click or a key)
+                    const tab = window.open(text(url, urlLen), "_blank");
+                    if (!tab) return 0;
+                    tab.opener = null;
+                    return 1;
+                },
                 media_clipboard_length() { return self.clip ? self.clip.length : -1; },
                 media_clipboard_copy(out, length) {
                     new Uint8Array(self.memory.buffer, out >>> 0, length >>> 0).set(self.clip.subarray(0, length >>> 0));
@@ -392,7 +421,7 @@ export class Media {
         this.parent.appendChild(canvas);
         if (title) document.title = title;
         const id = this.windows.length;
-        const w = { id, canvas, title, events: [], padRecords: [], wantCapture: false, wantFullscreen: false, image: null, last: null, held: new Set(), scale: devicePixelRatio, normal: scaled ? [width, height] : null };
+        const w = { id, canvas, title, events: [], padRecords: [], files: { names: [], datas: [], text: "" }, wantCapture: false, wantFullscreen: false, image: null, last: null, held: new Set(), scale: devicePixelRatio, normal: scaled ? [width, height] : null };
         this.windows.push(w);
         this.listen(w, resizable);
         canvas.focus();
@@ -456,6 +485,36 @@ export class Media {
         w.stop();
         w.canvas.remove();
         this.windows[id] = null;
+    }
+
+    // Files (a drop's, a file input's) read into memory, with their names.
+    async readFiles(files, text = "") {
+        const datas = await Promise.all(files.map((f) => f.arrayBuffer().then((b) => new Uint8Array(b), () => new Uint8Array(0))));
+        return { names: files.map((f) => f.name), datas, text };
+    }
+
+    // The browser's file chooser for window `w` (only while the page may
+    // show one: soon after a click or a key).
+    chooseFile(w, multiple, accept) {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.multiple = multiple;
+        if (accept) input.accept = accept;
+        input.style.display = "none";
+        document.body.append(input);
+        let done = false;
+        const finish = (files) => {
+            if (done) return;
+            done = true;
+            input.remove();
+            this.readFiles(files).then((got) => {
+                w.files = got;
+                if (w.events.length < 4096) w.events.push([CHOSEN, files.length > 0 ? 1 : 0]);
+            });
+        };
+        input.addEventListener("change", () => finish([...(input.files ?? [])]));
+        input.addEventListener("cancel", () => finish([]));
+        try { input.showPicker ? input.showPicker() : input.click(); } catch { finish([]); }
     }
 
     listen(w, resizable) {
@@ -547,6 +606,37 @@ export class Media {
         });
         on(c, "pointerleave", () => { if (!w.locked) w.last = null; push(POINTER_INSIDE, 0); });
         on(c, "pointerenter", () => push(POINTER_INSIDE, 1));
+        // files and text dragged onto the canvas: the files are read before
+        // the program hears of the drop (a page sees their names, not paths)
+        let dragAt = null;
+        const takes = (e) => [...(e.dataTransfer?.types ?? [])].some((t) => t === "Files" || t === "text/plain" || t === "text/uri-list");
+        const over = (e) => {
+            if (!takes(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            const at = where(e);
+            if (!dragAt || dragAt[0] !== at[0] || dragAt[1] !== at[1]) push(DRAG_OVER, ...at);
+            dragAt = at;
+        };
+        on(c, "dragenter", over);
+        on(c, "dragover", over);
+        on(c, "dragleave", (e) => {
+            if (!dragAt || c.contains(e.relatedTarget)) return;
+            dragAt = null;
+            push(DRAG_LEFT);
+        });
+        on(c, "drop", (e) => {
+            if (!takes(e)) return;
+            e.preventDefault();
+            const at = where(e);
+            dragAt = null;
+            const files = [...(e.dataTransfer.files ?? [])];
+            const text = files.length ? "" : e.dataTransfer.getData("text/plain") || e.dataTransfer.getData("text/uri-list");
+            this.readFiles(files, text).then((got) => {
+                w.files = got;
+                push(DROP, ...at);
+            });
+        });
         on(c, "pointerdown", (e) => {
             (w.textOn ? w.input : c).focus({ preventScroll: true });
             const [x, y] = where(e);

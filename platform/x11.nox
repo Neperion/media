@@ -14,6 +14,7 @@ keymap := import("keymap.nox");
 xcursor := import("xcursor.nox");
 ibus := import("ibus.nox");
 sndwatch := import("sndwatch.nox");
+portal := import("portal.nox");
 
 export {
     Window,
@@ -251,6 +252,19 @@ Atoms := struct {
     targets: u32,
     incr: u32,
     paste: u32,                     // the property a paste comes in
+    xdnd_aware: u32,                // drag and drop (XDND, version 5)
+    xdnd_enter: u32,
+    xdnd_position: u32,
+    xdnd_status: u32,
+    xdnd_leave: u32,
+    xdnd_drop: u32,
+    xdnd_finished: u32,
+    xdnd_selection: u32,
+    xdnd_type_list: u32,
+    xdnd_action_copy: u32,
+    uri_list: u32,                  // text/uri-list
+    text_utf8: u32,                 // text/plain;charset=utf-8
+    text_plain: u32,
 };
 
 Window := struct {
@@ -299,6 +313,12 @@ Window := struct {
     pads: pads.Pads = .{ },
     evdev: evdev.Evdev = .{ },
     hid: hid.Hid = .{ },
+    drag_source: u32 = 0,           // the window dragging over ours (XDND), 0: none
+    drag_type: u32 = 0,             // what we'll ask it for (0: nothing we take)
+    drag_at: [2]f32 = [0.0, 0.0],
+    portal: portal.Portal = .{ },   // the desktop portal: dialogs, links
+    awaiting: u32 = 0,              // the selection a conversion waits for (CLIPBOARD, XdndSelection)
+    file_list: types.FileList = .{ },   // the last drop (Window.files)
 };
 
 intern := proc(conn: *mut Connection, name: *str) -> u32 {
@@ -357,6 +377,19 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
             .targets = intern(conn, "TARGETS"&),
             .incr = intern(conn, "INCR"&),
             .paste = intern(conn, "NOX_MEDIA_PASTE"&),
+            .xdnd_aware = intern(conn, "XdndAware"&),
+            .xdnd_enter = intern(conn, "XdndEnter"&),
+            .xdnd_position = intern(conn, "XdndPosition"&),
+            .xdnd_status = intern(conn, "XdndStatus"&),
+            .xdnd_leave = intern(conn, "XdndLeave"&),
+            .xdnd_drop = intern(conn, "XdndDrop"&),
+            .xdnd_finished = intern(conn, "XdndFinished"&),
+            .xdnd_selection = intern(conn, "XdndSelection"&),
+            .xdnd_type_list = intern(conn, "XdndTypeList"&),
+            .xdnd_action_copy = intern(conn, "XdndActionCopy"&),
+            .uri_list = intern(conn, "text/uri-list"&),
+            .text_utf8 = intern(conn, "text/plain;charset=utf-8"&),
+            .text_plain = intern(conn, "text/plain"&),
         },
         .area = [width, height],
         .min_keycode = setup*.min_keycode,
@@ -369,6 +402,8 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     delete := this.atoms.delete_window;
     _ = xcb_change_property(conn, 0, id, this.atoms.protocols, ATOM_ATOM, 32, 1, ([*]u8).from(delete&));
     _ = xcb_change_property(conn, 0, id, ATOM_WM_CLASS, ATOM_STRING, 8, 8, "nox\x00Nox\x00"&.ptr);
+    xdnd_version := [5];
+    _ = xcb_change_property(conn, 0, id, this.atoms.xdnd_aware, ATOM_ATOM, 32, 1, ([*]u8).from(xdnd_version[&]));
     this.min_size = options.min_size;
     this.max_size = options.max_size;
     this.placed = options.position != null;
@@ -413,6 +448,8 @@ Window.close := proc(this: *mut Self) {
     this*.hid mut&.close_all();
     this*.ime.bus mut&.close();
     this*.sound_watch mut&.close();
+    this*.file_list mut&.drop(std.heap.allocator);
+    this*.portal mut&.close();
     _ = xcb_destroy_window(this*.conn, this*.id);
     xcb_disconnect(this*.conn);
     this* = undefined;
@@ -1254,9 +1291,15 @@ Window.next_raw := proc(this: *mut Self, wait: bool) -> ?*mut GenericEvent {
         if xcb_connection_has_error(this*.conn) != 0 {
             return null;
         }
-        fds: [1 + 1 + evdev.MAX_DEVICES + 2]evdev.PollFd = undefined;
+        fds: [1 + 1 + evdev.MAX_DEVICES + 3]evdev.PollFd = undefined;
         fds[0] = .{ .fd = xcb_get_file_descriptor(this*.conn), .events = evdev.POLLIN, .revents = 0 };
-        count := this*.evdev&.fds(fds mut&[0..fds.len - 2], 1);
+        count := this*.evdev&.fds(fds mut&[0..fds.len - 3], 1);
+        dialog := this*.portal&.fd();
+        if dialog >= 0 {
+            fds[count] = .{ .fd = c.int.from(dialog), .events = evdev.POLLIN, .revents = 0 };
+            count += 1;
+        }
+        dialog_at := count - 1;
         cards := this*.sound_watch.fd;
         if cards >= 0 {
             fds[count] = .{ .fd = cards, .events = evdev.POLLIN, .revents = 0 };
@@ -1273,6 +1316,9 @@ Window.next_raw := proc(this: *mut Self, wait: bool) -> ?*mut GenericEvent {
         this*.evdev mut&.update(this*.pads mut&, this*.hid mut&);
         if this*.pads.queued > 0 {
             return null;            // gamepad events: gather ends with them
+        }
+        if dialog >= 0 and fds[dialog_at].revents != 0 {
+            return null;            // the file dialog answered
         }
         if bus >= 0 and fds[count - 1].revents != 0 {
             return null;            // the input method spoke: so does gather
@@ -1301,6 +1347,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
     this.pump_ime();
     _ = this*.sound_watch mut&.start();
     if this*.sound_watch mut&.changed() { this.later(.sound_devices) }
+    if this*.portal mut&.answer(this*.file_list mut&)? => got: { this.later(.{ .chosen = got }) }
     while n < events.len {
         if this*.releasing {
             // the keys held when the focus went: up, before anything else
@@ -1535,7 +1582,7 @@ Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
         if e.kind == this*.atoms.protocols and e.data[0] == this*.atoms.delete_window {
             return .quit;
         }
-        return null;
+        return this.xdnd(e);
     }
     if kind == MAPPING_NOTIFY {
         this.load_keymap();
@@ -1604,13 +1651,24 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
     if this*.copied? => text: {
         return a.dupe_str(text).ok orelse return .out_of_memory;
     }
-    _ = xcb_convert_selection(this*.conn, this*.id, this*.atoms.clipboard, this*.atoms.utf8_string, this*.atoms.paste, 0);
+    bytes := try this.receive(a, this*.atoms.clipboard, this*.atoms.utf8_string, 0);
+    if bytes? => b: {
+        return types.clipboard_text(a, b)? orelse return .out_of_memory;
+    }
+    return null;
+};
+
+// Asks the owner of `selection` for it as `target` and waits for it (a
+// second at most): its bytes, allocated with `a`; null if it gave none.
+Window.receive := proc(this: *mut Self, a: std.mem.Allocator, selection: u32, target: u32, time: u32) -> Result(MediaError, ?*mut []u8) {
+    _ = xcb_convert_selection(this*.conn, this*.id, selection, target, this*.atoms.paste, time);
     _ = xcb_flush(this*.conn);
+    this*.awaiting = selection;
     e := this.await_event(SELECTION_NOTIFY, 1000)? orelse return null;
     notify := (*SelectionNotify).from(e)*;
     free(([*mut]u8).from(e));
     if notify.property == 0 {
-        return null;                        // nothing there as text
+        return null;                        // not there as `target`
     }
     first := this.take_property()? orelse return null;
     defer free(([*mut]u8).from(first));
@@ -1618,9 +1676,9 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
         value := xcb_get_property_value(first)[0..usize.from(first*.value_len)];
         copy := a.alloc(u8, value.len).ok orelse return .out_of_memory;
         std.mem.copy(copy, value);
-        return types.clipboard_text(a, copy)? orelse return .out_of_memory;
+        return copy;
     }
-    // a large text: in pieces, each when its property changes (INCR)
+    // a large one: in pieces, each when its property changes (INCR)
     out := std.List(u8){ };
     while true {
         _ = this.await_event(PROPERTY_NOTIFY, 1000)? orelse break;
@@ -1632,7 +1690,7 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
         if done {
             // (exactly its length, for whoever frees it)
             switch out mut&.to_owned_slice(a) {
-                .ok => bytes: do { return types.clipboard_text(a, bytes)? orelse return .out_of_memory }
+                .ok => bytes: do { return bytes }
                 .err do {
                     out mut&.drop(a);
                     return .out_of_memory;
@@ -1649,6 +1707,105 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
     }
     out mut&.drop(a);
     return null;
+};
+
+// ---- drag and drop (XDND: the other program's window sends messages,
+// and the dropped data comes as its XdndSelection)
+
+Window.xdnd := proc(this: *mut Self, e: ClientMessage) -> ?Event {
+    k := this*.atoms;
+    if e.kind == k.xdnd_enter {
+        this*.drag_source = e.data[0];
+        this*.drag_type = 0;
+        offered: [64]u32 = undefined;
+        n: usize = 0;
+        if e.data[1] & 1 != 0 {
+            // more than three types: listed on the source window
+            cookie := xcb_get_property(this*.conn, 0, e.data[0], k.xdnd_type_list, ATOM_ATOM, 0, 64);
+            if xcb_get_property_reply(this*.conn, cookie, null)? => reply: {
+                count := std.math.min(usize.from(reply*.value_len), offered.len);
+                words := ([*]u32).from(xcb_get_property_value(reply));
+                for i: in 0..count { offered[i] = words[i]* }
+                n = count;
+                free(([*mut]u8).from(reply));
+            }
+        } else {
+            for i: in 2..5 {
+                if e.data[i] != 0 {
+                    offered[n] = e.data[i];
+                    n += 1;
+                }
+            }
+        }
+        // files first, then text
+        for want: in [k.uri_list, k.text_utf8, k.utf8_string, k.text_plain] {
+            for t: in offered&[0..n] {
+                if t* == want and this*.drag_type == 0 { this*.drag_type = want }
+            }
+        }
+        return null;
+    }
+    if e.data[0] != this*.drag_source or this*.drag_source == 0 {
+        return null;
+    }
+    if e.kind == k.xdnd_position {
+        // the pointer, on the screen
+        x := f32.from(i16.truncate(e.data[2] >> 16)) - f32.from(this*.at[0]);
+        y := f32.from(i16.truncate(e.data[2] & 0xffff)) - f32.from(this*.at[1]);
+        this*.drag_at = [x, y];
+        taken := this*.drag_type != 0;
+        // accepted, and more positions wanted (the whole window, no rectangle)
+        this.xdnd_send(this*.drag_source, k.xdnd_status, [this*.id, 3 if taken else 2, 0, 0, k.xdnd_action_copy if taken else 0]);
+        return Event{ .drag_over = this*.drag_at } if taken else null;
+    }
+    if e.kind == k.xdnd_leave {
+        this*.drag_source = 0;
+        return .drag_left if this*.drag_type != 0 else null;
+    }
+    if e.kind == k.xdnd_drop {
+        source := this*.drag_source;
+        kind := this*.drag_type;
+        this*.drag_source = 0;
+        got := false;
+        if kind != 0 {
+            a := std.heap.allocator;
+            switch this.receive(a, k.xdnd_selection, kind, e.data[2]) {
+                .ok => bytes: do {
+                    if bytes? => b: {
+                        this*.file_list mut&.clear();
+                        got = this*.file_list mut&.add_uri_list(a, b) if kind == k.uri_list else this*.file_list mut&.add_text(a, b);
+                        a.free(b);
+                    }
+                }
+                .err do { }
+            }
+        }
+        this.xdnd_send(source, k.xdnd_finished, [this*.id, 1 if got else 0, k.xdnd_action_copy if got else 0, 0, 0]);
+        if !got {
+            return .drag_left if kind != 0 else null;
+        }
+        return Event{ .drop = this*.drag_at };
+    }
+    return null;
+};
+
+// A message to the window dragging over ours.
+Window.xdnd_send := proc(this: *mut Self, to: u32, kind: u32, data: [5]u32) {
+    message := ClientMessage{ .response_type = CLIENT_MESSAGE, .format = 32, .sequence = 0, .window = to, .kind = kind, .data = data };
+    _ = xcb_send_event(this*.conn, 0, to, 0, ([*]u8).from(message&));
+    _ = xcb_flush(this*.conn);
+};
+
+// What was dropped last.
+Window.files := proc(this: *mut Self) -> types.Files {
+    return this*.file_list mut&.files(std.heap.allocator);
+};
+
+// The bytes of the `i`th file dropped (or chosen), allocated with `a`.
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    files := this.files();
+    if i >= files.paths.len { return .{ .file = "no such file"& } }
+    return std.fs.read_file(std.Stream.blocking(), a, files.paths[i]*).ok orelse return .{ .file = "can't read the file"& };
 };
 
 // Reads the paste property and deletes it (which asks for the next piece
@@ -1681,7 +1838,7 @@ Window.await_event := proc(this: *mut Self, kind: u8, ms: u32) -> ?*mut GenericE
 // kept for `poll`, or dropped.
 Window.sort := proc(this: *mut Self, raw: *mut GenericEvent, kind: u8) -> bool {
     k := raw*.response_type & 0x7f;
-    if k == kind and kind == SELECTION_NOTIFY and (*SelectionNotify).from(raw)*.selection == this*.atoms.clipboard {
+    if k == kind and kind == SELECTION_NOTIFY and (*SelectionNotify).from(raw)*.selection == this*.awaiting {
         return true;
     }
     if k == kind and kind == PROPERTY_NOTIFY {
@@ -1730,4 +1887,101 @@ Window.answer := proc(this: *mut Self, e: SelectionRequest) {
     notify := SelectionNotify{ .response_type = SELECTION_NOTIFY, .pad0 = 0, .sequence = 0, .time = e.time, .requestor = e.requestor, .selection = e.selection, .target = e.target, .property = property if done else 0, .pad1 = [0].repeat(8) };
     _ = xcb_send_event(this*.conn, 0, e.requestor, 0, ([*]u8).from(notify&));
     _ = xcb_flush(this*.conn);
+};
+
+// ---- file dialogs and links
+
+// "x11:<the window's id in hex>": the portal puts its dialog over it.
+Window.parent_name := proc(this: *Self, out: *mut [16]u8) -> *[]u8 {
+    digits := "0123456789abcdef"&;
+    std.mem.copy(out[0..4], "x11:"&);
+    n: usize = 4;
+    started := false;
+    for i: in 0..8 {
+        d := (this*.id >> u32.truncate((7 - i) * 4)) & 15;
+        if d != 0 or started or i == 7 {
+            started = true;
+            out[n]* = digits[usize.from(d)]*;
+            n += 1;
+        }
+    }
+    return out[0..n];
+};
+
+// Shows the desktop's open (or save) dialog; a `.chosen` event says when
+// it closed, and `files()` has what was chosen. Through the desktop portal
+// the program keeps running meanwhile; with no portal, zenity or kdialog
+// shows it and the program waits.
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    if this*.portal.waiting { return .{ .file = "a file dialog is already open"& } }
+    name: [16]u8 = undefined;
+    if this*.portal mut&.open(this.parent_name(name mut&), dialog) {
+        return .ok;
+    }
+    a := std.heap.allocator;
+    args := std.List(*[]u8){ };
+    defer args mut&.drop(a);
+    owned := std.List(*mut str){ };
+    defer {
+        for s: in owned.elems { a.free(s*) }
+        owned mut&.drop(a);
+    }
+    portal.zenity_args(a, dialog, args mut&, owned mut&);
+    if !this.run_dialog(args.elems) {
+        // KDE's: kdialog --getopenfilename . "*.png *.jpg|Images"
+        args mut&.clear();
+        _ = args mut&.append(a, "kdialog"&);
+        _ = args mut&.append(a, ("--getexistingdirectory"& if dialog.folder else "--getsavefilename"& if dialog.save else "--getopenfilename"&));
+        _ = args mut&.append(a, (dialog.name if dialog.save and dialog.name.len > 0 else "."&));
+        if dialog.multiple and !dialog.save and !dialog.folder {
+            _ = args mut&.append(a, "--multiple"&);
+            _ = args mut&.append(a, "--separate-output"&);
+        }
+        if !this.run_dialog(args.elems) {
+            return .{ .file = "no file dialog here: no desktop portal, zenity or kdialog"& };
+        }
+    }
+    return .ok;
+};
+
+// Runs a dialog program; its output's lines are the paths. False when it
+// couldn't run.
+Window.run_dialog := proc(this: *mut Self, args: *[]*[]u8) -> bool {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    found := std.process.find_program(s, a, args[0]*).ok orelse return false;
+    if found? => path: { a.free(path) } else { return false }
+    result := std.process.run(s, a, args, .{ }).ok orelse return false;
+    defer result mut&.drop(a);
+    this*.file_list mut&.clear();
+    got := false;
+    if result.term == .exited and result.term.exited == 0 {
+        at: usize = 0;
+        out := result.stdout;
+        while at < out.len {
+            end := at;
+            while end < out.len and out[end]* != '\n' { end += 1 }
+            if end > at and this*.file_list mut&.add_path(a, out[at..end]) { got = true }
+            at = end + 1;
+        }
+    }
+    this.later(.{ .chosen = got });
+    return true;
+};
+
+// Opens `url` (https://, mailto:, file:...) with the program the desktop
+// opens it with: the browser for a web page. Through the desktop portal,
+// else xdg-open.
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    name: [16]u8 = undefined;
+    if this*.portal mut&.open_uri(this.parent_name(name mut&), url) { return .ok }
+    a := std.heap.allocator;
+    // (in the background: xdg-open may wait for the browser to close)
+    args := ["sh"&, "-c"&, "xdg-open \"$1\" >/dev/null 2>&1 &"&, "sh"&, url];
+    result := std.process.run(std.Stream.blocking(), a, args&[..], .{ }).ok orelse return .{ .window = "can't run xdg-open"& };
+    ok := result.term == .exited and result.term.exited == 0;
+    copy := result;
+    copy mut&.drop(a);
+    if !ok { return .{ .window = "can't open the link"& } }
+    return .ok;
 };

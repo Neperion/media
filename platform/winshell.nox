@@ -1,0 +1,438 @@
+// The Windows shell's parts of a window: files and text dragged onto it
+// (an OLE drop target, so the drag is seen as it moves; WM_DROPFILES when
+// OLE can't start), the open and save dialogs (IFileOpenDialog,
+// IFileSaveDialog) and opening links (ShellExecuteW).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Target,
+    start_drops,
+    stop_drops,
+    add_hdrop,
+    add_hdrop_at,
+    choose,
+    open_link,
+}
+
+Object := [*mut]u8;
+Handle := [*mut]u8;
+Event := types.Event;
+FileList := types.FileList;
+
+Guid := struct.ordered { a: u32, b: u16, c: u16, d: [8]u8 };
+Point := struct.ordered { x: i32, y: i32 };
+
+IID_IUnknown := Guid{ .a = 0x00000000, .b = 0x0000, .c = 0x0000, .d = [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+IID_IDropTarget := Guid{ .a = 0x00000122, .b = 0x0000, .c = 0x0000, .d = [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+CLSID_FileOpenDialog := Guid{ .a = 0xdc1c5a9c, .b = 0xe88a, .c = 0x4dde, .d = [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7] };
+IID_IFileOpenDialog := Guid{ .a = 0xd57c7288, .b = 0xd4ad, .c = 0x4768, .d = [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60] };
+CLSID_FileSaveDialog := Guid{ .a = 0xc0b4e2f3, .b = 0xba21, .c = 0x4773, .d = [0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b] };
+IID_IFileSaveDialog := Guid{ .a = 0x84bccd23, .b = 0x5fde, .c = 0x4cdb, .d = [0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab] };
+
+// FORMATETC and STGMEDIUM, on 64-bit Windows.
+FormatEtc := struct.ordered { format: u16, pad0: u16, pad1: u32, device: ?[*mut]u8, aspect: u32, index: i32, tymed: u32, pad2: u32 };
+StgMedium := struct.ordered { tymed: u32, pad0: u32, handle: ?Handle, release: ?Object };
+FilterSpec := struct.ordered { name: [*]u16, spec: [*]u16 };
+
+extern "ole32" OleInitialize: proc.callconv(.winapi)(reserved: ?[*mut]u8) -> i32;
+extern "ole32" RegisterDragDrop: proc.callconv(.winapi)(hwnd: Handle, target: *mut Target) -> i32;
+extern "ole32" RevokeDragDrop: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "ole32" ReleaseStgMedium: proc.callconv(.winapi)(medium: *mut StgMedium);
+extern "ole32" CoCreateInstance: proc.callconv(.winapi)(clsid: *Guid, outer: ?Object, context: u32, iid: *Guid, out: *mut ?Object) -> i32;
+extern "ole32" CoTaskMemFree: proc.callconv(.winapi)(p: ?[*mut]u8);
+extern "shell32" DragQueryFileW: proc.callconv(.winapi)(drop: Handle, index: u32, out: ?[*mut]u16, cap: u32) -> u32;
+extern "shell32" DragQueryPoint: proc.callconv(.winapi)(drop: Handle, point: *mut Point) -> i32;
+extern "shell32" DragFinish: proc.callconv(.winapi)(drop: Handle);
+extern "shell32" DragAcceptFiles: proc.callconv(.winapi)(hwnd: Handle, accept: i32);
+extern "shell32" ShellExecuteW: proc.callconv(.winapi)(hwnd: ?Handle, verb: [*]u16, file: [*]u16, params: ?[*]u16, dir: ?[*]u16, show: i32) -> isize;
+extern "kernel32" GlobalLock: proc.callconv(.winapi)(memory: Handle) -> ?[*mut]u8;
+extern "kernel32" GlobalUnlock: proc.callconv(.winapi)(memory: Handle) -> i32;
+extern "kernel32" MultiByteToWideChar: proc.callconv(.winapi)(page: u32, flags: u32, text: [*]u8, len: i32, wide: [*mut]u16, cap: i32) -> i32;
+extern "user32" ScreenToClient: proc.callconv(.winapi)(hwnd: Handle, point: *mut Point) -> i32;
+
+CF_UNICODETEXT: u16 = 13;
+CF_HDROP: u16 = 15;
+TYMED_HGLOBAL: u32 = 1;
+DROPEFFECT_COPY: u32 = 1;
+E_NOINTERFACE: u32 = 0x80004002;
+CLSCTX_INPROC_SERVER: u32 = 1;
+SIGDN_FILESYSPATH: u32 = 0x80058000;
+
+// ---- dropping
+
+// IDropTarget's table: IUnknown's three, then DragEnter, DragOver,
+// DragLeave, Drop. (A POINTL comes by value: 8 bytes, one register.)
+Table := struct.ordered {
+    query: *proc.callconv(.winapi)(this: *mut Target, iid: *Guid, out: *mut ?*mut Target) -> u32,
+    add_ref: *proc.callconv(.winapi)(this: *mut Target) -> u32,
+    release: *proc.callconv(.winapi)(this: *mut Target) -> u32,
+    enter: *proc.callconv(.winapi)(this: *mut Target, data: Object, keys: u32, point: u64, effect: *mut u32) -> u32,
+    over: *proc.callconv(.winapi)(this: *mut Target, keys: u32, point: u64, effect: *mut u32) -> u32,
+    leave: *proc.callconv(.winapi)(this: *mut Target) -> u32,
+    drop: *proc.callconv(.winapi)(this: *mut Target, data: Object, keys: u32, point: u64, effect: *mut u32) -> u32,
+};
+
+// The window's drop target: what OLE calls while something is dragged
+// over the window. The events it makes wait in `events` for the window
+// to take them (`take`).
+Target := struct.ordered {
+    table: *Table,
+    hwnd: Handle,
+    files: *mut FileList,
+    refs: u32 = 1,
+    takes: bool = false,            // what is dragged is something it takes
+    at: [2]f32 = [0.0, 0.0],
+    events: [16]Event = undefined,
+    count: usize = 0,
+};
+
+static TABLE: Table = .{
+    .query = target_query&,
+    .add_ref = target_add_ref&,
+    .release = target_release&,
+    .enter = target_enter&,
+    .over = target_over&,
+    .leave = target_leave&,
+    .drop = target_drop&,
+};
+
+same_guid := proc(a: *Guid, b: *Guid) -> bool {
+    return a*.a == b*.a and a*.b == b*.b and a*.c == b*.c and a*.d == b*.d;
+};
+
+target_query := proc.callconv(.winapi)(this: *mut Target, iid: *Guid, out: *mut ?*mut Target) -> u32 {
+    if same_guid(iid, IID_IUnknown&) or same_guid(iid, IID_IDropTarget&) {
+        out* = this;
+        this*.refs += 1;
+        return 0;
+    }
+    out* = null;
+    return E_NOINTERFACE;
+};
+
+target_add_ref := proc.callconv(.winapi)(this: *mut Target) -> u32 {
+    this*.refs += 1;
+    return this*.refs;
+};
+
+// (The window owns the target: the last release doesn't free it.)
+target_release := proc.callconv(.winapi)(this: *mut Target) -> u32 {
+    if this*.refs > 0 { this*.refs -= 1 }
+    return this*.refs;
+};
+
+Target.push := proc(this: *mut Self, e: Event) {
+    if this*.count < this*.events.len {
+        this*.events[this*.count] = e;
+        this*.count += 1;
+    }
+};
+
+// The point (on the screen) in the window's drawable area.
+Target.place := proc(this: *mut Self, point: u64) -> [2]f32 {
+    p := Point{ .x = i32.truncate(point & 0xffff_ffff), .y = i32.truncate(point >> 32) };
+    _ = ScreenToClient(this*.hwnd, p mut&);
+    return [f32.from(p.x), f32.from(p.y)];
+};
+
+format := proc(kind: u16) -> FormatEtc {
+    return .{ .format = kind, .pad0 = 0, .pad1 = 0, .device = null, .aspect = 1, .index = -1, .tymed = TYMED_HGLOBAL, .pad2 = 0 };
+};
+
+// Whether the dragged data can be had as `kind` (IDataObject::QueryGetData).
+offers := proc(data: Object, kind: u16) -> bool {
+    f := format(kind);
+    query := (*proc.callconv(.C)(this: Object, f: *FormatEtc) -> u32).from(method(data, 5));
+    return query*(data, f&) == 0;
+};
+
+method := proc(obj: Object, index: usize) -> usize {
+    table := (*[*]usize).from(obj)*;
+    return table[index]*;
+};
+
+target_enter := proc.callconv(.winapi)(this: *mut Target, data: Object, keys: u32, point: u64, effect: *mut u32) -> u32 {
+    _ = keys;
+    this*.takes = offers(data, CF_HDROP) or offers(data, CF_UNICODETEXT);
+    if !this*.takes {
+        effect* = 0;
+        return 0;
+    }
+    effect* = DROPEFFECT_COPY;
+    this*.at = this.place(point);
+    this.push(.{ .drag_over = this*.at });
+    return 0;
+};
+
+target_over := proc.callconv(.winapi)(this: *mut Target, keys: u32, point: u64, effect: *mut u32) -> u32 {
+    _ = keys;
+    if !this*.takes {
+        effect* = 0;
+        return 0;
+    }
+    effect* = DROPEFFECT_COPY;
+    at := this.place(point);
+    // (OLE calls this every few moments, moved or not)
+    if at[0] != this*.at[0] or at[1] != this*.at[1] {
+        this*.at = at;
+        this.push(.{ .drag_over = at });
+    }
+    return 0;
+};
+
+target_leave := proc.callconv(.winapi)(this: *mut Target) -> u32 {
+    if this*.takes { this.push(.drag_left) }
+    this*.takes = false;
+    return 0;
+};
+
+target_drop := proc.callconv(.winapi)(this: *mut Target, data: Object, keys: u32, point: u64, effect: *mut u32) -> u32 {
+    _ = keys;
+    if !this*.takes {
+        effect* = 0;
+        return 0;
+    }
+    this*.takes = false;
+    this*.at = this.place(point);
+    a := std.heap.allocator;
+    this*.files.clear();
+    got := false;
+    get := (*proc.callconv(.C)(this: Object, f: *FormatEtc, medium: *mut StgMedium) -> u32).from(method(data, 3));
+    for kind: in [CF_HDROP, CF_UNICODETEXT] {
+        f := format(kind);
+        medium := StgMedium{ .tymed = 0, .pad0 = 0, .handle = null, .release = null };
+        if got or get*(data, f&, medium mut&) != 0 { continue }
+        if medium.handle? => h: {
+            if kind == CF_HDROP {
+                got = add_hdrop(this*.files, a, h);
+            } else if GlobalLock(h)? => locked: {
+                wide := ([*]u16).from(locked);
+                n: usize = 0;
+                while wide[n]* != 0 { n += 1 }
+                got = add_wide(this*.files, a, wide[0..n], true);
+                _ = GlobalUnlock(h);
+            }
+        }
+        ReleaseStgMedium(medium mut&);
+    }
+    effect* = DROPEFFECT_COPY if got else 0;
+    this.push(Event{ .drop = this*.at } if got else .drag_left);
+    return 0;
+};
+
+// Starts taking drops on `hwnd`: the target, or null when OLE can't start
+// on this thread (it was started for threads together: COM's
+// multithreaded way, by the sound code first): then only dropped files,
+// through WM_DROPFILES.
+start_drops := proc(hwnd: Handle, files: *mut FileList) -> ?*mut Target {
+    ole := OleInitialize(null);
+    if ole >= 0 {
+        if std.heap.allocator.create(Target).ok => t: {
+            t* = .{ .table = TABLE&, .hwnd = hwnd, .files = files };
+            if RegisterDragDrop(hwnd, t) == 0 {
+                return t;
+            }
+            std.heap.allocator.destroy(t);
+        }
+    }
+    DragAcceptFiles(hwnd, 1);
+    return null;
+};
+
+stop_drops := proc(hwnd: Handle, target: ?*mut Target) {
+    if target? => t: {
+        _ = RevokeDragDrop(hwnd);
+        std.heap.allocator.destroy(t);
+    }
+};
+
+// Takes the events a drag made.
+Target.take := proc(this: *mut Self, out: *mut []Event) -> usize {
+    n := std.math.min(this*.count, out.len);
+    for i: in 0..n { out[i]* = this*.events[i] }
+    this*.count = 0;
+    return n;
+};
+
+// The files of an HDROP (a drop's, or WM_DROPFILES's), as UTF-8 paths.
+add_hdrop := proc(files: *mut FileList, a: std.mem.Allocator, drop: Handle) -> bool {
+    count := DragQueryFileW(drop, 0xffff_ffff, null, 0);
+    any := false;
+    for i: in 0..count {
+        len := DragQueryFileW(drop, i, null, 0);
+        wide := a.alloc(u16, usize.from(len) + 1).ok orelse return any;
+        defer a.free(wide);
+        got := DragQueryFileW(drop, i, wide.ptr, len + 1);
+        if got > 0 and add_wide(files, a, wide[0..usize.from(got)], false) {
+            any = true;
+        }
+    }
+    return any;
+};
+
+// WM_DROPFILES's drop: its files, and where (null when none could be
+// read). The drop is finished (freed).
+add_hdrop_at := proc(files: *mut FileList, drop: Handle) -> ?[2]f32 {
+    files.clear();
+    got := add_hdrop(files, std.heap.allocator, drop);
+    p := Point{ .x = 0, .y = 0 };
+    _ = DragQueryPoint(drop, p mut&);
+    DragFinish(drop);
+    return [f32.from(p.x), f32.from(p.y)] if got else null;
+};
+
+// UTF-16 to UTF-8 (half pairs become U+FFFD), as a path or as text.
+add_wide := proc(files: *mut FileList, a: std.mem.Allocator, wide: *[]u16, text: bool) -> bool {
+    out := std.List(u8){ };
+    defer out mut&.drop(a);
+    k: usize = 0;
+    while k < wide.len {
+        cp := u32.from(wide[k]*);
+        k += 1;
+        if cp >= 0xd800 and cp < 0xdc00 and k < wide.len and wide[k]* >= 0xdc00 and wide[k]* < 0xe000 {
+            cp = 0x1_0000 + ((cp - 0xd800) << 10) + (u32.from(wide[k]*) - 0xdc00);
+            k += 1;
+        } else if cp >= 0xd800 and cp < 0xe000 {
+            cp = std.unicode.replacement;
+        }
+        if text and cp == 13 and k < wide.len and wide[k]* == 10 {
+            continue;                           // CR LF: just LF
+        }
+        bytes: [4]u8 = undefined;
+        len := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
+        if !out mut&.extend(a, bytes&[0..len]).ok { return false }
+    }
+    if text { return files.add_text(a, out.elems) }
+    return files.add_path(a, out.elems);
+};
+
+// ---- the open and save dialogs
+
+// UTF-16 with its 0, allocated with `a`.
+to_wide := proc(a: std.mem.Allocator, text: *[]u8) -> ?*mut []u16 {
+    out := a.alloc(u16, text.len + 1).ok orelse return null;
+    n: i32 = 0;
+    if text.len > 0 {
+        n = MultiByteToWideChar(65001, 0, text.ptr, i32.truncate(text.len), out.ptr, i32.truncate(text.len));
+    }
+    out[usize.from(std.math.max(n, 0))]* = 0;
+    return out;
+};
+
+// Shows the dialog (modal: it returns when it closes) and puts what was
+// chosen in `files`: false when nothing was (cancelled).
+choose := proc(owner: Handle, dialog: types.FileDialog, files: *mut FileList) -> bool {
+    a := std.heap.allocator;
+    files.clear();
+    d_: ?Object = null;
+    clsid := CLSID_FileSaveDialog& if dialog.save else CLSID_FileOpenDialog&;
+    iid := IID_IFileSaveDialog& if dialog.save else IID_IFileOpenDialog&;
+    if CoCreateInstance(clsid, null, CLSCTX_INPROC_SERVER, iid, d_ mut&) < 0 { return false }
+    d := d_? orelse return false;
+    defer release(d);
+    // the filters: "Images" "*.png;*.jpg", then the next
+    names: [16]?*mut []u16 = [null].repeat(16);
+    specs: [16]?*mut []u16 = [null].repeat(16);
+    list: [16]FilterSpec = undefined;
+    n: usize = 0;
+    for f: in dialog.filters {
+        if n == list.len { break }
+        names[n] = to_wide(a, f*.name);
+        specs[n] = to_wide(a, f*.patterns);
+        if names[n]? => name: and specs[n]? => spec: {
+            list[n] = .{ .name = name.ptr, .spec = spec.ptr };
+            n += 1;
+        }
+    }
+    defer {
+        for w: in [names&[..], specs&[..]] {
+            for x: in w { if x*? => y: { a.free(y) } }
+        }
+    }
+    if n > 0 {
+        set_types := (*proc.callconv(.C)(this: Object, count: u32, specs: [*]FilterSpec) -> i32).from(method(d, 4));
+        _ = set_types*(d, u32.truncate(n), list&[0..].ptr);
+    }
+    get_options := (*proc.callconv(.C)(this: Object, out: *mut u32) -> i32).from(method(d, 10));
+    set_options := (*proc.callconv(.C)(this: Object, options: u32) -> i32).from(method(d, 9));
+    options: u32 = 0;
+    _ = get_options*(d, options mut&);
+    options |= 0x40;                                                // only files with paths
+    if dialog.multiple and !dialog.save { options |= 0x200 }        // more than one
+    if dialog.folder and !dialog.save { options |= 0x20 }           // a folder
+    if dialog.save { options |= 0x2 }                               // ask before replacing a file
+    _ = set_options*(d, options);
+    if dialog.title.len > 0 {
+        if to_wide(a, dialog.title)? => t: {
+            set_title := (*proc.callconv(.C)(this: Object, title: [*]u16) -> i32).from(method(d, 17));
+            _ = set_title*(d, t.ptr);
+            a.free(t);
+        }
+    }
+    if dialog.name.len > 0 {
+        if to_wide(a, dialog.name)? => name: {
+            set_name := (*proc.callconv(.C)(this: Object, name: [*]u16) -> i32).from(method(d, 15));
+            _ = set_name*(d, name.ptr);
+            a.free(name);
+        }
+    }
+    show := (*proc.callconv(.C)(this: Object, owner: ?Handle) -> i32).from(method(d, 3));
+    if show*(d, owner) < 0 { return false }                         // cancelled (or failed)
+    if dialog.save or !dialog.multiple {
+        item_: ?Object = null;
+        get_result := (*proc.callconv(.C)(this: Object, out: *mut ?Object) -> i32).from(method(d, 20));
+        if get_result*(d, item_ mut&) < 0 { return false }
+        item := item_? orelse return false;
+        defer release(item);
+        return add_item(files, a, item);
+    }
+    items_: ?Object = null;
+    get_results := (*proc.callconv(.C)(this: Object, out: *mut ?Object) -> i32).from(method(d, 27));
+    if get_results*(d, items_ mut&) < 0 { return false }
+    items := items_? orelse return false;
+    defer release(items);
+    count: u32 = 0;
+    get_count := (*proc.callconv(.C)(this: Object, out: *mut u32) -> i32).from(method(items, 7));
+    get_item := (*proc.callconv(.C)(this: Object, index: u32, out: *mut ?Object) -> i32).from(method(items, 8));
+    _ = get_count*(items, count mut&);
+    any := false;
+    for i: in 0..count {
+        it_: ?Object = null;
+        if get_item*(items, i, it_ mut&) < 0 { continue }
+        if it_? => it: {
+            if add_item(files, a, it) { any = true }
+            release(it);
+        }
+    }
+    return any;
+};
+
+// A shell item's path (IShellItem::GetDisplayName, SIGDN_FILESYSPATH).
+add_item := proc(files: *mut FileList, a: std.mem.Allocator, item: Object) -> bool {
+    name_: ?[*mut]u16 = null;
+    get_name := (*proc.callconv(.C)(this: Object, kind: u32, out: *mut ?[*mut]u16) -> i32).from(method(item, 5));
+    if get_name*(item, SIGDN_FILESYSPATH, name_ mut&) < 0 { return false }
+    name := name_? orelse return false;
+    defer CoTaskMemFree(([*mut]u8).from(name));
+    n: usize = 0;
+    while name[n]* != 0 { n += 1 }
+    return add_wide(files, a, name[0..n], false);
+};
+
+release := proc(o: Object) {
+    f := (*proc.callconv(.C)(this: Object) -> u32).from(method(o, 2));
+    _ = f*(o);
+};
+
+// ---- links
+
+// Opens `url` with the program the system opens such links with.
+open_link := proc(url: *[]u8) -> bool {
+    a := std.heap.allocator;
+    wide := to_wide(a, url)? orelse return false;
+    defer a.free(wide);
+    verb := [u16.from('o'), u16.from('p'), u16.from('e'), u16.from('n'), 0];
+    return ShellExecuteW(null, verb&[0..].ptr, wide.ptr, null, null, 1) > 32;
+};

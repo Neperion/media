@@ -221,6 +221,65 @@ blend := proc.inline(p: *mut u32, c: Color, coverage: f32) {
     p* = r << 16 | g << 8 | b;
 };
 
+// A picture (`rgba`: `iw` x `ih` pixels, 4 bytes each, not premultiplied)
+// over (x, y, w, h) in units: each pixel drawn is the average of the
+// picture's pixels under it (a few samples), over a checkerboard where it
+// is see-through.
+Canvas.picture := proc(this: *Self, x: f32, y: f32, w: f32, h: f32, rgba: *[]u8, iw: u32, ih: u32) {
+    if iw == 0 or ih == 0 or w <= 0.0 or h <= 0.0 or rgba.len < usize.from(iw) * usize.from(ih) * 4 { return }
+    a := this.area(x, y, x + w, y + h, 0.0);
+    px0 := this.pixel_x(x);
+    py0 := this.pixel_y(y);
+    sx := f32.from(iw) / (w * this*.k);         // picture pixels a canvas pixel
+    sy := f32.from(ih) / (h * this*.k);
+    n := u32.from(clampf(f32.from(math.ceil(f64.from(sx))), 1.0, 4.0));
+    m := u32.from(clampf(f32.from(math.ceil(f64.from(sy))), 1.0, 4.0));
+    stride := usize.from(this*.width);
+    for py: in a.y0..a.y1 {
+        for px: in a.x0..a.x1 {
+            r: u32 = 0;
+            g: u32 = 0;
+            b: u32 = 0;
+            al: u32 = 0;
+            for j: in 0..m {
+                fy := (f32.from(py) + (f32.from(j) + 0.5) / f32.from(m) - py0) * sy;
+                iy := u32.from(clampf(fy, 0.0, f32.from(ih - 1)));
+                for i: in 0..n {
+                    fx := (f32.from(px) + (f32.from(i) + 0.5) / f32.from(n) - px0) * sx;
+                    ix := u32.from(clampf(fx, 0.0, f32.from(iw - 1)));
+                    at := (usize.from(iy) * usize.from(iw) + usize.from(ix)) * 4;
+                    k := u32.from(rgba[at + 3]*);
+                    r += u32.from(rgba[at]*) * k;
+                    g += u32.from(rgba[at + 1]*) * k;
+                    b += u32.from(rgba[at + 2]*) * k;
+                    al += k;
+                }
+            }
+            count := n * m;
+            dst := this*.pixels[usize.from(py) * stride + usize.from(px)];
+            // the checkerboard under see-through parts
+            check: u32 = 0x2a2f3b if ((px >> 3) ^ (py >> 3)) & 1 == 0 else 0x222631;
+            cover := al / count;                        // 0 to 255
+            if al > 0 {
+                r /= al;
+                g /= al;
+                b /= al;
+            }
+            k := 255 - cover;
+            cr := (r * cover + (check >> 16 & 0xff) * k + 127) / 255;
+            cg := (g * cover + (check >> 8 & 0xff) * k + 127) / 255;
+            cb := (b * cover + (check & 0xff) * k + 127) / 255;
+            dst* = cr << 16 | cg << 8 | cb;
+        }
+    }
+};
+
+clampf := proc(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v;
+};
+
 // The whole canvas (its clip): `top` at y0 fading to `bottom` at y1 (units).
 Canvas.wash := proc(this: *Self, y0: f32, y1: f32, top: Color, bottom: Color) {
     c := this*.clip;

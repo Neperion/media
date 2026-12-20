@@ -25,7 +25,7 @@ await context.addInitScript((padId) => {
     navigator.getGamepads = () => window.fakePads;
 }, padId);
 let failed = 0;
-for (const name of ["gamepad", "keyboard", "mouse", "sound", "window"]) {
+for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files"]) {
     const page = await context.newPage();
     const logs = [];
 
@@ -86,6 +86,32 @@ for (const name of ["gamepad", "keyboard", "mouse", "sound", "window"]) {
         await page.waitForTimeout(800);
         await page.keyboard.down("KeyA"); await page.keyboard.down("KeyD"); await page.keyboard.down("KeyG");
         await page.waitForTimeout(500);
+    }
+    if (name === "files") {
+        // a file chosen with "Open files…" (Playwright answers the chooser),
+        // then two files dropped on the canvas: a picture and some text
+        const box = await canvas.boundingBox();
+        const [chooser] = await Promise.all([
+            page.waitForEvent("filechooser", { timeout: 3000 }).catch(() => null),
+            page.mouse.click(box.x + 75, box.y + 108),
+        ]);
+        if (!chooser) logs.push("FAIL no file chooser");
+        else await chooser.setFiles({ name: "chosen.txt", mimeType: "text/plain", buffer: Buffer.from("Chosen in the page.\n") });
+        await page.waitForTimeout(400);
+        const gif = [...(await import("node:fs")).readFileSync(new URL("../../tests/images/anim.gif", import.meta.url))];
+        await page.evaluate(async ([gif, x, y]) => {
+            const c = document.querySelector("canvas");
+            const dt = new DataTransfer();
+            dt.items.add(new File([new Uint8Array(gif)], "anim.gif", { type: "image/gif" }));
+            dt.items.add(new File(["Hello from a drop.\n"], "note.txt", { type: "text/plain" }));
+            const fire = (type) => c.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dt }));
+            fire("dragenter"); fire("dragover");
+            await new Promise((r) => setTimeout(r, 200));
+            fire("drop");
+        }, [gif, box.x + 600, box.y + 400]);
+        await page.waitForTimeout(700);
+        const got = await page.evaluate(() => window.noxMedia.windows[1]?.files?.names?.join(",") ?? "");
+        if (got !== "anim.gif,note.txt") logs.push("FAIL dropped files: " + got);
     }
     if (name === "window") {
         await page.setViewportSize({ width: 1100, height: 720 });

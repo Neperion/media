@@ -41,6 +41,10 @@ export {
     names_device,
     MediaError,
     clipboard_text,
+    Files,
+    FileList,
+    FileDialog,
+    FileFilter,
 }
 
 // A key, by where it is on the keyboard, not by what it types: `.w` is the
@@ -472,6 +476,10 @@ Event := union {
     restored:,              // back from minimized or maximized
     pointer_inside: bool,   // the pointer came over the window (true) or left it (false)
     sound_devices:,         // speakers or microphones came or went: media.sound_devices() again
+    drag_over: [2]f32,      // files or text are dragged over the window, at this point (pixels)
+    drag_left:,             // dragged away again without dropping
+    drop: [2]f32,           // files or text dropped at this point: Window.files()
+    chosen: bool,           // the file dialog closed: Window.files() has the files chosen (false: none, cancelled)
 };
 
 // A screen (a monitor), as `Window.screens` lists them.
@@ -601,6 +609,7 @@ MediaError := union {
     no_display: *str,       // no window system to talk to
     window: *str,
     sound: *str,            // no sound device, or it refused the format
+    file: *str,             // a file couldn't be read, or a dialog couldn't open
     out_of_memory:,
 };
 
@@ -609,6 +618,7 @@ MediaError.describe := proc(self: Self) -> *str {
         .no_display => why: do { return why }
         .window => why: do { return why }
         .sound => why: do { return why }
+        .file => why: do { return why }
         .out_of_memory do { return "out of memory"& }
     }
 };
@@ -623,4 +633,135 @@ clipboard_text := proc(a: Allocator, bytes: *mut []u8) -> ?*mut str {
     copy := f"{bytes#s}".allocate(a);
     a.free(bytes);
     return copy.ok;
+};
+
+// What was dropped on a window or chosen in a file dialog: `Window.files()`,
+// until the next drop or dialog. `paths` on the desktop: each file's full
+// path, as the system names files (bytes: not always UTF-8); in a page,
+// each file's name (a page sees no paths): read one with
+// `Window.read_file(i, a)` there and everywhere. `text`: what was dropped
+// when it was text (or links) rather than files.
+Files := struct {
+    paths: *[]*[]u8,
+    text: *str,
+};
+
+// What `Window.choose_file` asks.
+FileDialog := struct {
+    title: *str = ""&,                  // empty: the system's
+    save: bool = false,                 // asks where to save (a name it may not have yet), not which to open
+    multiple: bool = false,             // more than one may be chosen (opening)
+    folder: bool = false,               // a folder rather than a file (opening; desktop only)
+    name: *str = ""&,                   // saving: the name offered
+    filters: *[]FileFilter = std.mem.empty(FileFilter),   // none: any file
+};
+
+// Files a dialog shows: `.{ .name = "Images", .patterns = "*.png;*.jpg" }`
+// (patterns split by `;`).
+FileFilter := struct {
+    name: *str,
+    patterns: *str,
+};
+
+// The paths behind `Files`, gathered by a backend.
+FileList := struct {
+    bytes: std.List(u8) = .{ },
+    ends: std.List(usize) = .{ },       // where each path ends in `bytes`
+    paths: std.List(*[]u8) = .{ },
+    text: std.List(u8) = .{ },
+};
+
+FileList.clear := proc(this: *mut Self) {
+    this*.bytes mut&.clear();
+    this*.ends mut&.clear();
+    this*.paths mut&.clear();
+    this*.text mut&.clear();
+};
+
+FileList.add_path := proc(this: *mut Self, a: Allocator, path: *[]u8) -> bool {
+    if !this*.bytes mut&.extend(a, path).ok { return false }
+    return this*.ends mut&.append(a, this*.bytes.elems.len).ok;
+};
+
+// Adds text (bytes that aren't UTF-8 become U+FFFD).
+FileList.add_text := proc(this: *mut Self, a: Allocator, text: *[]u8) -> bool {
+    if (*str).parse(text).ok => t: {
+        return this*.text mut&.extend(a, t).ok;
+    }
+    lossy := f"{text#s}".allocate(a).ok orelse return false;
+    defer a.free(lossy);
+    return this*.text mut&.extend(a, lossy).ok;
+};
+
+// Adds a `text/uri-list` (what X and browsers drag): each `file://` URI
+// is a path, the other links become lines of text.
+FileList.add_uri_list := proc(this: *mut Self, a: Allocator, list: *[]u8) -> bool {
+    start: usize = 0;
+    while start < list.len {
+        end := start;
+        while end < list.len and list[end]* != '\n' { end += 1 }
+        line := list[start..end];
+        start = end + 1;
+        if line.len > 0 and line[line.len - 1]* == '\r' { line = line[0..line.len - 1] }
+        if line.len == 0 or line[0]* == '#' { continue }
+        if path_of_uri(line)? => rest: {
+            before := this*.bytes.elems.len;
+            i: usize = 0;
+            while i < rest.len {
+                b := rest[i]*;
+                if b == '%' and i + 2 < rest.len and hex(rest[i + 1]*)? => hi: and hex(rest[i + 2]*)? => lo: {
+                    b = hi * 16 + lo;
+                    i += 2;
+                }
+                if !this*.bytes mut&.append(a, b).ok { return false }
+                i += 1;
+            }
+            if this*.bytes.elems.len == before { continue }
+            if !this*.ends mut&.append(a, this*.bytes.elems.len).ok { return false }
+        } else {
+            if this*.text.elems.len > 0 and !this.add_text(a, "\n"&) { return false }
+            if !this.add_text(a, line) { return false }
+        }
+    }
+    return true;
+};
+
+// `file:///home/x` or `file://localhost/home/x`: `/home/x` (still
+// %-encoded); null for other URIs.
+path_of_uri := proc(uri: *[]u8) -> ?*[]u8 {
+    if uri.len < 8 or !uri[0..7].eq("file://"&) { return null }
+    rest := uri[7..];
+    slash: usize = 0;
+    while slash < rest.len and rest[slash]* != '/' { slash += 1 }
+    host := rest[0..slash];
+    if host.len > 0 and !host.eq("localhost"&) { return null }
+    if slash == rest.len { return null }
+    return rest[slash..];
+};
+
+hex := proc(b: u8) -> ?u8 {
+    if b >= '0' and b <= '9' { return b - '0' }
+    if b >= 'a' and b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' and b <= 'F' { return b - 'A' + 10 }
+    return null;
+};
+
+// Makes `paths` from what was added (after the last add).
+FileList.files := proc(this: *mut Self, a: Allocator) -> Files {
+    this*.paths mut&.clear();
+    from: usize = 0;
+    for end: in this*.ends.elems {
+        if !this*.paths mut&.append(a, this*.bytes.elems[from..end*]).ok { break }
+        from = end*;
+    }
+    text := (*str).parse(this*.text.elems).ok orelse ""&;
+    return .{ .paths = this*.paths.elems, .text = text };
+};
+
+FileList.drop := proc(this: *mut Self, a: Allocator) {
+    this*.bytes mut&.drop(a);
+    this*.ends mut&.drop(a);
+    this*.paths mut&.drop(a);
+    this*.text mut&.drop(a);
+    this* = .{ };
 };

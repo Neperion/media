@@ -57,4 +57,54 @@ for name, pic in [("photo", photo), ("alpha", alpha), ("small", small)]:
         p.save(path)
         back = Image.open(path).convert("RGBA")
         open(path + ".rgba", "wb").write(back.tobytes())
+# JPEG (Pillow's libjpeg reads them for the expected pixels: other
+# decoders round a little differently, so image_test allows 3 levels)
+from PIL import ImageOps
+import shutil
+def save_jpeg(name, pic, **kw):
+    path = os.path.join(here, name + ".jpg")
+    pic.save(path, **kw)
+    back = ImageOps.exif_transpose(Image.open(path)).convert("RGBA")
+    open(path + ".rgba", "wb").write(back.tobytes())
+    return path
+save_jpeg("photo_420", photo, quality=85, subsampling=2)
+save_jpeg("photo_422", photo, quality=80, subsampling=1)
+save_jpeg("photo_444_progressive", photo, quality=92, subsampling=0, progressive=True)
+save_jpeg("photo_420_progressive", photo, quality=75, subsampling=2, progressive=True)
+save_jpeg("gray", gray, quality=88)
+save_jpeg("cmyk", photo.convert("CMYK"), quality=90)
+exif = Image.Exif()
+exif[0x0112] = 6
+save_jpeg("rotated", photo, quality=90, exif=exif.tobytes())
+if shutil.which("jpegtran"):
+    # restart markers (libjpeg-turbo's jpegtran)
+    for name, args in [("restarts", ["-restart", "1"]), ("restarts_progressive", ["-restart", "2B", "-progressive"])]:
+        path = os.path.join(here, name + ".jpg")
+        with open(path, "wb") as out:
+            subprocess.run(["jpegtran", *args, os.path.join(here, "photo_420.jpg")], stdout=out, check=True)
+        open(path + ".rgba", "wb").write(Image.open(path).convert("RGBA").tobytes())
+# GIF: a still one, interlaced, with a see-through colour; an animation
+# (frames over a smaller area, each disposal), every frame's pixels in turn
+from PIL import ImageDraw, ImageSequence
+def clear(f):
+    # see-through pixels are (0, 0, 0, 0) in media.image, whatever colour
+    # the palette gives them
+    b = bytearray(f.convert("RGBA").tobytes())
+    for i in range(0, len(b), 4):
+        if b[i + 3] == 0:
+            b[i:i + 3] = b"\0\0\0"
+    return bytes(b)
+def save_gif_rgba(path):
+    frames = [clear(f) for f in ImageSequence.Iterator(Image.open(path))]
+    open(path + ".rgba", "wb").write(b"".join(frames))
+still = alpha.convert("P", palette=Image.ADAPTIVE, colors=32)
+still.save(os.path.join(here, "still.gif"), interlace=True, transparency=5)
+save_gif_rgba(os.path.join(here, "still.gif"))
+frames = []
+for i in range(4):
+    f = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(f).rectangle([i * 12, i * 6, i * 12 + 20, i * 6 + 14], fill=(255, 60 * i, 30, 255))
+    frames.append(f)
+frames[0].save(os.path.join(here, "anim.gif"), save_all=True, append_images=frames[1:], duration=[50, 80, 120, 200], loop=2, disposal=[1, 2, 3, 0])
+save_gif_rgba(os.path.join(here, "anim.gif"))
 print("written to", here)
