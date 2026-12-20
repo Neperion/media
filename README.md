@@ -22,7 +22,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 |---|---|---|
 | `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
-| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS) and bidi order | works |
+| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
 `media.text`; a program that wants only one of them imports its file
@@ -791,8 +791,11 @@ want := text.font_for(0x4E2D);                 // .cjk: which kind of font a cha
 
 Shaping turns text into the glyphs a font draws it with, by the font's
 own rules (OpenType GSUB and GPOS): ligatures, Arabic letters joined,
-marks placed on their letters, kerning, emoji sequences (families, flags,
-skin tones, keycaps). Mixed directions go through Unicode's bidirectional
+marks placed on their letters, cursive joins, kerning, emoji sequences
+(families, flags, skin tones, keycaps), and the Indic scripts' syllables
+(Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada,
+Malayalam: conjuncts, reph, vowel signs drawn before their letter or in
+two parts, dotted circles on broken syllables). Mixed directions go through Unicode's bidirectional
 algorithm first, as runs in the order they are drawn:
 
 ```nox
@@ -808,10 +811,15 @@ for run: in runs.elems {
 
 `tests/shape_test.nox` checks the glyphs, clusters, advances and offsets
 against HarfBuzz's for Arabic (Persian and Urdu too), Hebrew with points,
-Latin, Greek and Cyrillic with marks, and emoji sequences, and the order
-of 500 mixed lines against python-bidi's. Not yet: Indic reordering
-(Devanagari's vowel signs before their letter, reph), cursive attachment,
-explicit embeddings and isolates (taken as neutrals), variable fonts.
+Latin, Greek and Cyrillic with marks, emoji sequences and the nine Indic
+scripts (also with only the old Indic tables, and in a font with no rules
+for them), and the order of 500 mixed lines against python-bidi's.
+Checked by hand as well: random Indic syllables in Noto Sans, Serif and
+Bold and in FreeSans and FreeSerif give HarfBuzz's glyphs exactly. Not
+yet: the scripts HarfBuzz gives its Universal Shaping Engine (Sinhala,
+Tibetan, Javanese and others) or its Khmer, Myanmar and Thai shapers,
+placing marks when a font has no rules for them, explicit embeddings and
+isolates (taken as neutrals), variable fonts.
 
 Drawing is exact-area anti-aliasing (font-rs's method), with no hinting.
 
@@ -882,7 +890,7 @@ headless Chrome and keeps a picture of it.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`).
-- `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`).
+- `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
 - `examples/clipboard.nox`: copy and paste from the command line.

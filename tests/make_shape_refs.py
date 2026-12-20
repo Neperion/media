@@ -16,7 +16,15 @@ from bidi import get_display
 
 NOTO = "/usr/share/fonts/truetype/noto/"
 SETS = [("arabic", NOTO + "NotoNaskhArabic-Regular.ttf", "ttf"), ("hebrew", NOTO + "NotoSansHebrew-Regular.ttf", "ttf"),
-        ("latin", NOTO + "NotoSans-Regular.ttf", "ttf"), ("emoji", NOTO + "NotoColorEmoji.ttf", "ttf")]
+        ("latin", NOTO + "NotoSans-Regular.ttf", "ttf"), ("emoji", NOTO + "NotoColorEmoji.ttf", "ttf"),
+        # Indic: hand-picked words, then random syllables (some broken, which get dotted circles)
+        ("devanagari", NOTO + "NotoSansDevanagari-Regular.ttf", "ttf"), ("bengali", NOTO + "NotoSerifBengali-Regular.ttf", "ttf"),
+        ("gurmukhi", NOTO + "NotoSerifGurmukhi-Regular.ttf", "ttf"), ("gujarati", NOTO + "NotoSansGujarati-Regular.ttf", "ttf"),
+        ("oriya", NOTO + "NotoSansOriya-Regular.ttf", "ttf"), ("tamil", NOTO + "NotoSansTamil-Regular.ttf", "ttf"),
+        ("telugu", NOTO + "NotoSansTelugu-Regular.ttf", "ttf"), ("kannada", NOTO + "NotoSansKannada-Regular.ttf", "ttf"),
+        ("malayalam", NOTO + "NotoSansMalayalam-Regular.ttf", "ttf"),
+        # the old Indic tables ('deva' alone: its 'dev2' taken out), and a font with no rules for the script
+        ("devanagari-old", NOTO + "NotoSansDevanagari-Regular.ttf", "ttf"), ("indic-none", NOTO + "NotoSans-Regular.ttf", "ttf")]
 
 for name, path, ext in SETS:
     lines = open(f"tests/shapes/{name}.txt", encoding="utf-8").read().split("\n")[:-1]
@@ -24,6 +32,7 @@ for name, path, ext in SETS:
     o = subset.Options(); o.layout_features = ["*"]; o.name_IDs = ["*"]; o.notdef_outline = True
     o.drop_tables = [t for t in o.drop_tables if t not in ("CBDT", "CBLC")]
     o.retain_gids = False
+    if name not in ("arabic", "hebrew", "latin", "emoji"): o.hinting = False     # (no hints: smaller files)
     s = subset.Subsetter(o); s.populate(text="".join(lines) + " "); s.subset(f)
     if "CBDT" in f:
         # the emoji's pictures aren't needed to shape: empty outlines take their place (a small file)
@@ -37,6 +46,10 @@ for name, path, ext in SETS:
                   "maxStorage", "maxFunctionDefs", "maxInstructionDefs", "maxStackElements", "maxSizeOfInstructions",
                   "maxComponentElements", "maxComponentDepth"): setattr(m, k, 0)
         m.maxZones = 1
+    if name == "devanagari-old":
+        for t in ("GSUB", "GPOS"):
+            sl = f[t].table.ScriptList
+            sl.ScriptRecord = [r for r in sl.ScriptRecord if r.ScriptTag != "dev2"]; sl.ScriptCount = len(sl.ScriptRecord)
     out = f"tests/shapes/{name}.{ext}"
     f.save(out)
     font = hb.Font(hb.Face(hb.Blob.from_file_path(out)))

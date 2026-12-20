@@ -74,16 +74,19 @@ for c in range(0x110000):
                 break
 mirrors = sorted(set(mirrors))
 
-# canonical compositions of two (a, b -> c), and decompositions (c -> a, b)
+# canonical compositions of two (a, b -> c), and decompositions (c -> a, b;
+# b 0 for the ones that are another character)
 comps = []
+singles = []
 for c in range(0x110000):
     if 0xD800 <= c <= 0xDFFF: continue
     d = unicodedata.decomposition(chr(c))
     if not d or d.startswith("<"): continue
     parts = [int(x, 16) for x in d.split()]
     if len(parts) == 2: comps.append((c, parts[0], parts[1]))
+    if len(parts) == 1: singles.append((c, parts[0], 0))
 composable = sorted((a, b, c) for c, a, b in comps if unicodedata.normalize("NFC", chr(a) + chr(b)) == chr(c))
-decomps = sorted(comps)
+decomps = sorted(comps + singles)
 
 # combining classes as HarfBuzz orders marks by (its "modified" classes:
 # Hebrew and Arabic points, Telugu, Thai, Lao, Tibetan signs)
@@ -95,6 +98,7 @@ for c in range(0x110000):
     if 0xD800 <= c <= 0xDFFF: continue
     k = unicodedata.combining(chr(c))
     k = MODIFIED.get(k, k)
+    if unicodedata.category(chr(c)).startswith("M"): k |= 0x100
     if k == 0: continue
     if ccc and ccc[-1][2] == k and ccc[-1][1] == c - 1: ccc[-1][1] = c
     else: ccc.append([c, c, k])
@@ -121,11 +125,12 @@ out.append("// canonical pairs that compose: first, second, the two as one (by f
 out.append(f"COMPOSE: [{len(composable)}][3]u32 = [")
 for a, b, c in composable: out.append(f"    [0x{a:04X}, 0x{b:04X}, 0x{c:04X}],")
 out.append("];"); out.append("")
-out.append("// combining classes other than 0, as HarfBuzz orders marks by: first, last, class")
+out.append("// marks and combining classes other than 0, as HarfBuzz orders marks by:")
+out.append("// first, last, class | 0x100 for marks")
 out.append(f"COMBINING: [{len(ccc)}][3]u32 = [")
-for a, b, k in ccc: out.append(f"    [0x{a:04X}, 0x{b:04X}, {k}],")
+for a, b, k in ccc: out.append(f"    [0x{a:04X}, 0x{b:04X}, 0x{k:03X}],")
 out.append("];"); out.append("")
-out.append("// characters made of two: the character, then the two (by the character)")
+out.append("// characters made of two: the character, then the two (by the character; second 0: one)")
 out.append(f"DECOMPOSE: [{len(decomps)}][3]u32 = [")
 for c, a, b in decomps: out.append(f"    [0x{c:04X}, 0x{a:04X}, 0x{b:04X}],")
 out.append("];")

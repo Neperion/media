@@ -8,8 +8,10 @@
 // Arabic (Naskh: joined forms, lam-alef, marks on letters and ligatures,
 // Persian and Urdu letters, a non-joiner), Hebrew with points, Latin,
 // Greek and Cyrillic with composed and decomposed marks, emoji sequences
-// (families, flags, skin tones, keycaps). Each line of bidi.ref must be
-// drawn in python-bidi's order.
+// (families, flags, skin tones, keycaps), and the nine Indic scripts
+// (conjuncts, reph, split and left vowel signs, broken syllables, joiners;
+// Devanagari also with only the old 'deva' tables, and in a font with no
+// rules for it). Each line of bidi.ref must be drawn in python-bidi's order.
 std := import("std.nox");
 using std.prelude;
 text := import("../text.nox");
@@ -94,7 +96,9 @@ display := proc(a: Allocator, line: *[]u8, runs: *[]text.BidiRun, out: *mut List
 main := proc() -> Result(Error) {
     a := std.heap.allocator;
     s := std.Stream.blocking();
-    for name: in ["arabic"&, "hebrew"&, "latin"&, "emoji"&] { try shape_set(a, s, name) }
+    sets := ["arabic"&, "hebrew"&, "latin"&, "emoji"&, "devanagari"&, "bengali"&, "gurmukhi"&, "gujarati"&, "oriya"&,
+        "tamil"&, "telugu"&, "kannada"&, "malayalam"&, "devanagari-old"&, "indic-none"&];
+    for name: in sets { try shape_set(a, s, name) }
 
     refs := try std.fs.read_file(s, a, "tests/shapes/bidi.ref"&);
     defer a.free(refs);

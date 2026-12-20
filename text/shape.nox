@@ -1,11 +1,17 @@
 // Shaping: text into the glyphs a font draws it with, and where they go.
 // The font's own rules do the work (OpenType GSUB and GPOS): ligatures,
 // contextual forms, Arabic letters joined (initial, medial, final and
-// isolated forms), marks placed on their letters, kerning, emoji built of
-// several characters (families, flags, skin tones) when the font has them.
+// isolated forms), marks placed on their letters, cursive joins, kerning,
+// emoji built of several characters (families, flags, skin tones) when the
+// font has them. Characters come apart and together first as HarfBuzz
+// takes them (to what the font has glyphs for).
 // Right-to-left text comes out in the order it is drawn, mirrored brackets
-// included. Indic scripts get the font's rules but not Unicode's
-// reordering yet.
+// included. Indic scripts (Devanagari, Bengali, Gurmukhi, Gujarati,
+// Oriya, Tamil, Telugu, Kannada, Malayalam) are taken in syllables and
+// reordered as Microsoft's specifications and HarfBuzz have them: vowel
+// signs written before their consonant, reph, half and below-base forms,
+// dotted circles where a sign has nothing to sit on. What HarfBuzz does
+// is the measure: tests/shape_test.nox checks against it.
 //
 //     glyphs: List(text.Shaped) = .{ };
 //     try text.shape(a, font&, "سلام"&, .{ .rtl = true }, glyphs mut&);
@@ -15,6 +21,7 @@ using std.prelude;
 types := import("types.nox");
 truetype := import("truetype.nox");
 tables := import("tables.nox");
+indic_tables := import("indic_tables.nox");
 
 TextError := types.TextError;
 Font := truetype.Font;
@@ -69,7 +76,19 @@ G := struct {
     base: i32 = -1,             // a mark: the glyph it sits on (an index), with the anchors' difference
     dx: f32 = 0.0,
     dy: f32 = 0.0,
+    chain: i32 = -1,            // joined by cursive anchors: the glyph it lines up with (an index)
+    settled: bool = false,
+    flags: u32 = 0,             // SUBSTITUTED, LIGATED, MULTIPLIED
+    cat: u32 = 0,               // Indic: its category and position in the syllable
+    pos: u32 = 14,
+    syllable: u32 = 0,          // Indic: its syllable's number << 4 | kind
+    tmp: u32 = 0,
 };
+
+SUBSTITUTED: u32 = 1;
+LIGATED: u32 = 2;
+MULTIPLIED: u32 = 4;
+PASSABLE: u32 = 8;              // a combining grapheme joiner that blocks no reordering: rules pass over it
 
 GLOBAL: u32 = 1;
 ISOL: u32 = 2;
@@ -81,7 +100,7 @@ tag := proc(s: *str) -> u32 {
     return u32.from(s[0]*) << 24 | u32.from(s[1]*) << 16 | u32.from(s[2]*) << 8 | u32.from(s[3]*);
 };
 
-Want := struct { name: *str, mask: u32 };
+Want := struct { name: *str, mask: u32, whole: bool = false };    // whole: (Indic) reaching past syllables
 
 SUBSTITUTIONS := [
     Want{ .name = "ccmp"&, .mask = GLOBAL }, Want{ .name = "locl"&, .mask = GLOBAL },
@@ -117,16 +136,38 @@ Shaper := struct {
     mark_sets: usize = 0,
     next_lig: u32 = 1,
     depth: u32 = 0,
+    budget: usize = 4096,       // nested lookups left to apply (a damaged font's rules can call each other without end)
+    per_syllable: bool = false, // Indic: rules don't reach past a syllable
+    indic: bool = false,
+    rtl: bool = false,
+    mask: u32 = 0,              // the lookup's: the glyphs it takes in must have it too
 };
 
-LookupRef := struct { index: u32, mask: u32 };
+LookupRef := struct { index: u32, mask: u32, whole: bool = true };
 
 // Shapes `text` (one direction, one script) with `font`; appends the
 // glyphs to `out`.
 shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out: *mut List(Shaped)) -> Result(TextError) {
-    s := Shaper{ .a = a, .b = font*.data, .font = font, .glyphs = .{ } };
+    s := Shaper{ .a = a, .b = font*.data, .font = font, .glyphs = .{ }, .rtl = options.rtl };
     defer s.glyphs mut&.drop(a);
     b := font*.data;
+    script := options.script;
+    if script == 0 { script = script_of(text) }
+    s.budget = 4096 + text.len * 64;
+    config := indic_config(script);
+    if config != null {
+        // (a font with no rules for the script, only defaults, is shaped as
+        // any other script, as HarfBuzz does)
+        if find_table(b, font*.dir, "GSUB"&)? => gsub: {
+            (at:, _) = gsub;
+            scripts := offset(b, at, at + 4);
+            if scripts != 0 {
+                (chosen:, _) = chosen_script(b, scripts, script);
+                if chosen == tag("DFLT"&) or chosen == tag("latn"&) { config = null }
+            }
+        }
+    }
+    s.indic = config != null;
     // the characters, their glyphs
     // a cluster: a grapheme (a letter and its marks, an emoji sequence)
     i: usize = 0;
@@ -134,7 +175,10 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
     cluster_end: usize = 0;
     while i < text.len {
         (code:, n:) = next_char(text, i);
-        if i >= cluster_end or code == 0x200c {     // (a non-joiner starts its own, as HarfBuzz has it)
+        // (a non-joiner starts its own, as HarfBuzz has it; so does each
+        // consonant of an Indic conjunct)
+        conjunct := code >= 0x0900 and code <= 0x0d7f and bit(indic_props(code) & 0xff) & CONSONANTS & ~bit(ICM) != 0;
+        if i >= cluster_end or code == 0x200c or conjunct {
             cluster = i;
             cluster_end = std.unicode.grapheme_end(text, i);
         }
@@ -149,6 +193,7 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
         if s.glyphs mut&.append(a, .{ .glyph = font.glyph_index(c), .cluster = u32.truncate(u64.from(cluster)), .code = code }) == .err { return .out_of_memory }
         i += n;
     }
+    if s.indic { try s mut&.look_alikes() }
     try s mut&.normalize();
     if find_table(b, font*.dir, "GDEF"&)? => gdef: {
         (at:, _) = gdef;
@@ -157,12 +202,12 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
         if u32_at(b, at) >= 0x00010002 { s.mark_sets = offset(b, at, at + 12) }
     }
     s mut&.classify();
-    script := options.script;
-    if script == 0 { script = script_of(text) }
     if script == tag("arab"&) or script == tag("syrc"&) { s mut&.join() }
 
     // substitutions
-    if find_table(b, font*.dir, "GSUB"&)? => gsub: {
+    if config? => c: {
+        try s mut&.shape_indic(c, script, options);
+    } else if find_table(b, font*.dir, "GSUB"&)? => gsub: {
         (at:, _) = gsub;
         refs: List(LookupRef) = .{ };
         defer refs mut&.drop(a);
@@ -175,7 +220,8 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
     }
     // positions
     for g: in s.glyphs.elems {
-        g*.advance = 0.0 if g*.class == 3 and s.class_def != 0 else font.advance(g*.glyph);
+        // (marks take no room, but in Indic scripts: their own advances)
+        g*.advance = 0.0 if g*.class == 3 and s.class_def != 0 and !s.indic else font.advance(g*.glyph);
     }
     kerned := false;
     if find_table(b, font*.dir, "GPOS"&)? => gpos: {
@@ -232,12 +278,7 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
         pen += g*.advance;
     }
     if pens.len < n { return .out_of_memory }
-    for g: in s.glyphs.elems, k: usize in 0.. {
-        if g*.base < 0 or usize.from(g*.base) >= k { continue }
-        base := s.glyphs.elems[usize.from(g*.base)];
-        g*.x = pens[usize.from(g*.base)]* + base*.x + g*.dx - pens[k]*;
-        g*.y = base*.y + g*.dy;
-    }
+    for k: in 0..n { s mut&.settle(k, pens, 0) }
     // out, in the order drawn
     start := out*.elems.len;
     for g: in s.glyphs.elems {
@@ -342,15 +383,22 @@ Shaper.collect := proc(this: *mut Self, table: usize, script: u32, language: u32
         rec := features + 2 + usize.from(index) * 6;
         name := u32_at(b, rec);
         mask: u32 = 0;
-        for w: in want { if tag(w*.name) == name { mask = w*.mask } }
+        whole := true;
+        for w: in want { if tag(w*.name) == name { mask = w*.mask; whole = w*.whole } }
         if k == count and mask == 0 { mask = GLOBAL }
         if mask == 0 { continue }
         feature := features + usize.from(u16_at(b, rec + 4));
         for j: in 0..usize.from(u16_at(b, feature + 2)) {
             lookup := u16_at(b, feature + 4 + j * 2);
             merged := false;
-            for r: in out*.elems { if r*.index == lookup { r*.mask |= mask; merged = true } }
-            if !merged { if out.append(this*.a, .{ .index = lookup, .mask = mask }) == .err { return .out_of_memory } }
+            for r: in out*.elems {
+                if r*.index == lookup {
+                    r*.mask |= mask;
+                    r*.whole = r*.whole and whole;
+                    merged = true;
+                }
+            }
+            if !merged { if out.append(this*.a, .{ .index = lookup, .mask = mask, .whole = whole }) == .err { return .out_of_memory } }
         }
     }
     return .ok;
@@ -359,19 +407,7 @@ Shaper.collect := proc(this: *mut Self, table: usize, script: u32, language: u32
 // The language system to use: the script's (else DFLT's, else latn's),
 // the language's in it (else the default).
 lang_sys := proc(b: *[]u8, scripts: usize, script: u32, language: u32) -> ?usize {
-    count := usize.from(u16_at(b, scripts));
-    found: usize = 0;
-    for name: in [script, script_v2(script), tag("DFLT"&), tag("latn"&)] {
-        if name == 0 { continue }
-        for k: in 0..count {
-            rec := scripts + 2 + k * 6;
-            if u32_at(b, rec) == name {
-                found = scripts + usize.from(u16_at(b, rec + 4));
-                break;
-            }
-        }
-        if found != 0 { break }
-    }
+    (_, found:) = chosen_script(b, scripts, script);
     if found == 0 { return null }
     if language != 0 {
         for k: in 0..usize.from(u16_at(b, found + 2)) {
@@ -380,6 +416,20 @@ lang_sys := proc(b: *[]u8, scripts: usize, script: u32, language: u32) -> ?usize
         }
     }
     return offset(b, found, found) if u16_at(b, found) != 0 else null;
+};
+
+// The script a table's features are taken from, as HarfBuzz picks it
+// (Indic: the newer tag first; then the defaults), and where it is (0: none).
+chosen_script := proc(b: *[]u8, scripts: usize, script: u32) -> (u32, usize) {
+    count := usize.from(u16_at(b, scripts));
+    for name: in [script_v2(script), script, tag("DFLT"&), tag("dflt"&), tag("latn"&)] {
+        if name == 0 { continue }
+        for k: in 0..count {
+            rec := scripts + 2 + k * 6;
+            if u32_at(b, rec) == name { return (name, scripts + usize.from(u16_at(b, rec + 4))) }
+        }
+    }
+    return (0, 0);
 };
 
 // Indic scripts' newer tags ('dev2' for 'deva').
@@ -392,6 +442,7 @@ script_v2 := proc(script: u32) -> u32 {
     if script == tag("mlym"&) { return tag("mlm2"&) }
     if script == tag("gujr"&) { return tag("gjr2"&) }
     if script == tag("guru"&) { return tag("gur2"&) }
+    if script == tag("orya"&) { return tag("ory2"&) }
     return 0;
 };
 
@@ -408,6 +459,7 @@ script_of := proc(text: *[]u8) -> u32 {
         if c >= 0x0980 and c <= 0x09ff { return tag("beng"&) }
         if c >= 0x0a00 and c <= 0x0a7f { return tag("guru"&) }
         if c >= 0x0a80 and c <= 0x0aff { return tag("gujr"&) }
+        if c >= 0x0b00 and c <= 0x0b7f { return tag("orya"&) }
         if c >= 0x0b80 and c <= 0x0bff { return tag("taml"&) }
         if c >= 0x0c00 and c <= 0x0c7f { return tag("telu"&) }
         if c >= 0x0c80 and c <= 0x0cff { return tag("knda"&) }
@@ -457,6 +509,8 @@ mirror_of := proc(code: u32) -> ?u32 {
 // A lookup over the whole text, on the glyphs its features are on.
 Shaper.apply_lookup := proc(this: *mut Self, index: u32, mask: u32) -> Result(TextError) {
     lookup := this.lookup_at(index)? orelse return .ok;
+    this*.mask = mask;
+    defer this*.mask = 0;
     i: usize = 0;
     while i < this*.glyphs.elems.len {
         g := this*.glyphs.elems[i];
@@ -500,7 +554,19 @@ Shaper.skips := proc(this: *Self, lookup: usize, g: G) -> bool {
 };
 
 // The next glyph after `i` the lookup doesn't pass over (or before it, `back`).
-Shaper.step := proc(this: *Self, lookup: usize, i: usize, back: bool) -> ?usize {
+// What a glyph is to be like to be taken in: anything (0), this glyph
+// (1), or what a rule says (2: its kth value).
+Fit := struct { how: u32 = 0, glyph: u32 = 0, m: Match = .{ .how = 0, .table = 0, .at = 0 }, k: usize = 0 };
+
+// The next glyph a lookup takes in going one way from `i`, as HarfBuzz
+// finds it: glyphs the lookup's flags pass over are passed over; joiners
+// and what else draws as nothing are passed over unless they fit (in
+// Indic features, which name joiners themselves, only around the glyphs
+// taken in); the glyphs taken in have the lookup's mask (and, Indic, are
+// in the same syllable).
+Shaper.seek := proc(this: *Self, lookup: usize, i: usize, back: bool, context: bool, fit: Fit) -> ?usize {
+    gs := this*.glyphs.elems;
+    syllable := gs[i]*.syllable;
     j := i;
     while true {
         if back {
@@ -508,9 +574,34 @@ Shaper.step := proc(this: *Self, lookup: usize, i: usize, back: bool) -> ?usize 
             j -= 1;
         } else {
             j += 1;
-            if j >= this*.glyphs.elems.len { return null }
+            if j >= gs.len { return null }
         }
-        if !this.skips(lookup, this*.glyphs.elems[j]*) { return j }
+        g := gs[j];
+        if this.skips(lookup, g*) { continue }
+        maybe := false;
+        if ignorable(g*.code) and g*.flags & SUBSTITUTED == 0 {
+            if !this*.gsub {
+                maybe = true;
+            } else {
+                c := g*.code;
+                hidden := c == 0x034f and g*.flags & PASSABLE == 0 or c >= 0x180b and c <= 0x180d or c == 0x180f or c >= 0xe0020 and c <= 0xe007f;
+                auto := !this*.per_syllable;
+                maybe = !hidden and (c != 0x200c or context and auto) and (c != 0x200d or context or auto);
+            }
+        }
+        // whether it fits: 0 no, 1 yes, 2 (nothing asked) yes unless it might be passed over
+        fits: u32 = 2;
+        if !context and this*.mask != 0 and g*.mask & this*.mask == 0 {
+            fits = 0;
+        } else if this*.per_syllable and this*.gsub and g*.syllable != syllable {
+            fits = 0;
+        } else if fit.how == 1 {
+            fits = 1 if g*.glyph == fit.glyph else 0;
+        } else if fit.how == 2 {
+            fits = 1 if this.matches(fit.m, fit.k, g*.glyph) else 0;
+        }
+        if fits == 1 or fits == 2 and !maybe { return j }
+        if !maybe { return null }
     }
     return null;
 };
@@ -552,6 +643,7 @@ Shaper.substitute := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i:
             g*.glyph = u16_at(b, sub + 6 + usize.from(cov) * 2);
         }
         this.set_class(g);
+        g*.flags |= SUBSTITUTED;
         return i + 1;
     }
     if t == 2 {
@@ -568,6 +660,9 @@ Shaper.substitute := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i:
             one := first;
             one.glyph = u16_at(b, seq + 2 + k * 2);
             this.set_class(one mut&);
+            one.flags |= SUBSTITUTED;
+            if n > 1 { one.flags = one.flags & ~LIGATED | MULTIPLIED }
+            if one.lig == 0 { one.part = u32.truncate(u64.from(k)) }     // (which one it is)
             if k == 0 {
                 this*.glyphs.elems[i]* = one;
             } else {
@@ -590,19 +685,22 @@ Shaper.substitute := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i:
             at[0] = i;
             ok := true;
             for p: in 1..parts {
-                got := this.step(lookup, at[p - 1], false);
+                got := this.seek(lookup, at[p - 1], false, false, .{ .how = 1, .glyph = u16_at(b, lig + 4 + (p - 1) * 2) });
                 if got == null { ok = false; break }
-                j := got?;
-                if this*.glyphs.elems[j]*.glyph != u16_at(b, lig + 4 + (p - 1) * 2) { ok = false; break }
-                at[p] = j;
+                at[p] = got?;
             }
             if !ok { continue }
+            // marks made one, or a base and its marks, keep the ligature
+            // they are in; anything else made one is a new one
+            all_marks := true;
+            for p: in 1..parts { if this*.glyphs.elems[at[p]]*.class != 3 { all_marks = false } }
+            new_lig := !(all_marks and (g*.class == 3 or g*.class == 1));
             g*.glyph = u16_at(b, lig);
             this.set_class(g);
-            if this*.class_def == 0 { g*.class = 2 }
-            // marks made one keep the ligature they are in; letters made one are a new one
+            g*.flags = g*.flags & ~MULTIPLIED | SUBSTITUTED | LIGATED;
+            if this*.class_def == 0 { g*.class = 2 if new_lig else 0 }
             id := g*.lig;
-            if g*.class != 3 {
+            if new_lig {
                 id = this*.next_lig;
                 this*.next_lig += 1;
                 g*.lig = id;
@@ -625,7 +723,7 @@ Shaper.substitute := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i:
                     continue;
                 }
                 one := this*.glyphs.elems[m];
-                if g*.class != 3 { one*.lig = id; one*.part = u32.truncate(u64.from(p - 1)) }
+                if new_lig { one*.lig = id; one*.part = u32.truncate(u64.from(p - 1)) }
             }
             q := parts;
             while q > 1 {
@@ -654,7 +752,7 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
     }
     if t == 2 {
         cov := coverage_index(b, offset(b, sub, sub + 2), g*.glyph)? orelse return null;
-        j := this.step(lookup, i, false)? orelse return null;
+        j := this.seek(lookup, i, false, false, .{ })? orelse return null;
         second := this*.glyphs.elems[j]*.glyph;
         vf1 := u16_at(b, sub + 4);
         vf2 := u16_at(b, sub + 6);
@@ -691,7 +789,6 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
         return null;
     }
     if t == 4 or t == 5 or t == 6 {
-        if g*.class != 3 and this*.class_def != 0 { return null }
         mark_cov := coverage_index(b, offset(b, sub, sub + 2), g*.glyph)? orelse return null;
         classes := u16_at(b, sub + 6);
         marks := offset(b, sub, sub + 8);
@@ -707,11 +804,12 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
         while j > 0 {
             j -= 1;
             other := this*.glyphs.elems[j];
+            if ignorable(other*.code) { continue }
             if t == 6 {
                 if other*.class == 3 { found = true }
                 break;
             }
-            if other*.class != 3 { found = true; break }
+            if other*.class != 3 and !(t == 4 and this.later_part(j)) { found = true; break }
         }
         if !found { return null }
         base := this*.glyphs.elems[j];
@@ -730,12 +828,130 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
         }
         if anchor == 0 or manchor == 0 { return null }
         g*.base = i32.from(j);
+        g*.chain = -1;
+        g*.x = 0.0;     // (the attachment sets where it is; what moves it later adds)
+        g*.y = 0.0;
         g*.dx = f32.from(i16_at(b, anchor + 2) - i16_at(b, manchor + 2));
-        g*.dy = f32.from(i16_at(b, anchor + 4) - i16_at(b, manchor + 4));
+        // (up and down, where the base is now: what moves it later doesn't
+        // move the mark, as HarfBuzz has it)
+        g*.dy = f32.from(i16_at(b, anchor + 4) - i16_at(b, manchor + 4)) + this.height_of(j);
         return i + 1;
     }
+    if t == 3 and format == 1 { return this.cursive(lookup, sub, i) }
     if t == 7 or t == 8 { return try this.context(lookup, t - 2, sub, i) }
-    return null;    // cursive attachment isn't done yet
+    return null;
+};
+
+// Cursive attachment: the glyph's entry anchor meets the exit anchor of
+// the one before it. The advances between them change; across the line,
+// one glyph of the pair (the child) moves to meet the other.
+Shaper.cursive := proc(this: *mut Self, lookup: usize, sub: usize, j: usize) -> ?usize {
+    b := this*.b;
+    cov := coverage_index(b, offset(b, sub, sub + 2), this*.glyphs.elems[j]*.glyph)? orelse return null;
+    count := u16_at(b, sub + 4);
+    if cov >= count { return null }
+    entry := offset(b, sub, sub + 6 + usize.from(cov) * 4);
+    if entry == 0 { return null }
+    i := this.seek(lookup, j, true, false, .{ })? orelse return null;
+    prev_cov := coverage_index(b, offset(b, sub, sub + 2), this*.glyphs.elems[i]*.glyph)? orelse return null;
+    if prev_cov >= count { return null }
+    exit := offset(b, sub, sub + 8 + usize.from(prev_cov) * 4);
+    if exit == 0 { return null }
+    exit_x := f32.from(i16_at(b, exit + 2));
+    exit_y := f32.from(i16_at(b, exit + 4));
+    entry_x := f32.from(i16_at(b, entry + 2));
+    entry_y := f32.from(i16_at(b, entry + 4));
+    gi := this*.glyphs.elems[i];
+    gj := this*.glyphs.elems[j];
+    if this*.rtl {
+        d := exit_x + gi*.x;
+        gi*.advance -= d;
+        gi*.x -= d;
+        gj*.advance = entry_x + gj*.x;
+    } else {
+        gi*.advance = exit_x + gi*.x;
+        d := entry_x + gj*.x;
+        gj*.advance -= d;
+        gj*.x -= d;
+    }
+    // the child lines up with the parent: the later glyph with the one
+    // before, or (right to left lookups) the other way
+    child := j;
+    parent := i;
+    y := exit_y - entry_y;
+    if u16_at(b, lookup + 2) & 1 != 0 {
+        child = i;
+        parent = j;
+        y = entry_y - exit_y;
+    }
+    this.unchain(child, parent, 0);
+    c := this*.glyphs.elems[child];
+    c*.chain = i32.from(parent);
+    c*.base = -1;
+    c*.y = y;
+    p := this*.glyphs.elems[parent];
+    if p*.chain == i32.from(child) {
+        p*.chain = -1;
+        p*.y = 0.0;
+    }
+    return j + 1;
+};
+
+// A glyph that was already joined to another turns its old chain around,
+// so what hung on it now hangs on its new parent.
+Shaper.unchain := proc(this: *mut Self, i: usize, parent: usize, depth: u32) {
+    g := this*.glyphs.elems[i];
+    if g*.chain < 0 or depth > 64 { return }
+    j := usize.from(g*.chain);
+    g*.chain = -1;
+    if j == parent or j >= this*.glyphs.elems.len { return }
+    this.unchain(j, parent, depth + 1);
+    other := this*.glyphs.elems[j];
+    other*.y = -g*.y;
+    other*.chain = i32.from(i);
+};
+
+// Where a glyph ends up: what it is attached to settles first.
+Shaper.settle := proc(this: *mut Self, k: usize, pens: *[]f32, depth: u32) {
+    g := this*.glyphs.elems[k];
+    if g*.settled or depth > 64 { return }
+    g*.settled = true;
+    n := this*.glyphs.elems.len;
+    if g*.chain >= 0 and usize.from(g*.chain) < n {
+        j := usize.from(g*.chain);
+        this.settle(j, pens, depth + 1);
+        g*.y += this*.glyphs.elems[j]*.y;
+    } else if g*.base >= 0 and usize.from(g*.base) < k {
+        j := usize.from(g*.base);
+        this.settle(j, pens, depth + 1);
+        base := this*.glyphs.elems[j];
+        g*.x += pens[j]* + base*.x + g*.dx - pens[k]*;
+        g*.y += g*.dy;
+    }
+};
+
+// How far up a glyph is now: its own offset, a mark's attachment, and
+// what it is joined to by cursive anchors.
+Shaper.height_of := proc(this: *Self, k: usize) -> f32 {
+    n := this*.glyphs.elems.len;
+    j := k;
+    y: f32 = 0.0;
+    for _ in 0..n {
+        g := this*.glyphs.elems[j];
+        y += g*.y + (g*.dy if g*.base >= 0 else 0.0);
+        if g*.chain < 0 or usize.from(g*.chain) >= n { break }
+        j = usize.from(g*.chain);
+    }
+    return y;
+};
+
+// Whether glyph `j` is the second or a later glyph one glyph became (a
+// mark goes on the first; HarfBuzz's rule).
+Shaper.later_part := proc(this: *Self, j: usize) -> bool {
+    g := this*.glyphs.elems[j];
+    if g*.flags & MULTIPLIED == 0 or g*.part == 0 or j == 0 { return false }
+    p := this*.glyphs.elems[j - 1];
+    return p*.class != 3 and p*.flags & MULTIPLIED != 0 and p*.lig == g*.lig and g*.part == p*.part + 1;
 };
 
 value_size := proc(format: u32) -> usize {
@@ -771,8 +987,7 @@ Shaper.matches := proc(this: *Self, m: Match, k: usize, glyph: u32) -> bool {
 Shaper.match_run := proc(this: *Self, lookup: usize, m: Match, count: usize, i: usize, back: bool) -> bool {
     j := i;
     for k: in 0..count {
-        j = this.step(lookup, j, back)? orelse return false;
-        if !this.matches(m, k, this*.glyphs.elems[j]*.glyph) { return false }
+        j = this.seek(lookup, j, back, true, .{ .how = 2, .m = m, .k = k })? orelse return false;
     }
     return true;
 };
@@ -877,29 +1092,46 @@ Shaper.rule := proc(this: *mut Self, lookup: usize, i: usize, back: Match, back_
     if in_n > 32 { return null }
     at[0] = i;
     for k: in 1..in_n {
-        j := this.step(lookup, at[k - 1], false)? orelse return null;
-        if !this.matches(input, k - 1 + first, this*.glyphs.elems[j]*.glyph) { return null }
-        at[k] = j;
+        at[k] = this.seek(lookup, at[k - 1], false, false, .{ .how = 2, .m = input, .k = k - 1 + first })? orelse return null;
     }
     if back_n > 0 and !this.match_run(lookup, back, back_n, i, true) { return null }
     if ahead_n > 0 and !this.match_run(lookup, ahead, ahead_n, at[in_n - 1], false) { return null }
-    // the nested lookups, at their places (the glyphs after a change move with it)
+    // the nested lookups, at their places: as HarfBuzz, glyphs a lookup
+    // adds join the matched ones (a later record can name them), glyphs it
+    // takes leave them, and those after move along
     end := at[in_n - 1] + 1;
+    count := in_n;
+    if records + records_n * 4 > b.len { return null }
     for k: in 0..records_n {
+        if this*.budget == 0 { break }
+        this*.budget -= 1;
         seq := usize.from(u16_at(b, records + k * 4));
         index := u16_at(b, records + k * 4 + 2);
-        if seq >= in_n { continue }
+        if seq >= count { continue }
         nested := this.lookup_at(index)? orelse continue;
         before := this*.glyphs.elems.len;
         this*.depth += 1;
         _ = try this.apply_at(nested, at[seq]);
         this*.depth -= 1;
         after := this*.glyphs.elems.len;
-        if after != before {
-            for m: in seq + 1..in_n {
-                at[m] = usize.from(i64.from(at[m]) + i64.from(after) - i64.from(before));
+        if after == before { continue }
+        end = usize.from(i64.from(end) + i64.from(after) - i64.from(before));
+        next := seq + 1;
+        if after > before {
+            delta := after - before;
+            if count + delta > 32 { continue }
+            m := count;
+            while m > next {
+                m -= 1;
+                at[m + delta] = at[m];
             }
-            end = usize.from(i64.from(end) + i64.from(after) - i64.from(before));
+            for j: in next..next + delta { at[j] = at[j - 1] + 1 }
+            for j: in next + delta..count + delta { at[j] += delta }
+            count += delta;
+        } else {
+            gone := std.math.min(before - after, count - next);
+            for j: in next..count - gone { at[j] = at[j + gone] - (before - after) }
+            count -= gone;
         }
     }
     return end;
@@ -922,6 +1154,15 @@ ignorable := proc(code: u32) -> bool {
 };
 
 combining_class := proc(code: u32) -> u32 {
+    return combining(code) & 0xff;
+};
+
+// Whether a character is a mark (general category M).
+is_mark := proc(code: u32) -> bool {
+    return combining(code) & 0x100 != 0;
+};
+
+combining := proc(code: u32) -> u32 {
     if code < 0x300 { return 0 }
     lo: usize = 0;
     hi := tables.COMBINING.len;
@@ -960,24 +1201,56 @@ compose := proc(a: u32, b: u32) -> ?u32 {
 // marks become one character when the font has that.
 Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
     font := this*.font;
-    // apart
+    // (with no marks after the first character, what comes apart stays
+    // apart, as HarfBuzz has it)
+    simple := true;
+    for g: in this*.glyphs.elems, k: usize in 0.. { if k > 0 and is_mark(g*.code) { simple = false } }
+    // apart, as HarfBuzz takes them apart: a letter alone only when the
+    // font hasn't it (Indic: always), a letter with marks all the way
+    // (to be put together again below), each only into what the font has
+    gs := this*.glyphs.elems;
+    n := gs.len;
+    for g: in gs { g*.tmp = 0 }         // (1: all the way)
     i: usize = 0;
+    while i < n {
+        // letters alone up to the one before marks, then it and its marks
+        end := i + 1;
+        while end < n and !is_mark(gs[end]*.code) { end += 1 }
+        if end < n { end -= 1 }
+        i = end;
+        if i >= n { break }
+        end = i + 1;
+        while end < n and is_mark(gs[end]*.code) { end += 1 }
+        if end > i + 1 { for k: in i..end { gs[k]*.tmp = 1 } }
+        i = end;
+    }
+    i = 0;
     while i < this*.glyphs.elems.len {
         g := this*.glyphs.elems[i];
-        if g*.glyph == 0 {
-            if self_decomposed(font, g*.code)? => parts: {
-                (first:, second:) = parts;
-                one := g*;
-                g*.code = first;
-                g*.glyph = font.glyph_index(first);
-                one.code = second;
-                one.glyph = font.glyph_index(second);
-                if this*.glyphs mut&.insert(this*.a, i + 1, one) == .err { return .out_of_memory }
-                continue;       // (the first may come apart further)
-            }
+        shortest := !this*.indic and g*.tmp == 0;
+        if shortest and g*.glyph != 0 {
+            i += 1;
+            continue;
         }
-        i += 1;
+        parts: [8]u32 = undefined;
+        count := this.parts_of(g*.code, shortest, parts mut&, 0);
+        if count == 0 {
+            i += 1;
+            continue;
+        }
+        one := g*;
+        g*.code = parts[0];
+        g*.glyph = font.glyph_index(parts[0]);
+        for k: in 1..count {
+            one.code = parts[k];
+            one.glyph = font.glyph_index(parts[k]);
+            if this*.glyphs mut&.insert(this*.a, i + k, one) == .err { return .out_of_memory }
+        }
+        i += count;
     }
+    for g: in this*.glyphs.elems { g*.tmp = 0 }
+    if simple { return .ok }
+    defer this.passable_joiners();
     // marks in order (a stable sort of each run of them)
     i = 0;
     n := this*.glyphs.elems.len;
@@ -999,42 +1272,890 @@ Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
         }
         i = end;
     }
-    // together again, where the font has the whole
-    starter: i32 = -1;
-    last_class: u32 = 0;
-    i = 0;
+    // together again, where the font has the whole: a mark with the
+    // starter before it, when nothing between has its class or higher
+    starter: usize = 0;
+    i = 1;
     while i < this*.glyphs.elems.len {
         g := this*.glyphs.elems[i];
         k := combining_class(g*.code);
-        if k == 0 {
-            starter = i32.from(i);
-            last_class = 0;
-            i += 1;
-            continue;
-        }
-        if starter >= 0 and (last_class < k or last_class == 0) {
-            st := this*.glyphs.elems[usize.from(starter)];
-            if compose(st*.code, g*.code)? => c: {
+        if is_mark(g*.code) and (starter == i - 1 or combining_class(this*.glyphs.elems[i - 1]*.code) < k) {
+            st := this*.glyphs.elems[starter];
+            made: ?u32 = null;
+            if this*.indic and st*.code == 0x09af and g*.code == 0x09bc {
+                made = 0x09df;
+            } else if !(this*.indic and is_mark(st*.code)) {   // (Indic: split vowel signs stay split)
+                made = compose(st*.code, g*.code);
+            }
+            if made? => c: {
                 gc := font.glyph_index(c);
                 if gc != 0 {
                     st*.code = c;
                     st*.glyph = gc;
+                    st*.cluster = std.math.min(st*.cluster, g*.cluster);
                     _ = this*.glyphs mut&.remove(i);
                     continue;
                 }
             }
         }
-        last_class = k;
+        if k == 0 { starter = i }
         i += 1;
     }
     return .ok;
 };
 
 // The two parts of a character the font hasn't, when it has them (or can take the first apart).
-self_decomposed := proc(font: *Font, code: u32) -> ?(u32, u32) {
-    parts := decompose(code)? orelse return null;
-    (first:, second:) = parts;
-    if font.glyph_index(second) == 0 { return null }
-    if font.glyph_index(first) == 0 and decompose(first) == null { return null }
-    return parts;
+// A combining grapheme joiner that kept no marks apart: rules pass over
+// it, as HarfBuzz has it.
+Shaper.passable_joiners := proc(this: *mut Self) {
+    all := this*.glyphs.elems;
+    k: usize = 1;
+    while k + 1 < all.len {
+        if all[k]*.code == 0x034f {
+            after := combining_class(all[k + 1]*.code);
+            if after == 0 or combining_class(all[k - 1]*.code) <= after { all[k]*.flags |= PASSABLE }
+        }
+        k += 1;
+    }
+};
+
+// What a character comes apart into, as HarfBuzz takes it apart: the
+// font must have the second part, and the first or what it comes apart
+// into (shortest: the first part whole when the font has it). Writes them
+// from `at`; how many (0: it stays whole).
+Shaper.parts_of := proc(this: *Self, ab: u32, shortest: bool, out: *mut [8]u32, at: usize) -> usize {
+    if this*.indic and (ab == 0x0931 or ab == 0x09dc or ab == 0x09dd or ab == 0x0b94) { return 0 }
+    (a:, b:) = decompose(ab)? orelse return 0;
+    font := this*.font;
+    if b != 0 and font.glyph_index(b) == 0 { return 0 }
+    if at + 2 > 8 { return 0 }
+    has_a := font.glyph_index(a) != 0;
+    if !(shortest and has_a) {
+        got := this.parts_of(a, shortest, out, at);
+        if got > 0 {
+            if b == 0 { return got }
+            if at + got >= 8 { return 0 }
+            out[at + got]* = b;
+            return got + 1;
+        }
+    }
+    if !has_a { return 0 }
+    out[at]* = a;
+    if b == 0 { return 1 }
+    out[at + 1]* = b;
+    return 2;
+};
+
+// ------------------------------------------------------------ Indic scripts
+//
+// Microsoft's specifications for shaping Devanagari and its siblings, as
+// HarfBuzz reads them (hb-ot-shaper-indic.cc): the text in syllables
+// (`indic_tables.nox`: each character's category, a machine that finds
+// syllables); the base consonant of each found, the characters ordered as
+// they are drawn (vowel signs written before the consonant first, a Ra
+// that becomes a reph marked); the basic features one at a time on the
+// glyphs they are for (nukt, akhn, rphf, rkrf, pref, blwf, abvf, half,
+// pstf, vatu, cjct); then the reph and those vowel signs moved to where
+// they end up; then the presentation features.
+
+// Categories (as the machine's).
+IX: u32 = 0;
+_IC: u32 = 1;
+_IV: u32 = 2;
+IN: u32 = 3;
+IH: u32 = 4;
+IZWNJ: u32 = 5;
+IZWJ: u32 = 6;
+_IM: u32 = 7;
+ISM: u32 = 8;
+_IA: u32 = 9;
+_IPLACEHOLDER: u32 = 10;
+IDOTTED: u32 = 11;
+IRS: u32 = 12;
+IMPST: u32 = 13;
+IREPHA: u32 = 14;
+IRA: u32 = 15;
+ICM: u32 = 16;
+_ISYMBOL: u32 = 17;
+_ICS: u32 = 18;
+_ISMPST: u32 = 19;
+
+// Positions in a syllable, left to right.
+P_START: u32 = 0;
+P_REPH: u32 = 1;            // a Ra that is to become a reph
+P_PRE_M: u32 = 2;
+P_PRE_C: u32 = 3;
+P_BASE_C: u32 = 4;
+P_AFTER_MAIN: u32 = 5;
+_P_ABOVE_C: u32 = 6;
+P_BEFORE_SUB: u32 = 7;
+P_BELOW_C: u32 = 8;
+P_AFTER_SUB: u32 = 9;
+P_BEFORE_POST: u32 = 10;
+P_POST_C: u32 = 11;
+P_AFTER_POST: u32 = 12;
+P_SMVD: u32 = 13;
+P_END: u32 = 14;
+
+// Kinds of syllable.
+K_CONSONANT: u32 = 0;
+K_VOWEL: u32 = 1;
+K_STANDALONE: u32 = 2;
+_K_SYMBOL: u32 = 3;
+K_BROKEN: u32 = 4;
+K_OTHER: u32 = 5;
+
+// Masks of the features applied to some glyphs only.
+RPHF: u32 = 32;
+PREF: u32 = 64;
+BLWF: u32 = 128;
+ABVF: u32 = 256;
+HALF: u32 = 512;
+PSTF: u32 = 1024;
+
+bit := proc(k: u32) -> u32 {
+    return u32.from(1) << k;
+};
+
+CONSONANTS: u32 = 0x58c06;     // C, CS, Ra, CM, V, placeholders, the dotted circle
+JOINERS: u32 = 0x60;           // ZWJ, ZWNJ
+MATRAS: u32 = 0x2080;          // M, MPst
+
+IndicConfig := struct {
+    script: u32,
+    virama: u32,
+    reph_pos: u32,          // P_AFTER_MAIN, P_BEFORE_SUB, P_AFTER_SUB, P_BEFORE_POST or P_AFTER_POST
+    reph_mode: u32,         // 0 Ra, Halant; 1 Ra, Halant, ZWJ; 2 a repha character
+    blwf_post_only: bool,
+};
+
+// The script's configuration, when it is shaped as an Indic one.
+indic_config := proc(script: u32) -> ?IndicConfig {
+    if script == tag("deva"&) { return .{ .script = script, .virama = 0x094d, .reph_pos = P_BEFORE_POST, .reph_mode = 0, .blwf_post_only = false } }
+    if script == tag("beng"&) { return .{ .script = script, .virama = 0x09cd, .reph_pos = P_AFTER_SUB, .reph_mode = 0, .blwf_post_only = false } }
+    if script == tag("guru"&) { return .{ .script = script, .virama = 0x0a4d, .reph_pos = P_BEFORE_SUB, .reph_mode = 0, .blwf_post_only = false } }
+    if script == tag("gujr"&) { return .{ .script = script, .virama = 0x0acd, .reph_pos = P_BEFORE_POST, .reph_mode = 0, .blwf_post_only = false } }
+    if script == tag("orya"&) { return .{ .script = script, .virama = 0x0b4d, .reph_pos = P_AFTER_MAIN, .reph_mode = 0, .blwf_post_only = false } }
+    if script == tag("taml"&) { return .{ .script = script, .virama = 0x0bcd, .reph_pos = P_AFTER_POST, .reph_mode = 0, .blwf_post_only = false } }
+    if script == tag("telu"&) { return .{ .script = script, .virama = 0x0c4d, .reph_pos = P_AFTER_POST, .reph_mode = 1, .blwf_post_only = true } }
+    if script == tag("knda"&) { return .{ .script = script, .virama = 0x0ccd, .reph_pos = P_AFTER_POST, .reph_mode = 0, .blwf_post_only = true } }
+    if script == tag("mlym"&) { return .{ .script = script, .virama = 0x0d4d, .reph_pos = P_AFTER_MAIN, .reph_mode = 2, .blwf_post_only = false } }
+    return null;
+};
+
+// A character's category | position << 8.
+indic_props := proc(code: u32) -> u32 {
+    lo: usize = 0;
+    hi := indic_tables.INDIC.len;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        r := indic_tables.INDIC[mid];
+        if code < r[0] { hi = mid } else if code > r[1] { lo = mid + 1 } else { return r[2] }
+    }
+    return IX | P_END << 8;
+};
+
+// What the shaping of one text in an Indic script knows.
+Indic := struct {
+    config: IndicConfig,
+    old_spec: bool,             // the font's script is 'deva', not 'dev2'
+    virama: u32,                // its glyph (0: none)
+    rphf: List(LookupRef),
+    pref: List(LookupRef),
+    blwf: List(LookupRef),
+    pstf: List(LookupRef),
+    vatu: List(LookupRef),
+    gsub: usize,
+    script: u32,
+    language: u32,
+};
+
+Indic.drop := proc(this: *mut Self, a: Allocator) {
+    this*.rphf mut&.drop(a);
+    this*.pref mut&.drop(a);
+    this*.blwf mut&.drop(a);
+    this*.pstf mut&.drop(a);
+    this*.vatu mut&.drop(a);
+};
+
+Shaper.is_one_of := proc(this: *Self, i: usize, cats: u32) -> bool {
+    g := this*.glyphs.elems[i];
+    if g*.flags & LIGATED != 0 { return false }     // a ligature: all bets are off
+    return bit(g*.cat) & cats != 0;
+};
+
+Shaper.shape_indic := proc(this: *mut Self, config: IndicConfig, script: u32, options: ShapeOptions) -> Result(TextError) {
+    b := this*.b;
+    font := this*.font;
+    for g: in this*.glyphs.elems {
+        v := indic_props(g*.code);
+        g*.cat = v & 0xff;
+        g*.pos = v >> 8;
+    }
+    this.find_syllables();
+    (at:, _) = find_table(b, font*.dir, "GSUB"&)? orelse return .ok;
+    this*.lookups = offset(b, at, at + 8);
+    this*.gsub = true;
+    this*.per_syllable = true;
+    defer this*.per_syllable = false;
+    scripts := offset(b, at, at + 4);
+    old_spec := true;
+    if scripts != 0 {
+        v2 := script_v2(script);
+        for k: in 0..usize.from(u16_at(b, scripts)) { if u32_at(b, scripts + 2 + k * 6) == v2 { old_spec = false } }
+    }
+    ind := Indic{
+        .config = config, .old_spec = old_spec, .virama = font.glyph_index(config.virama),
+        .rphf = .{ }, .pref = .{ }, .blwf = .{ }, .pstf = .{ }, .vatu = .{ },
+        .gsub = at, .script = script, .language = options.language,
+    };
+    defer ind mut&.drop(this*.a);
+    try this.feature(ind&, "rphf"&, ind.rphf mut&);
+    try this.feature(ind&, "pref"&, ind.pref mut&);
+    try this.feature(ind&, "blwf"&, ind.blwf mut&);
+    try this.feature(ind&, "pstf"&, ind.pstf mut&);
+    try this.feature(ind&, "vatu"&, ind.vatu mut&);
+
+    try this.dotted_circles();
+    // (what isn't Indic's own reaches past syllables)
+    first := [Want{ .name = "locl"&, .mask = GLOBAL, .whole = true }, Want{ .name = "ccmp"&, .mask = GLOBAL, .whole = true }];
+    try this.stage(ind&, first[..]&);
+    // where each consonant's forms go, by the font
+    if ind.virama != 0 {
+        for k: in 0..this*.glyphs.elems.len {
+            g := this*.glyphs.elems[k];
+            if g*.pos == P_BASE_C { g*.pos = try this.consonant_position(ind&, g*.glyph) }
+        }
+    }
+    start: usize = 0;
+    while start < this*.glyphs.elems.len {
+        end := this.syllable_end(start);
+        kind := this*.glyphs.elems[start]*.syllable & 0xf;
+        if kind == K_CONSONANT or kind == K_VOWEL or kind == K_STANDALONE or kind == K_BROKEN {
+            try this.initial_reorder(ind&, start, end);
+        }
+        start = end;
+    }
+    // the basic features, one at a time
+    basic := [
+        Want{ .name = "nukt"&, .mask = GLOBAL }, Want{ .name = "akhn"&, .mask = GLOBAL }, Want{ .name = "rphf"&, .mask = RPHF },
+        Want{ .name = "rkrf"&, .mask = GLOBAL }, Want{ .name = "pref"&, .mask = PREF }, Want{ .name = "blwf"&, .mask = BLWF },
+        Want{ .name = "abvf"&, .mask = ABVF }, Want{ .name = "half"&, .mask = HALF }, Want{ .name = "pstf"&, .mask = PSTF },
+        Want{ .name = "vatu"&, .mask = GLOBAL }, Want{ .name = "cjct"&, .mask = GLOBAL },
+    ];
+    for w: in basic {
+        one := [w];
+        try this.stage(ind&, one[..]&);
+    }
+    start = 0;
+    while start < this*.glyphs.elems.len {
+        end := this.syllable_end(start);
+        this.final_reorder(ind&, start, end);
+        start = end;
+    }
+    // the rest, together
+    rest := [
+        Want{ .name = "init"&, .mask = INIT }, Want{ .name = "pres"&, .mask = GLOBAL }, Want{ .name = "abvs"&, .mask = GLOBAL },
+        Want{ .name = "blws"&, .mask = GLOBAL }, Want{ .name = "psts"&, .mask = GLOBAL }, Want{ .name = "haln"&, .mask = GLOBAL },
+        Want{ .name = "rlig"&, .mask = GLOBAL, .whole = true }, Want{ .name = "rclt"&, .mask = GLOBAL, .whole = true },
+        Want{ .name = "calt"&, .mask = GLOBAL, .whole = true },
+        Want{ .name = "clig"&, .mask = GLOBAL if options.ligatures else 0, .whole = true },
+        Want{ .name = "liga"&, .mask = GLOBAL if options.ligatures else 0, .whole = true },
+    ];
+    try this.stage(ind&, rest[..]&);
+    return .ok;
+};
+
+// The lookups of one feature.
+Shaper.feature := proc(this: *mut Self, ind: *Indic, name: *str, out: *mut List(LookupRef)) -> Result(TextError) {
+    one := [Want{ .name = name, .mask = GLOBAL }];
+    try this.collect(ind*.gsub, ind*.script, ind*.language, one[..]&, out);
+    sort_refs(out*.elems);
+    return .ok;
+};
+
+// The features' lookups applied, in their order.
+Shaper.stage := proc(this: *mut Self, ind: *Indic, want: *[]Want) -> Result(TextError) {
+    refs: List(LookupRef) = .{ };
+    defer refs mut&.drop(this*.a);
+    try this.collect(ind*.gsub, ind*.script, ind*.language, want, refs mut&);
+    sort_refs(refs.elems);
+    for r: in refs.elems {
+        this*.per_syllable = !r*.whole;
+        try this.apply_lookup(r*.index, r*.mask);
+    }
+    this*.per_syllable = true;
+    return .ok;
+};
+
+// Whether one of the lookups would change these glyphs, alone.
+Shaper.would := proc(this: *Self, refs: *[]LookupRef, glyphs: *[]u32) -> Result(TextError, bool) {
+    if refs.len == 0 { return false }
+    t := Self{ .a = this*.a, .b = this*.b, .font = this*.font, .glyphs = .{ }, .lookups = this*.lookups, .gsub = true,
+        .class_def = this*.class_def, .mark_classes = this*.mark_classes, .mark_sets = this*.mark_sets, .depth = 8 };
+    defer t.glyphs mut&.drop(this*.a);
+    for r: in refs {
+        lookup := t&.lookup_at(r*.index)? orelse continue;
+        t.glyphs mut&.clear();
+        for gl: in glyphs {
+            one := G{ .glyph = gl*, .cluster = 0, .code = 0 };
+            t mut&.set_class(one mut&);
+            if t.glyphs mut&.append(this*.a, one) == .err { return .out_of_memory }
+        }
+        if (try t mut&.apply_at(lookup, 0)) != null { return true }
+    }
+    return false;
+};
+
+// Below-base, post-base or the base: where a consonant's form goes.
+Shaper.consonant_position := proc(this: *Self, ind: *Indic, consonant: u32) -> Result(TextError, u32) {
+    vc := [ind*.virama, consonant];
+    cv := [consonant, ind*.virama];
+    if try this.would(ind*.blwf.elems, vc[..]&) or try this.would(ind*.blwf.elems, cv[..]&)
+        or try this.would(ind*.vatu.elems, vc[..]&) or try this.would(ind*.vatu.elems, cv[..]&) {
+        return P_BELOW_C;
+    }
+    if try this.would(ind*.pstf.elems, vc[..]&) or try this.would(ind*.pstf.elems, cv[..]&) { return P_POST_C }
+    if try this.would(ind*.pref.elems, vc[..]&) or try this.would(ind*.pref.elems, cv[..]&) { return P_POST_C }
+    return P_BASE_C;
+};
+
+// The syllables, by the machine: the longest match, the first rule on a tie.
+Shaper.find_syllables := proc(this: *mut Self) {
+    gs := this*.glyphs.elems;
+    p: usize = 0;
+    serial: u32 = 1;
+    while p < gs.len {
+        state: usize = 0;
+        q := p;
+        best_end := p + 1;
+        best_kind: u32 = K_OTHER + 1;
+        while q < gs.len {
+            next := indic_tables.SYLLABLE_NEXT[state][usize.from(gs[q]*.cat)];
+            if next == 0xff { break }
+            state = usize.from(next);
+            q += 1;
+            k := indic_tables.SYLLABLE_KIND[state];
+            if k != 0 {
+                best_end = q;
+                best_kind = u32.from(k);
+            }
+        }
+        if best_kind == 7 {
+            // a run of joiners: each alone, the last read again
+            for k: in p..best_end - 1 {
+                gs[k]*.syllable = serial << 4 | K_OTHER;
+                serial = serial % 15 + 1;
+            }
+            p = best_end - 1;
+            if p + 1 == best_end and best_end - 1 > p { continue }
+            // (the last joiner starts the next match)
+            state = 0;
+            q = p;
+            best_end = p + 1;
+            best_kind = K_OTHER + 1;
+            while q < gs.len {
+                next := indic_tables.SYLLABLE_NEXT[state][usize.from(gs[q]*.cat)];
+                if next == 0xff { break }
+                state = usize.from(next);
+                q += 1;
+                k := indic_tables.SYLLABLE_KIND[state];
+                if k != 0 and k != 7 {
+                    best_end = q;
+                    best_kind = u32.from(k);
+                }
+            }
+        }
+        for k: in p..best_end { gs[k]*.syllable = serial << 4 | (best_kind - 1) }
+        serial = serial % 15 + 1;
+        p = best_end;
+    }
+};
+
+Shaper.syllable_end := proc(this: *Self, start: usize) -> usize {
+    gs := this*.glyphs.elems;
+    end := start + 1;
+    while end < gs.len and gs[end]*.syllable == gs[start]*.syllable { end += 1 }
+    return end;
+};
+
+// A dotted circle at the start of each broken syllable (after a reph), for
+// the marks to sit on, when the font has one.
+// A vowel and a sign that together look like another vowel (as Unicode
+// says not to write it) get a dotted circle between them, as HarfBuzz does.
+Shaper.look_alikes := proc(this: *mut Self) -> Result(TextError) {
+    i: usize = 0;
+    while i + 1 < this*.glyphs.elems.len {
+        gs := this*.glyphs.elems;
+        a := gs[i]*.code;
+        b := gs[i + 1]*.code;
+        last: usize = 0;
+        for r: in indic_tables.LOOK_ALIKE {
+            if r[0] != a or r[1] != b { continue }
+            if r[2] == 0 { last = i + 1; break }
+            if i + 2 < gs.len and gs[i + 2]*.code == r[2] { last = i + 2; break }
+        }
+        if last == 0 {
+            i += 1;
+            continue;
+        }
+        one := G{ .glyph = this*.font.glyph_index(0x25cc), .cluster = gs[last]*.cluster, .code = 0x25cc };
+        if this*.glyphs mut&.insert(this*.a, last, one) == .err { return .out_of_memory }
+        i = last + 2;
+    }
+    return .ok;
+};
+
+Shaper.dotted_circles := proc(this: *mut Self) -> Result(TextError) {
+    circle := this*.font.glyph_index(0x25cc);
+    if circle == 0 { return .ok }
+    i: usize = 0;
+    last: u32 = 0;
+    while i < this*.glyphs.elems.len {
+        g := this*.glyphs.elems[i]*;
+        if g.syllable != last and g.syllable & 0xf == K_BROKEN {
+            last = g.syllable;
+            one := G{ .glyph = circle, .cluster = g.cluster, .code = 0x25cc, .mask = g.mask, .syllable = g.syllable, .cat = IDOTTED, .pos = P_END };
+            this.set_class(one mut&);
+            while i < this*.glyphs.elems.len and this*.glyphs.elems[i]*.syllable == last and this*.glyphs.elems[i]*.cat == IREPHA { i += 1 }
+            gs := this*.glyphs.elems;
+            if i + 1 < gs.len and gs[i]*.cat == IRA and gs[i + 1]*.syllable == last and gs[i + 1]*.cat == IH { i += 2 }
+            if this*.glyphs mut&.insert(this*.a, i, one) == .err { return .out_of_memory }
+        }
+        i += 1;
+    }
+    return .ok;
+};
+
+// Glyphs start..end one cluster (the smallest), as HarfBuzz merges them.
+Shaper.merge_clusters := proc(this: *mut Self, start: usize, end: usize) {
+    gs := this*.glyphs.elems;
+    if end <= start + 1 { return }
+    s := start;
+    e := end;
+    cluster := gs[s]*.cluster;
+    for k: in s + 1..e { cluster = std.math.min(cluster, gs[k]*.cluster) }
+    if cluster != gs[e - 1]*.cluster { while e < gs.len and gs[e - 1]*.cluster == gs[e]*.cluster { e += 1 } }
+    if cluster != gs[s]*.cluster { while s > 0 and gs[s - 1]*.cluster == gs[s]*.cluster { s -= 1 } }
+    for k: in s..e { gs[k]*.cluster = cluster }
+};
+
+// Glyph `from` moved to `to`, the ones between shifted.
+Shaper.move := proc(this: *mut Self, from: usize, to: usize) {
+    gs := this*.glyphs.elems;
+    t := gs[from]*;
+    if from < to {
+        for k: in from..to { gs[k]* = gs[k + 1]* }
+    } else {
+        k := from;
+        while k > to {
+            gs[k]* = gs[k - 1]*;
+            k -= 1;
+        }
+    }
+    gs[to]* = t;
+};
+
+Shaper.reverse := proc(this: *mut Self, start: usize, end: usize) {
+    gs := this*.glyphs.elems;
+    lo := start;
+    hi := end;
+    while lo + 1 < hi {
+        hi -= 1;
+        t := gs[lo]*;
+        gs[lo]* = gs[hi]*;
+        gs[hi]* = t;
+        lo += 1;
+    }
+};
+
+Shaper.initial_reorder := proc(this: *mut Self, ind: *Indic, start: usize, end: usize) -> Result(TextError) {
+    gs := this*.glyphs.elems;
+    config := ind*.config;
+    // Kannada's Ra, Halant, ZWJ: as Ra, ZWJ, Halant
+    if config.script == tag("knda"&) and start + 3 <= end and this.is_one_of(start, bit(IRA))
+        and this.is_one_of(start + 1, bit(IH)) and this.is_one_of(start + 2, bit(IZWJ)) {
+        this.merge_clusters(start + 1, start + 3);
+        t := gs[start + 1]*;
+        gs[start + 1]* = gs[start + 2]*;
+        gs[start + 2]* = t;
+    }
+    // 1. the base consonant: from the end back, the first without a
+    // below-base or post-base form (or the first consonant)
+    base := end;
+    has_reph := false;
+    limit := start;
+    if ind*.rphf.elems.len > 0 and start + 3 <= end
+        and (config.reph_mode == 0 and !this.is_one_of(start + 2, JOINERS) or config.reph_mode == 1 and gs[start + 2]*.cat == IZWJ) {
+        two := [gs[start]*.glyph, gs[start + 1]*.glyph];
+        three := [gs[start]*.glyph, gs[start + 1]*.glyph, gs[start + 2]*.glyph];
+        if try this.would(ind*.rphf.elems, two[..]&) or config.reph_mode == 1 and try this.would(ind*.rphf.elems, three[..]&) {
+            limit += 2;
+            while limit < end and this.is_one_of(limit, JOINERS) { limit += 1 }
+            base = start;
+            has_reph = true;
+        }
+    } else if config.reph_mode == 2 and gs[start]*.cat == IREPHA {
+        limit += 1;
+        while limit < end and this.is_one_of(limit, JOINERS) { limit += 1 }
+        base = start;
+        has_reph = true;
+    }
+    {
+        i := end;
+        seen_below := false;
+        while true {
+            i -= 1;
+            if this.is_one_of(i, CONSONANTS) {
+                if gs[i]*.pos != P_BELOW_C and (gs[i]*.pos != P_POST_C or seen_below) {
+                    base = i;
+                    break;
+                }
+                if gs[i]*.pos == P_BELOW_C { seen_below = true }
+                base = i;
+            } else if start < i and gs[i]*.cat == IZWJ and gs[i - 1]*.cat == IH {
+                // a ZWJ after a Halant: an explicit half form
+                break;
+            }
+            if i <= limit { break }
+        }
+    }
+    if has_reph and base == start and limit - base <= 2 { has_reph = false }
+
+    // the order they are drawn in
+    for i: in start..base { gs[i]*.pos = std.math.min(P_PRE_C, gs[i]*.pos) }
+    if base < end { gs[base]*.pos = P_BASE_C }
+    if has_reph { gs[start]*.pos = P_REPH }
+    if ind*.old_spec {
+        // the first Halant after the base goes after the last consonant
+        knda := config.script == tag("knda"&);
+        for i: in base + 1..end {
+            if gs[i]*.cat != IH { continue }
+            j := end - 1;
+            while j > i {
+                if this.is_one_of(j, CONSONANTS) or knda and gs[j]*.cat == IH { break }
+                j -= 1;
+            }
+            if gs[j]*.cat != IH and j > i { this.move(i, j) }
+            break;
+        }
+    }
+    // marks move with what is before them
+    {
+        last := P_START;
+        for i: in start..end {
+            c := gs[i]*.cat;
+            if bit(c) & (JOINERS | bit(IN) | bit(IRS) | bit(ICM) | bit(IH)) != 0 {
+                gs[i]*.pos = last;
+                if c == IH and gs[i]*.pos == P_PRE_M {
+                    // (not with a left vowel sign)
+                    j := i;
+                    while j > start {
+                        if gs[j - 1]*.pos != P_PRE_M {
+                            gs[i]*.pos = gs[j - 1]*.pos;
+                            break;
+                        }
+                        j -= 1;
+                    }
+                }
+            } else if gs[i]*.pos != P_SMVD {
+                if c == IMPST and i > start and gs[i - 1]*.cat == ISM { gs[i - 1]*.pos = gs[i]*.pos }
+                last = gs[i]*.pos;
+            }
+        }
+    }
+    // post-base consonants own what is before them since the last consonant or vowel sign
+    {
+        last := base;
+        for i: in base + 1..end {
+            if this.is_one_of(i, CONSONANTS) {
+                for j: in last + 1..i { if gs[j]*.pos < P_SMVD { gs[j]*.pos = gs[i]*.pos } }
+                last = i;
+            } else if this.is_one_of(i, MATRAS) {
+                last = i;
+            }
+        }
+    }
+    // sorted by position (stable), remembering where each was
+    for i: in start..end { gs[i]*.tmp = u32.truncate(u64.from(i - start)) }
+    for k: in start + 1..end {
+        j := k;
+        while j > start and gs[j - 1]*.pos > gs[j]*.pos {
+            t := gs[j]*;
+            gs[j]* = gs[j - 1]*;
+            gs[j - 1]* = t;
+            j -= 1;
+        }
+    }
+    first_left := end;
+    last_left := end;
+    base = end;
+    for i: in start..end {
+        if gs[i]*.pos == P_BASE_C {
+            base = i;
+            break;
+        }
+        if gs[i]*.pos == P_PRE_M {
+            if first_left == end { first_left = i }
+            last_left = i;
+        }
+    }
+    if first_left < last_left {
+        // several left vowel signs: in their order again
+        this.reverse(first_left, last_left + 1);
+        i := first_left;
+        for j: in first_left..last_left + 1 {
+            if bit(gs[j]*.cat) & MATRAS != 0 {
+                this.reverse(i, j + 1);
+                i = j + 1;
+            }
+        }
+    }
+    // clusters of what moved past the base
+    if ind*.old_spec or end - start > 127 {
+        this.merge_clusters(base, end);
+    } else {
+        for i: in base..end {
+            if gs[i]*.tmp == 255 { continue }
+            lo := i;
+            hi := i;
+            j := start + usize.from(gs[i]*.tmp);
+            while j != i {
+                lo = std.math.min(lo, j);
+                hi = std.math.max(hi, j);
+                next := start + usize.from(gs[j]*.tmp);
+                gs[j]*.tmp = 255;
+                j = next;
+            }
+            this.merge_clusters(std.math.max(base, lo), hi + 1);
+        }
+    }
+    // masks
+    for i: in start..end {
+        if gs[i]*.pos != P_REPH { break }
+        gs[i]*.mask |= RPHF;
+    }
+    pre := HALF;
+    if !ind*.old_spec and !config.blwf_post_only { pre |= BLWF }
+    for i: in start..base { gs[i]*.mask |= pre }
+    for i: in base + 1..end { gs[i]*.mask |= BLWF | ABVF | PSTF }
+    if ind*.old_spec and config.script == tag("deva"&) {
+        // the eyelash Ra: below-base forms on a Ra, Halant before the base too
+        i := start;
+        while i + 1 < base {
+            if gs[i]*.cat == IRA and gs[i + 1]*.cat == IH and (i + 2 == base or gs[i + 2]*.cat != IZWJ) {
+                gs[i]*.mask |= BLWF;
+                gs[i + 1]*.mask |= BLWF;
+            }
+            i += 1;
+        }
+    }
+    if ind*.pref.elems.len > 0 and base + 2 < end {
+        // a Halant, Ra that reorders before the base
+        i := base + 1;
+        while i + 1 < end {
+            pair := [gs[i]*.glyph, gs[i + 1]*.glyph];
+            if try this.would(ind*.pref.elems, pair[..]&) {
+                gs[i]*.mask |= PREF;
+                gs[i + 1]*.mask |= PREF;
+                break;
+            }
+            i += 1;
+        }
+    }
+    // a ZWNJ: no half forms before it
+    for i: in start + 1..end {
+        if !this.is_one_of(i, JOINERS) { continue }
+        non_joiner := gs[i]*.cat == IZWNJ;
+        j := i;
+        while true {
+            j -= 1;
+            if non_joiner { gs[j]*.mask &= ~HALF }
+            if j <= start or this.is_one_of(j, CONSONANTS) { break }
+        }
+    }
+    return .ok;
+};
+
+Shaper.final_reorder := proc(this: *mut Self, ind: *Indic, start: usize, end: usize) {
+    gs := this*.glyphs.elems;
+    config := ind*.config;
+    if end <= start { return }
+    // a virama that came out of a ligature taken apart: a virama again
+    if ind*.virama != 0 {
+        for i: in start..end {
+            g := gs[i];
+            if g*.glyph == ind*.virama and g*.flags & LIGATED != 0 and g*.flags & MULTIPLIED != 0 {
+                g*.cat = IH;
+                g*.flags &= ~(LIGATED | MULTIPLIED);
+            }
+        }
+    }
+    try_pref := ind*.pref.elems.len > 0;
+    mlym := config.script == tag("mlym"&);
+    taml := config.script == tag("taml"&);
+    // the base again
+    base := start;
+    while base < end {
+        if gs[base]*.pos >= P_BASE_C {
+            if try_pref and base + 1 < end {
+                for i: in base + 1..end {
+                    if gs[i]*.mask & PREF == 0 { continue }
+                    f := gs[i]*.flags;
+                    if !(f & SUBSTITUTED != 0 and f & LIGATED != 0 and f & MULTIPLIED == 0) {
+                        // a pref that formed nothing: the base is about here
+                        base = i;
+                        while base < end and this.is_one_of(base, bit(IH)) { base += 1 }
+                        if base < end { gs[base]*.pos = P_BASE_C }
+                        try_pref = false;
+                    }
+                    break;
+                }
+                if base == end { break }
+            }
+            if mlym {
+                // past below-base forms that didn't form
+                i := base + 1;
+                while i < end {
+                    while i < end and this.is_one_of(i, JOINERS) { i += 1 }
+                    if i == end or !this.is_one_of(i, bit(IH)) { break }
+                    i += 1;
+                    while i < end and this.is_one_of(i, JOINERS) { i += 1 }
+                    if i < end and this.is_one_of(i, CONSONANTS) and gs[i]*.pos == P_BELOW_C {
+                        base = i;
+                        gs[base]*.pos = P_BASE_C;
+                    }
+                    i += 1;
+                }
+            }
+            if start < base and gs[base]*.pos > P_BASE_C { base -= 1 }
+            break;
+        }
+        base += 1;
+    }
+    if base == end and start < base and this.is_one_of(base - 1, bit(IZWJ)) { base -= 1 }
+    if base < end {
+        while start < base and this.is_one_of(base, bit(IN) | bit(IH)) { base -= 1 }
+    }
+    // vowel signs written first: after the last half form, before the base
+    if start + 1 < end and start < base {
+        new_pos := base - 2 if base == end else base - 1;
+        if !mlym and !taml {
+            while true {
+                while new_pos > start and !this.is_one_of(new_pos, MATRAS | bit(IH)) { new_pos -= 1 }
+                if this.is_one_of(new_pos, bit(IH)) and gs[new_pos]*.pos != P_PRE_M {
+                    if new_pos + 1 < end and gs[new_pos + 1]*.cat == IZWJ and new_pos > start {
+                        // a ZWJ after the Halant: not after it, look on
+                        new_pos -= 1;
+                        continue;
+                    }
+                } else {
+                    new_pos = start;
+                }
+                break;
+            }
+        }
+        if start < new_pos and gs[new_pos]*.pos != P_PRE_M {
+            i := new_pos;
+            while i > start {
+                if gs[i - 1]*.pos == P_PRE_M {
+                    old := i - 1;
+                    if old < base and base <= new_pos { base -= 1 }
+                    this.move(old, new_pos);
+                    this.merge_clusters(new_pos, std.math.min(end, base + 1));
+                    new_pos -= 1;
+                }
+                i -= 1;
+            }
+        } else {
+            for i: in start..base {
+                if gs[i]*.pos == P_PRE_M {
+                    this.merge_clusters(i, std.math.min(end, base + 1));
+                    break;
+                }
+            }
+        }
+    }
+    // the reph, to its place
+    f0 := gs[start]*.flags;
+    formed := f0 & LIGATED != 0 and f0 & MULTIPLIED == 0;
+    if start + 1 < end and gs[start]*.pos == P_REPH and (gs[start]*.cat == IREPHA) != formed {
+        new_pos := start;
+        found := false;
+        reph_pos := config.reph_pos;
+        if reph_pos != P_AFTER_POST {
+            // 2. after the first explicit Halant before the base
+            new_pos = start + 1;
+            while new_pos < base and !this.is_one_of(new_pos, bit(IH)) { new_pos += 1 }
+            if new_pos < base and this.is_one_of(new_pos, bit(IH)) {
+                if new_pos + 1 < base and this.is_one_of(new_pos + 1, JOINERS) { new_pos += 1 }
+                found = true;
+            }
+            // 3. after the main consonant
+            if !found and reph_pos == P_AFTER_MAIN {
+                new_pos = base;
+                while new_pos + 1 < end and gs[new_pos + 1]*.pos <= P_AFTER_MAIN { new_pos += 1 }
+                if new_pos < end { found = true }
+            }
+            // 4. after below-base forms
+            if !found and reph_pos == P_AFTER_SUB {
+                new_pos = base;
+                while new_pos + 1 < end {
+                    p := gs[new_pos + 1]*.pos;
+                    if p == P_POST_C or p == P_AFTER_POST or p == P_SMVD { break }
+                    new_pos += 1;
+                }
+                if new_pos < end { found = true }
+            }
+        }
+        if !found {
+            // 5. as 2
+            new_pos = start + 1;
+            while new_pos < base and !this.is_one_of(new_pos, bit(IH)) { new_pos += 1 }
+            if new_pos < base and this.is_one_of(new_pos, bit(IH)) {
+                if new_pos + 1 < base and this.is_one_of(new_pos + 1, JOINERS) { new_pos += 1 }
+                found = true;
+            }
+        }
+        if !found {
+            // 6. at the end, before the syllable's modifiers
+            new_pos = end - 1;
+            while new_pos > start and gs[new_pos]*.pos == P_SMVD { new_pos -= 1 }
+            if this.is_one_of(new_pos, bit(IH)) {
+                for i: in base + 1..new_pos { if bit(gs[i]*.cat) & MATRAS != 0 { new_pos -= 1 } }
+            }
+        }
+        this.merge_clusters(start, new_pos + 1);
+        this.move(start, new_pos);
+        if start < base and base <= new_pos { base -= 1 }
+    }
+    // a pre-base-reordering consonant (that formed), before the base
+    if try_pref and base + 1 < end {
+        for i: in base + 1..end {
+            if gs[i]*.mask & PREF == 0 { continue }
+            f := gs[i]*.flags;
+            if f & LIGATED != 0 and f & MULTIPLIED == 0 {
+                new_pos := base;
+                if !mlym and !taml {
+                    while new_pos > start and !this.is_one_of(new_pos - 1, MATRAS | bit(IH)) { new_pos -= 1 }
+                }
+                if new_pos > start and this.is_one_of(new_pos - 1, bit(IH)) {
+                    if new_pos < end and this.is_one_of(new_pos, JOINERS) { new_pos += 1 }
+                }
+                this.merge_clusters(new_pos, i + 1);
+                this.move(i, new_pos);
+                if new_pos <= base and base < i { base += 1 }
+            }
+            break;
+        }
+    }
+    // 'init' on a left vowel sign that starts a word
+    if gs[start]*.pos == P_PRE_M {
+        word_start := start == 0;
+        if !word_start {
+            c := gs[start - 1]*.code;
+            word_start = c < 0x80 and !(c >= '0' and c <= '9' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z') or c == 0xa0;
+        }
+        if word_start { gs[start]*.mask |= INIT }
+    }
 };
