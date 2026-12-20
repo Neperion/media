@@ -1,0 +1,251 @@
+// The pointer shapes of the desktop's cursor theme, read as libXcursor
+// reads them: the theme named by XCURSOR_THEME or the X resource
+// `Xcursor.theme`, its files in ~/.local/share/icons, ~/.icons,
+// /usr/share/icons and /usr/share/pixmaps (or XCURSOR_PATH), the themes it
+// inherits from (index.theme's `Inherits=`), then "default". A cursor file
+// holds pictures at a few sizes, several in a row for an animated one;
+// x11.nox turns them into X cursors.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Frame,
+    Shape,
+    load,
+    parse,
+    resource,
+}
+
+Allocator := std.mem.Allocator;
+
+// One picture: premultiplied ARGB (0xAARRGGBB), rows from the top.
+Frame := struct {
+    width: u32,
+    height: u32,
+    hot: [2]u32,            // the point that clicks
+    delay: u32,             // milliseconds before the next frame
+    pixels: *mut []u32,
+};
+
+// A shape's pictures (one, or an animation's frames).
+Shape := struct {
+    frames: *mut []Frame,
+};
+
+Shape.free := proc(this: *mut Self, a: Allocator) {
+    for f: in this*.frames {
+        a.free(f*.pixels);
+    }
+    a.free(this*.frames);
+};
+
+// The names a theme may give each `types.Cursor` (the freedesktop names
+// first, then the older X ones), "" for none.
+NAMES: [13][4]*str = [
+    ["default"&, "left_ptr"&, "arrow"&, ""&],
+    ["text"&, "xterm"&, "ibeam"&, ""&],
+    ["pointer"&, "hand2"&, "hand1"&, "pointing_hand"&],
+    ["wait"&, "watch"&, ""&, ""&],
+    ["progress"&, "left_ptr_watch"&, "half-busy"&, ""&],
+    ["crosshair"&, "cross"&, "tcross"&, ""&],
+    ["move"&, "fleur"&, "all-scroll"&, "size_all"&],
+    ["ew-resize"&, "sb_h_double_arrow"&, "h_double_arrow"&, "size_hor"&],
+    ["ns-resize"&, "sb_v_double_arrow"&, "v_double_arrow"&, "size_ver"&],
+    ["nwse-resize"&, "size_fdiag"&, "bd_double_arrow"&, "bottom_right_corner"&],
+    ["nesw-resize"&, "size_bdiag"&, "fd_double_arrow"&, "bottom_left_corner"&],
+    ["not-allowed"&, "crossed_circle"&, "forbidden"&, "no-drop"&],
+    [""&, ""&, ""&, ""&],
+];
+
+DEFAULT_PATH := "~/.local/share/icons:~/.icons:/usr/share/icons:/usr/share/pixmaps"&;
+IMAGE: u32 = 0xfffd0002;
+MOST := 0x7fff;             // libXcursor's largest side
+
+// The theme's pictures for `shape` nearest `size` pixels, null when no
+// theme has it. `resources`: the root window's RESOURCE_MANAGER text.
+load := proc(a: Allocator, shape: types.Cursor, size: u32, resources: *[]u8) -> ?Shape {
+    names := NAMES[usize.from(types.Cursor.tag_of(shape))]&;
+    theme := std.os.getenv("XCURSOR_THEME"&)? orelse (resource(resources, "Xcursor.theme"&)? orelse "default"&);
+    s := std.Stream.blocking();
+    for name: in names {
+        if name*.len == 0 { continue }
+        if find(a, s, theme, name*, size, 0)? => got: { return got }
+        if !theme.eq("default"&) {
+            if find(a, s, "default"&, name*, size, 0)? => got: { return got }
+        }
+    }
+    return null;
+};
+
+// `name` in `theme` or the themes it inherits from (5 deep at most).
+find := proc(a: Allocator, s: std.Stream, theme: *[]u8, name: *[]u8, size: u32, depth: u32) -> ?Shape {
+    if depth > 5 or theme.len == 0 { return null }
+    paths := std.os.getenv("XCURSOR_PATH"&)? orelse DEFAULT_PATH;
+    path: [512]u8 = undefined;
+    // the theme's own cursors, in each folder
+    at: usize = 0;
+    while at <= paths.len {
+        end := at;
+        while end < paths.len and paths[end]* != ':' { end += 1 }
+        dir := paths[at..end];
+        at = end + 1;
+        file := join(path mut&, dir, theme, "/cursors/"&, name)? orelse continue;
+        bytes := std.fs.read_file(s, a, file).ok orelse continue;
+        defer a.free(bytes);
+        if parse(a, bytes, size)? => got: { return got }
+    }
+    // then the themes it inherits from, as its first index.theme says
+    at = 0;
+    while at <= paths.len {
+        end := at;
+        while end < paths.len and paths[end]* != ':' { end += 1 }
+        dir := paths[at..end];
+        at = end + 1;
+        file := join(path mut&, dir, theme, "/index.theme"&, ""&)? orelse continue;
+        bytes := std.fs.read_file(s, a, file).ok orelse continue;
+        defer a.free(bytes);
+        parents := inherits(bytes)? orelse return null;
+        from: usize = 0;
+        while from < parents.len {
+            to := from;
+            while to < parents.len and parents[to]* != ',' and parents[to]* != ';' { to += 1 }
+            parent := trim(parents[from..to]);
+            from = to + 1;
+            if parent.len == 0 or parent.eq(theme) { continue }
+            if find(a, s, parent, name, size, depth + 1)? => got: { return got }
+        }
+        return null;
+    }
+    return null;
+};
+
+// dir + "/" + theme + middle + name, "~" as $HOME; null when too long.
+join := proc(out: *mut [512]u8, dir: *[]u8, theme: *[]u8, middle: *[]u8, name: *[]u8) -> ?*[]u8 {
+    n: usize = 0;
+    put := proc(out: *mut [512]u8, n: *mut usize, part: *[]u8) -> bool {
+        if n* + part.len > out*.len { return false }
+        std.mem.copy(out[n*..n* + part.len], part);
+        n* += part.len;
+        return true;
+    };
+    if dir.len == 0 { return null }
+    rest := dir;
+    if dir[0]* == '~' {
+        home := std.os.getenv("HOME"&)? orelse return null;
+        if !put(out, n mut&, home) { return null }
+        rest = dir[1..];
+    }
+    if !put(out, n mut&, rest) or !put(out, n mut&, "/"&) or !put(out, n mut&, theme) or !put(out, n mut&, middle) or !put(out, n mut&, name) {
+        return null;
+    }
+    return out[0..n];
+};
+
+// The value of index.theme's `Inherits=` line.
+inherits := proc(text: *[]u8) -> ?*[]u8 {
+    at: usize = 0;
+    while at < text.len {
+        end := at;
+        while end < text.len and text[end]* != '\n' { end += 1 }
+        line := trim(text[at..end]);
+        at = end + 1;
+        if line.starts_with("Inherits"&) {
+            rest := trim(line[8..]);
+            if rest.len > 0 and rest[0]* == '=' { return trim(rest[1..]) }
+        }
+    }
+    return null;
+};
+
+// The value of an X resource line `name: value`, null without one.
+resource := proc(resources: *[]u8, name: *[]u8) -> ?*[]u8 {
+    at: usize = 0;
+    while at < resources.len {
+        end := at;
+        while end < resources.len and resources[end]* != '\n' { end += 1 }
+        line := resources[at..end];
+        at = end + 1;
+        if line.len > name.len and line.starts_with(name) and line[name.len]* == ':' {
+            return trim(line[name.len + 1..]);
+        }
+    }
+    return null;
+};
+
+trim := proc(text: *[]u8) -> *[]u8 {
+    from: usize = 0;
+    to := text.len;
+    while from < to and (text[from]* == ' ' or text[from]* == '\t') { from += 1 }
+    while to > from and (text[to - 1]* == ' ' or text[to - 1]* == '\t' or text[to - 1]* == '\r') { to -= 1 }
+    return text[from..to];
+};
+
+u32_at := proc(bytes: *[]u8, at: usize) -> u32 {
+    if at + 4 > bytes.len { return 0 }
+    return u32.from(bytes[at]*) | u32.from(bytes[at + 1]*) << 8 | u32.from(bytes[at + 2]*) << 16 | u32.from(bytes[at + 3]*) << 24;
+};
+
+// An Xcursor file's pictures at the nominal size nearest `size` (all of
+// that size: an animation's frames), null when it holds none or is damaged.
+parse := proc(a: Allocator, bytes: *[]u8, size: u32) -> ?Shape {
+    if bytes.len < 16 or !bytes[0..4].eq("Xcur"&) { return null }
+    header := usize.from(u32_at(bytes, 4));
+    count := usize.from(u32_at(bytes, 12));
+    if header < 16 or count == 0 or count > 1024 or header + count * 12 > bytes.len { return null }
+    // the nearest nominal size
+    best: u32 = 0;
+    frames: usize = 0;
+    for i: in 0..count {
+        entry := header + i * 12;
+        if u32_at(bytes, entry) != IMAGE { continue }
+        nominal := u32_at(bytes, entry + 4);
+        if frames == 0 or distance(nominal, size) < distance(best, size) {
+            best = nominal;
+            frames = 1;
+        } else if nominal == best {
+            frames += 1;
+        }
+    }
+    if frames == 0 { return null }
+    out := a.alloc(Frame, frames).ok orelse return null;
+    n: usize = 0;
+    for i: in 0..count {
+        entry := header + i * 12;
+        if u32_at(bytes, entry) != IMAGE or u32_at(bytes, entry + 4) != best { continue }
+        at := usize.from(u32_at(bytes, entry + 8));
+        if read_image(a, bytes, at)? => f: {
+            out[n]* = f;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        a.free(out);
+        return null;
+    }
+    return Shape{ .frames = out[0..n] };
+};
+
+distance := proc(a: u32, b: u32) -> u32 {
+    return a - b if a > b else b - a;
+};
+
+// The image chunk at `at`: header size, type, nominal size, version,
+// width, height, hot x, hot y, delay, then the pixels.
+read_image := proc(a: Allocator, bytes: *[]u8, at: usize) -> ?Frame {
+    if at + 36 > bytes.len or u32_at(bytes, at + 4) != IMAGE { return null }
+    header := usize.from(u32_at(bytes, at));
+    width := u32_at(bytes, at + 16);
+    height := u32_at(bytes, at + 20);
+    hot := [u32_at(bytes, at + 24), u32_at(bytes, at + 28)];
+    if header < 36 or width == 0 or height == 0 or width > MOST or height > MOST { return null }
+    if hot[0] >= width or hot[1] >= height { return null }
+    count := usize.from(width) * usize.from(height);
+    from := at + header;
+    if from + count * 4 > bytes.len { return null }
+    pixels := a.alloc(u32, count).ok orelse return null;
+    for p: in pixels, i: in 0.. {
+        p* = u32_at(bytes, from + i * 4);
+    }
+    return Frame{ .width = width, .height = height, .hot = hot, .delay = u32_at(bytes, at + 32), .pixels = pixels };
+};

@@ -10,6 +10,8 @@ pads := import("pads.nox");
 export {
     Window,
     Speakers,
+    Microphone,
+    sound_devices,
     seconds,
     register_frame,
 }
@@ -28,16 +30,27 @@ extern "media" media_window_title: proc(id: u32, title: [*]u8, title_len: u32);
 extern "media" media_window_size: proc(id: u32, out: [*mut]u32);
 extern "media" media_window_capture: proc(id: u32, on: bool);
 extern "media" media_window_captured: proc(id: u32) -> bool;
+extern "media" media_window_cursor: proc(id: u32, shape: u32);
+extern "media" media_window_icon: proc(id: u32, pixels: [*]u32, width: u32, height: u32);
+extern "media" media_window_keep_awake: proc(id: u32, on: bool);
+extern "media" media_screen: proc(out: [*mut]f64);
+extern "media" media_window_text_input: proc(id: u32, on: bool, x: f32, y: f32, width: f32, height: f32, inline: bool);
+extern "media" media_window_composition: proc(id: u32, out: [*mut]u8, cap: u32, caret: *mut u32) -> u32;
 extern "media" media_window_fullscreen: proc(id: u32, on: bool);
 extern "media" media_window_present: proc(id: u32, pixels: [*]u32, width: u32, height: u32);
 extern "media" media_next_event: proc(id: u32, out: [*mut]f64) -> bool;
 extern "media" media_sound_open: proc(rate: u32, channels: u32, latency: f32) -> bool;
 extern "media" media_sound_close: proc();
+extern "media" media_listen_open: proc(rate: u32, channels: u32) -> bool;
+extern "media" media_listen_close: proc();
+extern "media" media_sound_devices: proc(input: bool, out: [*mut]u8, cap: u32) -> u32;
 extern "media" media_now: proc() -> f64;
 extern "media" media_window_scale: proc(id: u32) -> f64;
 extern "media" media_pads_poll: proc();
 extern "media" media_pad_next: proc(id: u32, out: [*mut]f64) -> bool;
 extern "media" media_pad_name: proc(index: u32, out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_pad_ids: proc(index: u32) -> u32;
+extern "media" media_pad_can_rumble: proc(index: u32) -> bool;     // vendor << 16 | product, 0 when not said
 extern "media" media_pad_rumble: proc(index: u32, low: f32, high: f32, ms: f64) -> bool;
 extern "media" media_clipboard_set: proc(text: [*]u8, len: u32);
 extern "media" media_clipboard_length: proc() -> i32;
@@ -55,6 +68,9 @@ Window := struct {
     captured: bool = false,
     pads: pads.Pads = .{ },
     pad_ids: [16]types.PadId = [0].repeat(16),        // by the Gamepad API's index
+    composing: [512]u8 = [0].repeat(512),               // what an input method composes
+    composing_len: usize = 0,
+    composing_caret: usize = 0,
 };
 
 Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
@@ -99,6 +115,98 @@ Window.capture := proc(this: *mut Self, on: bool) {
     this*.captured = on;
 };
 
+// How the pointer looks over the canvas (CSS's cursors).
+Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
+    media_window_cursor(this*.id, u32.from(types.Cursor.tag_of(shape)));
+};
+
+// A text field has the keyboard (`input`: its caret's box), or none
+// has (null). In a page, input methods work only while one has: a hidden
+// text field at the caret takes the keys then.
+Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
+    if input? => t: {
+        media_window_text_input(this*.id, true, t.area[0], t.area[1], t.area[2], t.area[3], t.inline);
+    } else {
+        media_window_text_input(this*.id, false, 0.0, 0.0, 0.0, 0.0, false);
+        this*.composing_len = 0;
+        this*.composing_caret = 0;
+    }
+};
+
+// The text an input method is composing (see `TextInput.inline`).
+Window.composition := proc(this: *Self) -> types.Composition {
+    return .{ .text = (*str).from_unchecked(this*.composing&[0..this*.composing_len]), .caret = this*.composing_caret };
+};
+
+// A page is where the browser put it: its canvas has no place on the
+// desktop to read or change, no frame, and can't be minimized.
+Window.position := proc(this: *Self) -> [2]i32 {
+    _ = this;
+    return [0, 0];
+};
+Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
+    _ = this;
+    _ = x;
+    _ = y;
+};
+Window.resize := proc(this: *mut Self, width: u32, height: u32) {
+    _ = this;
+    _ = width;
+    _ = height;
+};
+Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
+    _ = this;
+    _ = min;
+    _ = max;
+};
+Window.minimize := proc(this: *mut Self) { _ = this };
+Window.maximize := proc(this: *mut Self) { _ = this };
+Window.restore := proc(this: *mut Self) { _ = this };
+Window.set_borderless := proc(this: *mut Self, on: bool) {
+    _ = this;
+    _ = on;
+};
+Window.set_on_top := proc(this: *mut Self, on: bool) {
+    _ = this;
+    _ = on;
+};
+Window.flash := proc(this: *mut Self) { _ = this };
+
+// The page's icon (its tab's): `pixels` 0xAARRGGBB, rows from the top.
+Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    if width == 0 or height == 0 or width > 512 or height > 512 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return }
+    media_window_icon(this*.id, pixels.ptr, width, height);
+};
+
+// Keeps the screen on while true (the Screen Wake Lock API, where the
+// browser has it; it lets go when the page is hidden and is taken again
+// when it shows).
+Window.keep_awake := proc(this: *mut Self, on: bool) {
+    media_window_keep_awake(this*.id, on);
+};
+
+// The screen the page is on (a page sees that one only), in pixels:
+// window.screen's size and available part, times devicePixelRatio.
+Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []types.Screen {
+    _ = this;
+    if out.len == 0 { return out }
+    r: [9]f64 = [0.0].repeat(9);
+    media_screen(r mut&[0..].ptr);
+    screen := out[0];
+    screen* = .{ .primary = true, .scale = f32.from(r[8]) };
+    screen*.bounds = [i32.from(r[0]), i32.from(r[1]), i32.from(r[2]), i32.from(r[3])];
+    screen*.usable = [i32.from(r[4]), i32.from(r[5]), i32.from(r[6]), i32.from(r[7])];
+    return out[0..1];
+};
+
+// A page can't move the pointer: false.
+Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
+    _ = this;
+    _ = x;
+    _ = y;
+    return false;
+};
+
 // Fullscreen, which a page too gets only after a click or a key.
 Window.fullscreen := proc(this: *Self, on: bool) {
     media_window_fullscreen(this*.id, on);
@@ -123,6 +231,12 @@ Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
             n += 1;
             switch e {
                 .focus => on: do { this*.pads mut&.focus(on) }
+                .composition do {
+                    caret: u32 = 0;
+                    n := media_window_composition(this*.id, this*.composing mut&[0..].ptr, u32.from(this*.composing.len), caret mut&);
+                    this*.composing_len = usize.from(n);
+                    this*.composing_caret = usize.from(caret);
+                }
                 else { }
             }
         }
@@ -146,13 +260,24 @@ Window.read_pads := proc(this: *mut Self) {
             1 do {
                 name: [64]u8 = undefined;
                 len := media_pad_name(u32.from(index), name mut&[0..].ptr, 64);
-                this*.pad_ids[index] = this*.pads mut&.add(name&[0..usize.from(len)])? orelse 0;
+                ids := media_pad_ids(u32.from(index));
+                this*.pad_ids[index] = this*.pads mut&.add(name&[0..usize.from(len)], u16.from(ids >> 16), u16.from(ids & 0xffff))? orelse 0;
+                if this*.pads mut&.find(this*.pad_ids[index])? => g: { g*.can.rumble = media_pad_can_rumble(u32.from(index)) }
             }
             2 do {
                 this*.pads mut&.remove(id);
                 this*.pad_ids[index] = 0;
             }
-            3 do { this*.pads mut&.button(id, usize.from(r[2]), r[3] != 0.0) }
+            3 do {
+                // the standard layout's button 17: a PlayStation pad's touchpad, else capture or share
+                b := usize.from(r[2]);
+                if b == 15 {
+                    if this*.pads mut&.find(id)? => g: {
+                        if g*.kind == .ps3 or g*.kind == .ps4 or g*.kind == .ps5 { b = 16 }
+                    }
+                }
+                this*.pads mut&.button(id, b, r[3] != 0.0);
+            }
             4 do { this*.pads mut&.axis(id, usize.from(r[2]), f32.from(r[3])) }
             else { }
         }
@@ -172,6 +297,27 @@ Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, du
             return media_pad_rumble(u32.from(index), low, high, f64.from(duration) * 1000.0);
         }
     }
+    return false;
+};
+
+// Not in a page yet (the Gamepad API has no such thing; WebHID could).
+Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
+    _ = this; _ = pad; _ = side; _ = bands; _ = duration;
+    return false;
+};
+
+Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
+    _ = this; _ = pad; _ = r; _ = g; _ = b;
+    return false;
+};
+
+Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
+    _ = this; _ = pad; _ = n;
+    return false;
+};
+
+Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
+    _ = this; _ = pad; _ = which; _ = effect;
     return false;
 };
 
@@ -222,11 +368,14 @@ decode := proc(r: *[6]f64) -> ?Event {
         }
         3 do { return Event{ .text = u32.from(r*[1]) } }
         4 do { return Event{ .motion = .{ .x = f32.from(r*[1]), .y = f32.from(r*[2]), .dx = f32.from(r*[3]), .dy = f32.from(r*[4]) } } }
-        5 do { return Event{ .button = .{ .button = types.Button.from(u8.from(r*[1])), .down = r*[2] != 0.0, .x = f32.from(r*[3]), .y = f32.from(r*[4]) } } }
+        5 do { return Event{ .button = .{ .button = types.Button.from(u8.from(r*[1])), .down = r*[2] != 0.0, .x = f32.from(r*[3]), .y = f32.from(r*[4]), .clicks = u8.from(std.math.clamp(r*[5], 1.0, 255.0)) } } }
         6 do { return Event{ .wheel = .{ .dx = f32.from(r*[1]), .dy = f32.from(r*[2]) } } }
         7 do { return Event{ .resized = [u32.from(r*[1]), u32.from(r*[2])] } }
         8 do { return Event{ .focus = r*[1] != 0.0 } }
         9 do { return Event{ .scale = f32.from(r*[1]) } }
+        10 do { return .composition }
+        11 do { return Event{ .pointer_inside = r*[1] != 0.0 } }
+        12 do { return .sound_devices }
         else { return null }
     }
 };
@@ -274,6 +423,9 @@ Speakers := struct {
 
 with T: type {
     Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
+        if options.device != null {
+            return .{ .sound = "a page plays on the default device only"& };
+        }
         if options.channels < 1 or options.channels > 2 {
             return .{ .sound = "a page plays one or two channels"& };
         }
@@ -307,4 +459,76 @@ extern media_sound := proc(frames: u32) -> [*]f32 {
         std.mem.set(block, 0.0);
     }
     return block.ptr;
+};
+
+// ---------------------------------------------------------------- the microphone
+
+static listen_state: usize = 0;
+static listen_capture: ?*proc(usize, *[]f32) = null;
+static listen_channels: usize = 1;
+static listen_block: [1024 * 2]f32 = undefined;
+
+// Sound coming in from a microphone: the browser asks the person first
+// (and which microphone), so the default device only. `capture(state,
+// block)` is called between frames with what came since the last.
+Microphone := struct {
+    rate: u32,
+    channels: u32,
+};
+
+with T: type {
+    Microphone.open := proc(options: SoundOptions, state: *mut T, capture: proc(*mut T, *[]f32)) -> Result(MediaError, Self) {
+        if options.device != null {
+            return .{ .sound = "a page listens to the microphone the person picks"& };
+        }
+        if options.channels < 1 or options.channels > 2 {
+            return .{ .sound = "a page listens in one or two channels"& };
+        }
+        if !media_listen_open(options.rate, options.channels) {
+            return .{ .sound = "the page can't listen"& };
+        }
+        each := proc(at: usize, block: *[]f32) {
+            capture((*mut T).from(at), block);
+        };
+        listen_state = usize.from(state);
+        listen_capture = each&;
+        listen_channels = usize.from(options.channels);
+        return Self{ .rate = options.rate, .channels = options.channels };
+    };
+}
+
+Microphone.close := proc(this: *mut Self) {
+    media_listen_close();
+    listen_capture = null;
+    this* = undefined;
+};
+
+// Where the page puts `frames` frames heard (0: too many).
+extern media_heard_space := proc(frames: u32) -> usize {
+    if usize.from(frames) * listen_channels > listen_block.len { return 0 }
+    return usize.from(listen_block mut&[0..].ptr);
+};
+
+// They are there: to the program.
+extern media_heard := proc(frames: u32) {
+    n := std.math.min(usize.from(frames) * listen_channels, listen_block.len);
+    if listen_capture? => capture: { capture*(listen_state, listen_block&[0..n]) }
+};
+
+// The speakers (or microphones) the browser tells of: their names only
+// once the page may use a microphone.
+sound_devices := proc(out: *mut []types.SoundDevice, input: bool) -> *mut []types.SoundDevice {
+    bytes: [4096]u8 = undefined;
+    count := usize.from(media_sound_devices(input, bytes mut&[0..].ptr, bytes.len));
+    at: usize = 0;
+    n: usize = 0;
+    while n < count and n < out.len and at + 2 <= bytes.len {
+        length := usize.from(bytes[at]);
+        if at + 2 + length > bytes.len { break }
+        out[n]* = .{ .input = input, .default = bytes[at + 1] != 0 };
+        out[n].set_name(bytes&[at + 2..at + 2 + length]);
+        at += 2 + length;
+        n += 1;
+    }
+    return out[0..n];
 };

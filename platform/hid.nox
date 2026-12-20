@@ -1,0 +1,353 @@
+// Gamepads media drives itself over HID, as SDL's HIDAPI drivers do: Sony's
+// DualSense and DualShock 4, Nintendo's Switch Pro Controller and Joy-Cons.
+// It reads their reports and writes theirs (hid/sony.nox, hid/nintendo.nox),
+// so their motion sensors, touchpads, lights, adaptive triggers and
+// Nintendo's rumble are there on every system, and the system's own pad
+// interface (XInput on Windows, which doesn't see them) isn't needed. The
+// transport is the system's: hidraw on Linux, hid.dll on Windows.
+//
+// A left and a right Joy-Con make one pad (`.joycon_pair`), as a browser
+// makes them; one alone is a pad of its own (`.joycon_left`, `.joycon_right`).
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+types := import("types.nox");
+pads := import("pads.nox");
+device := import("hid/device.nox");
+sony := import("hid/sony.nox");
+nintendo := import("hid/nintendo.nox");
+port := import("hidwin.nox" if builtin.target.os == .windows else "hidraw.nox");
+
+export {
+    Hid,
+    wanted,
+}
+
+PadId := types.PadId;
+Device := device.Device;
+MAX := 8;
+LOOK_EVERY: f64 = 1.0;           // seconds between looks for new devices
+
+// The pads media drives, by USB vendor and product.
+wanted := proc(vendor: u16, product: u16) -> bool {
+    switch vendor {
+        0x054c do {
+            switch product {
+                0x05c4, 0x09cc, 0x0ba0 do { return true }       // DualShock 4 (and its USB dongle)
+                0x0ce6, 0x0df2 do { return true }               // DualSense, DualSense Edge
+                else { return false }
+            }
+        }
+        0x057e do {
+            switch product {
+                0x2006, 0x2007, 0x2009 do { return true }       // Joy-Con (L), (R), Pro Controller
+                else { return false }
+            }
+        }
+        else { return false }
+    }
+};
+
+// One device open.
+Slot := struct {
+    used: bool = false,
+    key: u64 = 0,
+    handle: port.Handle = port.NO_HANDLE,
+    vendor: u16 = 0,
+    product: u16 = 0,
+    dev: Device = .{ },
+    pad: PadId = 0,
+    partner: usize = MAX,           // a Joy-Con: the other one of its pair
+};
+
+Hid := struct {
+    slots: [MAX]Slot = [Slot{ }].repeat(MAX),
+    next_look: f64 = 0.0,
+    out: device.Out = .{ },
+};
+
+// Any device open (the backend then looks at them often).
+Hid.any := proc(this: *Self) -> bool {
+    for s: in this*.slots& {
+        if s*.used { return true }
+    }
+    return false;
+};
+
+// Whether media drives (or could drive now) the pad with these USB
+// numbers: evdev then leaves it alone (else it would be there twice).
+Hid.claims := proc(this: *mut Self, p: *mut pads.Pads, vendor: u16, product: u16, now: f64) -> bool {
+    if !wanted(vendor, product) { return false }
+    this.look(p, now);
+    for s: in this*.slots& {
+        if s*.used and s*.vendor == vendor and s*.product == product { return true }
+    }
+    return false;
+};
+
+// What the devices said since the last call, into `p`; what the program
+// asked of them, out to them. `now`: media.seconds().
+Hid.update := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
+    if now >= this*.next_look {
+        this.look(p, now);
+    }
+    for i: in 0..MAX {
+        if !this*.slots[i].used { continue }
+        if !this.read_slot(p, i, now) {
+            this.drop(p, i);
+            continue;
+        }
+        this.drive(i, now);
+    }
+};
+
+// New devices.
+Hid.look := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
+    this*.next_look = now + LOOK_EVERY;
+    held: [MAX]u64 = [0].repeat(MAX);
+    count: usize = 0;
+    for s: in this*.slots& {
+        if s*.used {
+            held[count] = s*.key;
+            count += 1;
+        }
+    }
+    found: [MAX]port.Found = [port.Found{ }].repeat(MAX);
+    n := port.list(held&[0..count], wanted, found mut&[..]);
+    for f: in found&[0..n] {
+        free := MAX;
+        for s: in this*.slots&, i: usize in 0.. {
+            if !s*.used and free == MAX { free = i }
+        }
+        if free == MAX { return }
+        h := port.open_found(f)? orelse continue;
+        kind := types.pad_kind(f*.vendor, f*.product, ""&);
+        this*.slots[free] = .{
+            .used = true, .key = f*.key, .handle = h, .vendor = f*.vendor, .product = f*.product,
+            .dev = .{ .kind = kind, .bluetooth = f*.bluetooth },
+        };
+        this.give_pad(p, free);
+    }
+};
+
+name_of := proc(kind: types.PadKind) -> *str {
+    switch kind {
+        .ps5 do { return "DualSense Wireless Controller"& }
+        .ps4 do { return "DualShock 4 Wireless Controller"& }
+        .joycon_left do { return "Joy-Con (L)"& }
+        .joycon_right do { return "Joy-Con (R)"& }
+        .joycon_pair do { return "Joy-Con L+R"& }
+        else { return "Pro Controller"& }
+    }
+};
+
+// The pad a new device is: a Joy-Con joins one of the other side that is
+// alone (that one's pad goes, the pair's comes).
+Hid.give_pad := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
+    s := this*.slots mut&[i];
+    kind := s*.dev.kind;
+    if kind == .joycon_left or kind == .joycon_right {
+        other: types.PadKind = .joycon_right if kind == .joycon_left else .joycon_left;
+        for o: in this*.slots mut&, j: usize in 0.. {
+            if j != i and o*.used and o*.dev.kind == other and o*.partner == MAX {
+                p.remove(o*.pad);
+                pair := p.add(name_of(.joycon_pair), 0x057e, 0x200e)? orelse 0;
+                o*.pad = pair;
+                o*.partner = i;
+                s*.pad = pair;
+                s*.partner = j;
+                this.describe(p, i);
+                return;
+            }
+        }
+    }
+    s*.pad = p.add(name_of(kind), s*.vendor, s*.product)? orelse 0;
+    this.describe(p, i);
+};
+
+// What the pad can do and how it is connected.
+Hid.describe := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
+    s := this*.slots&[i];
+    g := p.find(s*.pad)? orelse return;
+    sonyish := s*.vendor == 0x054c;
+    g*.can = .{
+        .rumble = true,
+        .motion = true,
+        .touchpad = sonyish,
+        .light = sonyish,
+        .player_lights = s*.dev.kind != .ps4,
+        .trigger_effects = s*.dev.kind == .ps5,
+        .hd_rumble = !sonyish,
+    };
+    g*.wireless = s*.dev.bluetooth;
+};
+
+// A device gone: its pad goes; a Joy-Con's partner gets a pad of its own.
+Hid.drop := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
+    s := this*.slots mut&[i];
+    port.close_handle(s*.handle);
+    p.remove(s*.pad);
+    partner := s*.partner;
+    s* = Slot{ };
+    if partner < MAX {
+        o := this*.slots mut&[partner];
+        o*.partner = MAX;
+        o*.pad = p.add(name_of(o*.dev.kind), o*.vendor, o*.product)? orelse 0;
+        o*.dev.dirty = true;
+        this.describe(p, partner);
+    }
+};
+
+// The device's reports since the last call; false when it is gone.
+Hid.read_slot := proc(this: *mut Self, p: *mut pads.Pads, i: usize, now: f64) -> bool {
+    buffer: [512]u8 = undefined;
+    for _ in 0..64 {
+        s := this*.slots mut&[i];
+        switch port.read_report(s*.handle, buffer mut&[..]) {
+            .nothing do { return true }
+            .gone do { return false }
+            .report => n: do {
+                r := device.Reading{ };
+                report := buffer&[0..n];
+                said := false;
+                if s*.vendor == 0x054c {
+                    said = sony.input(s*.dev mut&, report, now, r mut&);
+                } else {
+                    said = nintendo.input(s*.dev mut&, report, now, r mut&);
+                }
+                if said { this.apply(p, i, r&) }
+            }
+        }
+    }
+    return true;
+};
+
+// A reading into the pad.
+Hid.apply := proc(this: *mut Self, p: *mut pads.Pads, i: usize, r: *device.Reading) {
+    s := this*.slots&[i];
+    for b: in 0..device.PAD_BUTTONS {
+        if r*.has[b] { p.button(s*.pad, b, r*.buttons[b]) }
+    }
+    for a: in 0..device.PAD_AXES {
+        if r*.has_axis[a] { p.axis(s*.pad, a, r*.axes[a]) }
+    }
+    g := p.find(s*.pad)? orelse return;
+    if r*.motion? => m: {
+        // a pair: the left Joy-Con's in `motion`, the right one's in `motion2`
+        if s*.partner < MAX and s*.dev.kind == .joycon_right {
+            g*.motion2 = m;
+        } else {
+            g*.motion = m;
+        }
+    }
+    if r*.touches? => t: { g*.touches = t }
+    if r*.has_battery and !(s*.partner < MAX and s*.dev.kind == .joycon_right) {
+        g*.battery = r*.battery;
+        g*.charging = r*.charging;
+    }
+};
+
+// Start-up steps, then output reports when the program asked for
+// something (or a rumble ran out).
+Hid.drive := proc(this: *mut Self, i: usize, now: f64) {
+    s := this*.slots mut&[i];
+    d := s*.dev mut&;
+    sonyish := s*.vendor == 0x054c;
+    if !d*.ready {
+        for _ in 0..4 {
+            ask := sony.start(d, now, this*.out mut&) if sonyish else nintendo.start(d, now, this*.out mut&);
+            switch ask {
+                .nothing do { return }
+                .write => n: do {
+                    _ = port.write_report(s*.handle, this*.out.bytes&[0..n]);
+                    return;
+                }
+                .feature => f: do {
+                    buffer: [64]u8 = [0].repeat(64);
+                    got := port.get_feature(s*.handle, f.id, buffer mut&[0..f.len]);
+                    sony.feature(d, buffer&[0..got]);
+                }
+            }
+        }
+        return;
+    }
+    if d*.rumble_until > 0.0 and now >= d*.rumble_until {
+        d*.rumble_until = 0.0;
+        d*.low = 0.0;
+        d*.high = 0.0;
+        d*.hd_on = false;
+        d*.dirty = true;
+    }
+    // (a Switch pad stops rumbling without fresh packets: keep them coming)
+    keep := !sonyish and d*.rumble_until > 0.0 and now - d*.sent_at > 0.05;
+    if !d*.dirty and !keep { return }
+    d*.dirty = false;
+    d*.sent_at = now;
+    n := sony.output(d, this*.out mut&) if sonyish else nintendo.output(d, this*.out mut&);
+    _ = port.write_report(s*.handle, this*.out.bytes&[0..n]);
+};
+
+// The devices of a pad (a pair has two): calls `f` with each.
+Hid.each := proc(this: *mut Self, pad: PadId, f: proc(*mut Device)) -> bool {
+    any := false;
+    if pad == 0 { return false }
+    for s: in this*.slots mut& {
+        if s*.used and s*.pad == pad {
+            f(s*.dev mut&);
+            s*.dev.dirty = true;
+            any = true;
+        }
+    }
+    return any;
+};
+
+Hid.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, seconds: f32, now: f64) -> bool {
+    return this.each(pad, proc(d: *mut Device) {
+        d*.low = low;
+        d*.high = high;
+        d*.hd_on = false;
+        d*.rumble_until = now + f64.from(seconds) if low > 0.0 or high > 0.0 else 0.0;
+    });
+};
+
+// Nintendo's rumble: per side, a low band and a high band, each a
+// frequency (Hz) and a strength (0 to 1). `side`: 0 left, 1 right, 2 both.
+Hid.rumble_hd := proc(this: *mut Self, pad: PadId, side: u32, bands: [4]f32, seconds: f32, now: f64) -> bool {
+    return this.each(pad, proc(d: *mut Device) {
+        if d*.kind == .ps4 or d*.kind == .ps5 { return }
+        if !d*.hd_on {
+            d*.hd = [[160.0, 0.0, 320.0, 0.0], [160.0, 0.0, 320.0, 0.0]];
+        }
+        // a Joy-Con of a pair is one side
+        for k: in 0..2 {
+            mine := (d*.kind == .joycon_left and k == 0) or (d*.kind == .joycon_right and k == 1) or (d*.kind != .joycon_left and d*.kind != .joycon_right);
+            if mine and (side == 2 or side == u32.from(k)) {
+                d*.hd[k] = bands;
+            }
+        }
+        d*.hd_on = true;
+        d*.rumble_until = now + f64.from(seconds);
+    });
+};
+
+Hid.light := proc(this: *mut Self, pad: PadId, r: u8, g: u8, b: u8) -> bool {
+    return this.each(pad, proc(d: *mut Device) { d*.light = [r, g, b] });
+};
+
+Hid.player := proc(this: *mut Self, pad: PadId, n: u8) -> bool {
+    return this.each(pad, proc(d: *mut Device) { d*.player = n });
+};
+
+// `which`: 0 the left trigger, 1 the right.
+Hid.trigger_effect := proc(this: *mut Self, pad: PadId, which: usize, effect: types.TriggerEffect) -> bool {
+    return this.each(pad, proc(d: *mut Device) { d*.triggers[which & 1] = effect });
+};
+
+Hid.close_all := proc(this: *mut Self) {
+    for s: in this*.slots mut& {
+        if s*.used {
+            port.close_handle(s*.handle);
+            s* = Slot{ };
+        }
+    }
+};

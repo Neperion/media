@@ -39,12 +39,33 @@ const KEYS = (() => {
 // middle, right, back, forward).
 const BUTTON = [1, 2, 3, 4, 5];
 
-const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9;
+const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12;
 
 // Gamepads, the Gamepad API's "standard" layout: its button i is
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
 const PAD_BUTTON = [0, 1, 2, 3, 9, 10, -1, -1, 4, 6, 7, 8, 11, 12, 13, 14, 5, 15];
 const PAD_ADDED = 1, PAD_REMOVED = 2, PAD_BUTTON_EVENT = 3, PAD_AXIS = 4;
+
+// A Gamepad API id as the pad's name and its USB numbers (vendor << 16 |
+// product, 0 when not said): Chrome writes "Joy-Con L+R (STANDARD GAMEPAD
+// Vendor: 057e Product: 200e)", Firefox "057e-200e-Joy-Con L+R".
+function padName(id) {
+    let name = id, ids = 0;
+    const chrome = /\s*\(([^()]*)\)\s*$/.exec(id);
+    if (chrome && /STANDARD GAMEPAD|Vendor:/i.test(chrome[1])) {
+        name = id.slice(0, chrome.index);
+        const numbers = /Vendor:\s*([0-9a-f]{1,4})\s+Product:\s*([0-9a-f]{1,4})/i.exec(chrome[1]);
+        if (numbers) ids = (parseInt(numbers[1], 16) << 16 | parseInt(numbers[2], 16)) >>> 0;
+        if (/XInput/i.test(chrome[1]) && !/xbox|xinput/i.test(name)) name += " (XInput)";
+    } else {
+        const firefox = /^([0-9a-f]{1,4})-([0-9a-f]{1,4})-(.*)$/i.exec(id);
+        if (firefox) {
+            ids = (parseInt(firefox[1], 16) << 16 | parseInt(firefox[2], 16)) >>> 0;
+            name = firefox[3];
+        }
+    }
+    return { name: name.trim() || id, ids };
+}
 
 function modsOf(e) {
     return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0)
@@ -60,6 +81,11 @@ export class Media {
         this.memory = null;
         this.sound = null;              // { context, node, rate, channels, latency, sent, played }
         this.soundWanted = null;
+        this.mic = null;                // { context, stream, node, rate, channels, queue }
+        this.listenWanted = null;
+        this.soundDevices = [];
+        this.findSoundDevices(true);
+        navigator.mediaDevices?.addEventListener?.("devicechange", () => this.findSoundDevices(true));
         this.workletUrl = options.workletUrl ?? new URL("media-sound.js", import.meta.url);
         this.running = false;
         this.start0 = performance.now();
@@ -109,8 +135,50 @@ export class Media {
                     if (w.wantCapture) w.canvas.requestPointerLock?.()?.catch?.(() => { });
                     else if (document.pointerLockElement === w.canvas) document.exitPointerLock();
                 },
+                media_window_cursor(id, shape) {
+                    const w = self.windows[id];
+                    const css = ["default", "text", "pointer", "wait", "progress", "crosshair", "move",
+                        "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "not-allowed", "none"];
+                    if (w) w.canvas.style.cursor = css[shape] ?? "default";
+                },
                 media_window_captured(id) {
                     return self.windows[id]?.wantCapture ? 1 : 0;
+                },
+                media_window_text_input(id, on, x, y, width, height, inline) {
+                    const w = self.windows[id];
+                    if (w) self.textInput(w, Boolean(on), x, y, width, height, Boolean(inline));
+                },
+                media_window_icon(id, pixels, width, height) {
+                    const src = new Uint32Array(self.memory.buffer, pixels >>> 0, (width >>> 0) * (height >>> 0));
+                    const c = document.createElement("canvas");
+                    c.width = width >>> 0;
+                    c.height = height >>> 0;
+                    const image = new ImageData(c.width, c.height);
+                    for (let i = 0; i < src.length; i++) {
+                        const v = src[i];
+                        image.data.set([(v >>> 16) & 255, (v >>> 8) & 255, v & 255, v >>> 24], i * 4);
+                    }
+                    c.getContext("2d").putImageData(image, 0, 0);
+                    let link = document.querySelector("link[rel~='icon']");
+                    if (!link) { link = document.createElement("link"); link.rel = "icon"; document.head.appendChild(link); }
+                    link.href = c.toDataURL("image/png");
+                },
+                media_screen(out) {
+                    const k = devicePixelRatio, s = screen;
+                    const o = new Float64Array(self.memory.buffer, out >>> 0, 9);
+                    o.set([(s.left ?? 0) * k, (s.top ?? 0) * k, s.width * k, s.height * k,
+                        (s.availLeft ?? 0) * k, (s.availTop ?? 0) * k, s.availWidth * k, s.availHeight * k, k]);
+                },
+                media_window_keep_awake(id, on) {
+                    self.awake = Boolean(on);
+                    self.holdAwake();
+                },
+                media_window_composition(id, out, cap, caret) {
+                    const w = self.windows[id];
+                    const bytes = new TextEncoder().encode(w?.composition ?? "").subarray(0, cap >>> 0);
+                    new Uint8Array(self.memory.buffer, out >>> 0, bytes.length).set(bytes);
+                    new Uint32Array(self.memory.buffer, caret >>> 0, 1)[0] = Math.min(w?.compositionCaret ?? 0, bytes.length);
+                    return bytes.length;
                 },
                 media_window_fullscreen(id, on) {
                     const w = self.windows[id];
@@ -143,6 +211,33 @@ export class Media {
                     self.sound?.context.close();
                     self.sound = null;
                 },
+                media_listen_open(rate, channels) {
+                    if (typeof AudioContext === "undefined" || !navigator.mediaDevices?.getUserMedia) return 0;
+                    self.listenWanted = { rate: rate >>> 0, channels: channels >>> 0 };
+                    self.startListening();
+                    return 1;
+                },
+                media_listen_close() {
+                    self.listenWanted = null;
+                    self.stopListening();
+                },
+                media_sound_devices(input, out, cap) {
+                    // names as the browser gives them (empty until the page may
+                    // use a microphone), the default first
+                    const list = self.soundDevices.filter((d) => d.kind === (input ? "audioinput" : "audiooutput"));
+                    const bytes = new Uint8Array(self.memory.buffer, out >>> 0, cap >>> 0);
+                    let at = 0, n = 0;
+                    for (const d of list) {
+                        const name = new TextEncoder().encode((d.label || (d.deviceId === "default" ? "Default" : "")).slice(0, 120));
+                        if (at + name.length + 2 > bytes.length) break;
+                        bytes[at] = name.length;
+                        bytes[at + 1] = d.deviceId === "default" ? 1 : 0;
+                        bytes.set(name, at + 2);
+                        at += name.length + 2;
+                        n++;
+                    }
+                    return n;
+                },
                 media_now() { return performance.now() - self.start0; },
                 media_window_scale(id) { return self.windows[id]?.scale ?? devicePixelRatio; },
                 media_pads_poll() { self.updatePads(); },
@@ -159,6 +254,12 @@ export class Media {
                     const n = Math.min(bytes.length, cap >>> 0);
                     new Uint8Array(self.memory.buffer, out >>> 0, n).set(bytes.subarray(0, n));
                     return n;
+                },
+                media_pad_can_rumble(index) {
+                    return self.padsSeen[index]?.pad?.vibrationActuator?.playEffect ? 1 : 0;
+                },
+                media_pad_ids(index) {
+                    return self.padsSeen[index]?.ids ?? 0;
                 },
                 media_pad_rumble(index, low, high, ms) {
                     const effect = { duration: Math.round(ms), strongMagnitude: Math.min(Math.max(low, 0), 1), weakMagnitude: Math.min(Math.max(high, 0), 1) };
@@ -203,6 +304,7 @@ export class Media {
         const sound = (now) => {
             if (!this.running) return;
             this.feedSound((now - last) / 1000);
+            this.giveHeard();
             last = now;
             requestAnimationFrame(sound);
         };
@@ -238,13 +340,13 @@ export class Media {
         for (let i = 0; i < Math.max(pads.length, seen.length); i++) {
             const p = pads[i]?.connected ? pads[i] : null;
             let s = seen[i];
-            if (s && (!p || p.id !== s.name)) {
+            if (s && (!p || p.id !== s.id)) {
                 records.push([PAD_REMOVED, i]);
                 seen[i] = s = null;
             }
             if (!p) continue;
             if (!s) {
-                s = seen[i] = { name: p.id, pad: p, buttons: new Array(16).fill(false), axes: new Array(6).fill(0) };
+                s = seen[i] = { id: p.id, ...padName(p.id), pad: p, buttons: new Array(16).fill(false), axes: new Array(6).fill(0) };
                 records.push([PAD_ADDED, i]);
             }
             s.pad = p;
@@ -297,6 +399,57 @@ export class Media {
         return id;
     }
 
+    // The screen wake lock while a program wants it: browsers drop it
+    // when the page is hidden, so it is asked for again when it shows.
+    holdAwake() {
+        if (!this.awakeWatched) {
+            this.awakeWatched = true;
+            document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") this.holdAwake(); });
+        }
+        if (this.awake && !this.wakeLock && navigator.wakeLock) {
+            navigator.wakeLock.request("screen").then((lock) => {
+                this.wakeLock = lock;
+                lock.addEventListener("release", () => { this.wakeLock = null; });
+                if (!this.awake) lock.release();
+            }).catch(() => { });
+        } else if (!this.awake && this.wakeLock) {
+            this.wakeLock.release();
+            this.wakeLock = null;
+        }
+    }
+
+    // A text field of the program has the keyboard, its caret at x, y
+    // (width, height) in canvas pixels: a hidden textarea there takes the
+    // keys, so that input methods work (a canvas gets none) and put their
+    // candidates by the caret. Not `inline`: the textarea shows what is
+    // being composed itself.
+    textInput(w, on, x, y, width, height, inline) {
+        const c = w.canvas;
+        if (!on) {
+            w.textOn = false;
+            if (w.input) {
+                const had = document.activeElement === w.input;
+                w.input.style.left = "-1000px";
+                w.input.blur();
+                if (had) c.focus({ preventScroll: true });
+            }
+            return;
+        }
+        w.input ??= w.makeInput();
+        const t = w.input;
+        const r = c.getBoundingClientRect();
+        const kx = r.width / Math.max(c.width, 1), ky = r.height / Math.max(c.height, 1);
+        const h = Math.max(height * ky, 12);
+        Object.assign(t.style, {
+            left: `${r.left + x * kx}px`, top: `${r.top + y * ky}px`, height: `${h}px`, fontSize: `${h * 0.8}px`,
+            width: inline ? "1px" : "12em", opacity: "0",
+            background: inline ? "transparent" : "#20242e", color: inline ? "transparent" : "#e8ecf4", caretColor: inline ? "transparent" : "auto",
+        });
+        w.textOn = true;
+        w.inline = inline;
+        if (document.activeElement === c) t.focus({ preventScroll: true });
+    }
+
     closeWindow(id) {
         const w = this.windows[id];
         if (!w) return;
@@ -317,7 +470,9 @@ export class Media {
             target.addEventListener(kind, f, options);
             handlers.push(() => target.removeEventListener(kind, f, options));
         };
-        on(c, "keydown", (e) => {
+        const keydown = (e) => {
+            // a key an input method takes: its composition says what it does
+            if (e.isComposing || e.keyCode === 229) return;
             const code = KEYS[e.code] ?? 0;
             push(KEY, code, 1, e.repeat ? 1 : 0, modsOf(e));
             if (e.key.length >= 1 && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey) {
@@ -327,13 +482,60 @@ export class Media {
             // keys the page would act on (scrolling, the find bar, tabbing
             // away) are the program's
             if (!e.ctrlKey && !e.metaKey && !(e.code.startsWith("F") && e.code.length <= 3)) e.preventDefault();
-        });
-        on(c, "keyup", (e) => {
+        };
+        const keyup = (e) => {
+            if (e.isComposing || e.keyCode === 229) return;
             const code = KEYS[e.code] ?? 0;
             w.held.delete(code);
             push(KEY, code, 0, 0, modsOf(e));
             e.preventDefault();
-        });
+        };
+        on(c, "keydown", keydown);
+        on(c, "keyup", keyup);
+        // the focus is the window's while on the canvas or its text field
+        const ours = (el) => el === c || (el && el === w.input);
+        const focus = (e) => { if (!ours(e.relatedTarget)) push(FOCUS, 1); };
+        const blur = (e) => {
+            if (ours(e.relatedTarget)) return;
+            // keys held when the focus went stay down otherwise
+            for (const code of w.held) push(KEY, code, 0, 0, 0);
+            w.held.clear();
+            push(FOCUS, 0);
+        };
+        // the text field an input method types into (made the first time a
+        // program says where text goes): keys as on the canvas, and what it
+        // composes
+        w.makeInput = () => {
+            const t = document.createElement("textarea");
+            t.setAttribute("autocomplete", "off");
+            t.setAttribute("autocapitalize", "off");
+            t.setAttribute("spellcheck", "false");
+            t.setAttribute("aria-hidden", "true");
+            Object.assign(t.style, { position: "fixed", margin: "0", padding: "0 2px", border: "none", outline: "none", resize: "none",
+                overflow: "hidden", whiteSpace: "nowrap", pointerEvents: "none", zIndex: "10", font: "inherit", lineHeight: "1" });
+            document.body.appendChild(t);
+            on(t, "keydown", keydown);
+            on(t, "keyup", keyup);
+            on(t, "focus", focus);
+            on(t, "blur", blur);
+            on(t, "compositionstart", () => { if (!w.inline) t.style.opacity = "1"; });
+            const compose = (text) => {
+                if (text === (w.composition ?? "")) return;
+                w.composition = text;
+                w.compositionCaret = new TextEncoder().encode(text).length;
+                push(COMPOSITION);
+            };
+            on(t, "compositionupdate", (e) => compose(e.data ?? ""));
+            on(t, "compositionend", (e) => {
+                t.style.opacity = "0";
+                compose("");
+                for (const ch of e.data ?? "") push(TEXT, ch.codePointAt(0));
+                t.value = "";
+            });
+            on(t, "input", (e) => { if (!e.isComposing) t.value = ""; });
+            handlers.push(() => t.remove());
+            return t;
+        };
         on(c, "pointermove", (e) => {
             const [x, y] = where(e);
             // where it comes back into the canvas moves it by 0
@@ -343,17 +545,25 @@ export class Media {
             w.last = [x, y];
             push(MOTION, x, y, dx, dy);
         });
-        on(c, "pointerleave", () => { if (!w.locked) w.last = null; });
+        on(c, "pointerleave", () => { if (!w.locked) w.last = null; push(POINTER_INSIDE, 0); });
+        on(c, "pointerenter", () => push(POINTER_INSIDE, 1));
         on(c, "pointerdown", (e) => {
-            c.focus();
+            (w.textOn ? w.input : c).focus({ preventScroll: true });
             const [x, y] = where(e);
-            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 1, x, y);
+            // the click count: the browser's when it gives one (pointer events
+            // mostly don't), else counted here (500 ms, 4 CSS pixels apart)
+            const c0 = w.clicks;
+            const again = c0 && c0.button === e.button && e.timeStamp - c0.at <= 500 &&
+                Math.abs(e.clientX - c0.x) <= 4 && Math.abs(e.clientY - c0.y) <= 4;
+            const count = e.detail > 0 ? e.detail : again ? c0.count + 1 : 1;
+            w.clicks = { button: e.button, at: e.timeStamp, x: e.clientX, y: e.clientY, count };
+            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 1, x, y, count);
             c.setPointerCapture?.(e.pointerId);
             e.preventDefault();
         });
         on(c, "pointerup", (e) => {
             const [x, y] = where(e);
-            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 0, x, y);
+            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 0, x, y, 1);
         });
         on(c, "contextmenu", (e) => e.preventDefault());
         on(c, "wheel", (e) => {
@@ -362,13 +572,8 @@ export class Media {
             push(WHEEL, -e.deltaX * scale + 0, -e.deltaY * scale + 0);
             e.preventDefault();
         }, { passive: false });
-        on(c, "focus", () => push(FOCUS, 1));
-        on(c, "blur", () => {
-            // keys held when the focus went stay down otherwise
-            for (const code of w.held) push(KEY, code, 0, 0, 0);
-            w.held.clear();
-            push(FOCUS, 0);
-        });
+        on(c, "focus", focus);
+        on(c, "blur", blur);
         on(document, "pointerlockchange", () => {
             // the lock ended (Escape, or the focus went): the program
             // sees `captured` false, and captures again when it wants
@@ -444,6 +649,7 @@ export class Media {
             if (w.wantFullscreen && !document.fullscreenElement) w.canvas.requestFullscreen?.()?.catch?.(() => { });
         }
         this.startSound();
+        this.startListening();
     }
 
     // Pixels 0xRRGGBB (little-endian: bytes B, G, R, x) to the canvas's RGBA.
@@ -487,6 +693,77 @@ export class Media {
             console.warn("media: no sound:", e);
         } finally {
             this.startingSound = false;
+        }
+    }
+
+    // The browser's list; `tell`: a `.sound_devices` event to each window.
+    async findSoundDevices(tell) {
+        try {
+            this.soundDevices = (await navigator.mediaDevices?.enumerateDevices?.()) ?? [];
+        } catch {
+            this.soundDevices = [];
+        }
+        if (tell) for (const w of this.windows) if (w && w.events.length < 4096) w.events.push([SOUND_DEVICES]);
+    }
+
+    // The microphone: the browser asks the person first (and which one).
+    async startListening() {
+        const want = this.listenWanted;
+        if (!want) return;
+        if (this.mic) {
+            if (this.mic.context.state !== "running") await this.mic.context.resume().catch(() => { });
+            return;
+        }
+        if (this.startingListen) return;
+        this.startingListen = true;
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: { channelCount: want.channels, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+            });
+            if (this.listenWanted !== want) {
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
+            const context = new AudioContext({ sampleRate: want.rate, latencyHint: "interactive" });
+            await context.audioWorklet.addModule(this.workletUrl);
+            const source = context.createMediaStreamSource(stream);
+            const node = new AudioWorkletNode(context, "media-listen", { numberOfInputs: 1, numberOfOutputs: 1, processorOptions: { channels: want.channels } });
+            const listen = { context, stream, node, ...want, queue: [] };
+            node.port.onmessage = (e) => {
+                listen.queue.push(e.data);
+                if (listen.queue.length > 64) listen.queue.shift();    // the program isn't taking them
+            };
+            source.connect(node);
+            node.connect(context.destination);      // it outputs silence: connected so it runs
+            this.mic = listen;
+            if (context.state !== "running") await context.resume().catch(() => { });
+            this.findSoundDevices(true);            // the names come with the permission
+        } catch (e) {
+            console.warn("media: no microphone:", e);
+        } finally {
+            this.startingListen = false;
+        }
+    }
+
+    stopListening() {
+        const l = this.mic;
+        if (!l) return;
+        l.stream.getTracks().forEach((t) => t.stop());
+        l.context.close();
+        this.mic = null;
+    }
+
+    // What the microphone heard since the last frame, to the program.
+    giveHeard() {
+        const l = this.mic;
+        if (!l || !this.program?.exports.media_heard) return;
+        while (l.queue.length > 0) {
+            const block = l.queue.shift();
+            const frames = block.length / l.channels;
+            const at = this.program.exports.media_heard_space(frames) >>> 0;
+            if (at === 0) return;
+            new Float32Array(this.memory.buffer, at, block.length).set(block);
+            this.program.exports.media_heard(frames);
         }
     }
 

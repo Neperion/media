@@ -134,6 +134,7 @@ Shell := struct {
     stop_after: usize = 0,          // `-- N`: stop after N frames (tests)
     shot: ?*[]u8 = null,            // `-- N picture.png`: and keep the last frame
     demo: bool = false,             // `-- N picture.png demo`: show made-up input (pictures for the README)
+    demo_as: *[]u8 = ""&,           // `-- N picture.png demo WHAT`: which made-up input (the tester says)
     backdrop_size: [2]u32 = [0, 0],
     backdrop_scale: f32 = 0.0,
     stale: bool = true,             // the base must be drawn again
@@ -154,6 +155,7 @@ Shell.open := proc(title: *str, size: [2]u32) -> ?Self {
             if args.len >= 2 { s.stop_after = usize.parse(args[1]*, 10).ok orelse 0 }
             if args.len >= 3 { s.shot = args[2]* }
             if args.len >= 4 { s.demo = args[3]*.eq("demo"&) }
+            if args.len >= 5 { s.demo_as = args[4]* }
             return s;
         }
         .err => why: do {

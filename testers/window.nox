@@ -35,6 +35,10 @@ App := struct {
     log: [LOG]Happening = [Happening{ }].repeat(LOG),
     log_at: usize = 0,
     resizes: u32 = 0,
+    borderless: bool = false,
+    on_top: bool = false,
+    awake: bool = false,
+    flash_at: f64 = -1.0,           // when to ask for attention (-1: not asked)
     // the pictures' boxes
     title_box: u32 = 0,
     size_box: u32 = 0,
@@ -70,8 +74,18 @@ App.step := proc(this: *mut Self) -> bool {
             .key => k: do {
                 if k.down and !k.repeat and k.key == .f11 { this.toggle_full() }
             }
+            .moved => at: do { this.note(f"Moved to {at[0]}, {at[1]}", L.dim) }
+            .minimized do { this.note("Minimized", L.warn) }
+            .maximized do { this.note("Maximized", L.warn) }
+            .restored do { this.note("Restored", L.warn) }
+            .pointer_inside => on: do { this.note("The pointer came in" if on else "The pointer left", L.faint) }
             else { }
         }
+    }
+    if this*.flash_at >= 0.0 and s*.now >= this*.flash_at {
+        this*.flash_at = -1.0;
+        s*.win mut&.flash();
+        this.note("Asked for attention" if !this*.focused else "Had the focus: no need to ask", L.accent);
     }
     newest := this*.log[(this*.log_at + LOG - 1) % LOG].t;
     s*.animate = s*.now - newest < 61.0;     // ("2 s ago" counts up)
@@ -123,6 +137,30 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                         s*.win&.set_title(this*.title.text);
                         this.note("Title changed", L.accent);
                     }
+                });
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                    u.heading("Window");
+                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                        if u.button("Minimize") { s*.win mut&.minimize() }
+                        if u.button("Maximize") { s*.win mut&.maximize() }
+                        if u.button("Restore") { s*.win mut&.restore() }
+                    });
+                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                        if u.button_styled("Borderless", u*.theme.primary if this*.borderless else u*.theme.button) {
+                            this*.borderless = !this*.borderless;
+                            s*.win mut&.set_borderless(this*.borderless);
+                        }
+                        if u.button_styled("On top", u*.theme.primary if this*.on_top else u*.theme.button) {
+                            this*.on_top = !this*.on_top;
+                            s*.win mut&.set_on_top(this*.on_top);
+                        }
+                        if u.button_styled("Keep awake", u*.theme.primary if this*.awake else u*.theme.button) {
+                            this*.awake = !this*.awake;
+                            s*.win mut&.keep_awake(this*.awake);
+                            this.note("The screen stays on" if this*.awake else "The screen may sleep", L.accent);
+                        }
+                    });
+                    if u.button("Flash in 3 s (switch away)") { this*.flash_at = s*.now + 3.0 }
                 });
                 u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                     u.heading("Clipboard");
@@ -290,11 +328,34 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
 static app: App = undefined;
 
 main := proc() -> i32 {
-    app = .{ .shell = kit.Shell.open("Window"&, [1080, 680])? orelse return 1 };
+    app = .{ .shell = kit.Shell.open("Window"&, [1080, 700])? orelse return 1 };
     app.shell mut&.use_clipboard();
     _ = app.title mut&.append(std.heap.allocator, "Window"&);
     _ = app.clip mut&.append(std.heap.allocator, "Hello from Nox"&);
     app mut&.note("Opened", L.good);
+    // the screens there are
+    screens: [4]media.Screen = [media.Screen{ }].repeat(4);
+    for sc: in app.shell.win mut&.screens(screens mut&[0..]) {
+        name := (*str).from_unchecked(sc.name());
+        hz := u32.from(sc*.refresh + 0.5);
+        pct := u32.from(sc*.scale * 100.0 + 0.5);
+        main_one: *str = ", main"& if sc*.primary else ""&;
+        if hz > 0 {
+            app mut&.note(f"Screen {name}: {sc*.bounds[2]} × {sc*.bounds[3]}, {hz} Hz, {pct}%{main_one}", L.dim);
+        } else {
+            app mut&.note(f"Screen {name}: {sc*.bounds[2]} × {sc*.bounds[3]}, {pct}%{main_one}", L.dim);
+        }
+    }
+    // its own icon: a window in the accent colour
+    icon: [32 * 32]u32 = [0].repeat(32 * 32);
+    for y: in 0..32 {
+        for x: in 0..32 {
+            inside := x >= 3 and x < 29 and y >= 5 and y < 27;
+            edge := inside and (x < 5 or x >= 27 or y < 11 or y >= 25);
+            if edge { icon[y * 32 + x] = 0xff6c9cff } else if inside { icon[y * 32 + x] = 0xff1c2230 }
+        }
+    }
+    app.shell.win mut&.set_icon(icon&[0..], 32, 32);
     media.run(app mut&, App.step);
     return 0;
 };

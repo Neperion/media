@@ -57,13 +57,20 @@ App := struct {
     wheel_left: f64 = -10.0,
     wheel_right: f64 = -10.0,
     clicks: [6]u32 = [0].repeat(6),
+    multi: u8 = 0,              // the last double or triple click (MouseButton.clicks)
+    multi_at: f64 = -10.0,
     was_captured: bool = false,
+    shape: media.Cursor = .arrow,       // the pointer's look, as last set
     // the pictures' boxes
     title_box: u32 = 0,
     pad_box: u32 = 0,
     mouse_box: u32 = 0,
     speed_box: u32 = 0,
 };
+
+// The pointer shapes, and what the tester calls them.
+SHAPES: [13]media.Cursor = [.arrow, .text, .hand, .wait, .progress, .crosshair, .move, .resize_ew, .resize_ns, .resize_nwse, .resize_nesw, .forbidden, .hidden];
+SHAPE_NAMES: [13]*str = ["Arrow"&, "Text"&, "Hand"&, "Wait"&, "Progress"&, "Crosshair"&, "Move"&, "Resize left-right"&, "Resize up-down"&, "Resize corner \\"&, "Resize corner /"&, "Forbidden"&, "Hidden"&];
 
 App.step := proc(this: *mut Self) -> bool {
     s := this*.shell mut&;
@@ -90,6 +97,10 @@ App.step := proc(this: *mut Self) -> bool {
                 if n >= 1 and n <= 5 {
                     this*.held[usize.from(n)] = b.down;
                     if b.down { this*.clicks[usize.from(n)] += 1 }
+                    if b.down and b.clicks > 1 {
+                        this*.multi = b.clicks;
+                        this*.multi_at = s*.now;
+                    }
                 }
                 x := b.x;
                 y := b.y;
@@ -203,6 +214,31 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 });
             });
         });
+        // the system's pointer shapes: each shows while over its name
+        want: media.Cursor = .arrow;
+        u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+            u.row(.{ .width = .grow, .align_y = .center }, proc() {
+                u.heading("Pointer shapes");
+                u.spacer();
+                u.caption("Hover a name to see it.");
+            });
+            for line: in 0..2 {
+                u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                    from: usize = 0 if line == 0 else 7;
+                    to: usize = 7 if line == 0 else SHAPES.len;
+                    for i: in from..to {
+                        name := SHAPE_NAMES[i];
+                        style := u*.theme.primary if SHAPES[i] == this*.shape else u*.theme.button;
+                        _ = u.button_styled(name*, style);
+                        if u.hovering(u.id_of(name)) { want = SHAPES[i] }
+                    }
+                });
+            }
+        });
+        if want != this*.shape and !s*.win.captured {
+            this*.shape = want;
+            s*.win mut&.set_cursor(want);
+        }
     });
 };
 
@@ -385,6 +421,12 @@ mouse := proc(this: *App, c: *Canvas) {
         m&.label(x*, row_y - 2.0, 10.5, .regular, L.dim, .center, name**);
         m&.label(x*, row_y + 13.0, 12.0, .bold, L.text if this*.clicks[n] > 0 else L.faint, .center, f"{this*.clicks[n]}");
     }
+    // a double or triple click, as the system counts them
+    age := f32.from(this*.shell.now - this*.multi_at);
+    if age < 1.5 {
+        word: *str = "Double click"& if this*.multi == 2 else "Triple click"& if this*.multi == 3 else "Many clicks"&;
+        m&.label(110.0, row_y + 36.0, 12.0, .bold, L.accent.fade(kit.clamp01(1.5 - age)), .center, word*);
+    }
 };
 
 // How fast the pointer went over the last two seconds.
@@ -444,7 +486,7 @@ demo := proc(this: *mut App) {
 static app: App = undefined;
 
 main := proc() -> i32 {
-    app = .{ .shell = kit.Shell.open("Mouse"&, [1080, 660])? orelse return 1 };
+    app = .{ .shell = kit.Shell.open("Mouse"&, [1080, 780])? orelse return 1 };
     media.run(app mut&, App.step);
     return 0;
 };

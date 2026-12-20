@@ -8,6 +8,8 @@ using std.prelude;
 c := import("c");
 types := import("types.nox");
 pads := import("pads.nox");
+hid := import("hid.nox");
+clock := import("clock.nox");
 
 export {
     Evdev,
@@ -200,7 +202,7 @@ ioctl_bytes := proc(fd: c.int, request: c.ulong, out: *mut []u8) -> bool {
 };
 
 // Opens /dev/input/event<n> if it is a gamepad; tells `p`.
-Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32) {
+Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32, claimed: *mut hid.Hid) {
     for d: in this*.devices&[0..this*.count] {
         if d*.number == n { return }               // (open already)
     }
@@ -225,6 +227,11 @@ Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32) {
     ident: [4]u16 = [0].repeat(4);                  // bus, vendor, product, version
     if ioctl(fd, EVIOCGID, ([*mut]u8).from(ident mut&[0..].ptr)) >= 0 {
         d.positional = ident[1] == 0x054c or ident[1] == 0x057e;    // Sony, Nintendo
+        // a pad media drives itself (hid.nox, through hidraw): not twice
+        if claimed.claims(p, ident[1], ident[2], clock.seconds()) {
+            _ = close(fd);
+            return;
+        }
     }
     // which axis is which: right stick on RX/RY (xpad, hid-playstation),
     // else on Z/RZ with the triggers on BRAKE/GAS (generic HID)
@@ -257,8 +264,9 @@ Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32) {
     _ = ioctl_bytes(fd, EVIOCGNAME, name mut&[..]);
     length: usize = 0;
     while length < name.len and name[length] != 0 { length += 1 }
-    if p.add(name&[0..length])? => id: {
+    if p.add(name&[0..length], ident[1], ident[2])? => id: {
         d.id = id;
+        if p.find(id)? => g: { g*.can.rumble = d.rumbles }
     } else {
         _ = close(fd);                              // MAX_PADS already
         return;
@@ -338,26 +346,27 @@ Evdev.drop := proc(this: *mut Self, p: *mut pads.Pads, index: usize) {
 };
 
 // The gamepads there at the start, and the watch for new ones.
-Evdev.start := proc(this: *mut Self, p: *mut pads.Pads) {
+Evdev.start := proc(this: *mut Self, p: *mut pads.Pads, claimed: *mut hid.Hid) {
     this*.started = true;
     this*.watch = inotify_init1(O_NONBLOCK | O_CLOEXEC);
     if this*.watch >= 0 {
-        if inotify_add_watch(this*.watch, "/dev/input"&.ptr, IN_CREATE | IN_ATTRIB | IN_DELETE | IN_MOVED_TO) < 0 {
+        if inotify_add_watch(this*.watch, "/dev/input\x00"&.ptr, IN_CREATE | IN_ATTRIB | IN_DELETE | IN_MOVED_TO) < 0 {
             _ = close(this*.watch);
             this*.watch = -1;
         }
     }
     for n: in 0..64 {
-        this.try_open(p, u32.from(n));
+        this.try_open(p, u32.from(n), claimed);
     }
 };
 
 // What changed since the last call, into `p`.
-Evdev.update := proc(this: *mut Self, p: *mut pads.Pads) {
+// (`claimed`: the pads media drives over HID, which evdev leaves alone.)
+Evdev.update := proc(this: *mut Self, p: *mut pads.Pads, claimed: *mut hid.Hid) {
     if !this*.started {
-        this.start(p);
+        this.start(p, claimed);
     }
-    this.watch_folder(p);
+    this.watch_folder(p, claimed);
     i: usize = 0;
     while i < this*.count {
         if this.read_device(p, i) {
@@ -369,7 +378,7 @@ Evdev.update := proc(this: *mut Self, p: *mut pads.Pads) {
 };
 
 // inotify's news of /dev/input.
-Evdev.watch_folder := proc(this: *mut Self, p: *mut pads.Pads) {
+Evdev.watch_folder := proc(this: *mut Self, p: *mut pads.Pads, claimed: *mut hid.Hid) {
     if this*.watch < 0 { return }
     buffer: [4096]u8 = undefined;
     while true {
@@ -389,7 +398,7 @@ Evdev.watch_folder := proc(this: *mut Self, p: *mut pads.Pads) {
                         }
                     }
                 } else {
-                    this.try_open(p, n);                // (new, or its rights changed)
+                    this.try_open(p, n, claimed);       // (new, or its rights changed)
                 }
             }
             at += 16 + length;

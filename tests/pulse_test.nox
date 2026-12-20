@@ -1,0 +1,128 @@
+// The sound server's replies (platform/pulse.nox) on made-up bytes: sink
+// and source lists at protocol version 13 (monitors left out, names and
+// channels kept), the server's defaults, values of every kind stepped
+// over, and damaged replies.
+//
+//     nox run tests/pulse_test.nox
+std := import("std.nox");
+using std.prelude;
+pulse := import("../platform/pulse.nox");
+
+static failed: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+Bytes := std.List(u8);
+
+byte := proc(out: *mut Bytes, v: u8) { _ = out.append(std.heap.allocator, v) };
+
+raw32 := proc(out: *mut Bytes, v: u32) {
+    for shift: in [u32.from(24), 16, 8, 0] { byte(out, u8.truncate(v >> shift)) }
+};
+
+u32_ := proc(out: *mut Bytes, v: u32) {
+    byte(out, 'L');
+    raw32(out, v);
+};
+
+text := proc(out: *mut Bytes, v: *[]u8) {
+    byte(out, 't');
+    _ = out.extend(std.heap.allocator, v);
+    byte(out, 0);
+};
+
+// One sink or source as a version-13 server writes it.
+entry := proc(out: *mut Bytes, index: u32, name: *[]u8, description: *[]u8, channels: u8, monitor_of: u32) {
+    u32_(out, index);
+    text(out, name);
+    if description.len > 0 { text(out, description) } else { byte(out, 'N') }
+    // sample spec: s16le, channels, 44100
+    byte(out, 'a');
+    byte(out, 3);
+    byte(out, channels);
+    raw32(out, 44100);
+    // channel map
+    byte(out, 'm');
+    byte(out, channels);
+    for _ in 0..channels { byte(out, 1) }
+    u32_(out, 7);                       // owner module
+    // volume
+    byte(out, 'v');
+    byte(out, channels);
+    for _ in 0..channels { raw32(out, 0x10000) }
+    byte(out, '0');                     // not muted
+    u32_(out, monitor_of);
+    byte(out, 'N');                     // monitor name: none
+    byte(out, 'U');                     // latency
+    raw32(out, 0);
+    raw32(out, 20000);
+    text(out, "module-alsa-card.c"&);
+    u32_(out, 0x23);                    // flags
+    // properties: one, then the end
+    byte(out, 'P');
+    text(out, "device.bus"&);
+    u32_(out, 4);
+    byte(out, 'x');
+    raw32(out, 4);
+    _ = out.extend(std.heap.allocator, "usb\x00"&);
+    byte(out, 'N');
+    byte(out, 'U');                     // configured latency
+    raw32(out, 0);
+    raw32(out, 0);
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    sinks := Bytes{ };
+    defer sinks mut&.drop(a);
+    entry(sinks mut&, 0, "alsa_output.pci-0000_00_1f.3.analog-stereo"&, "Built-in Audio Analog Stereo"&, 2, 0xffffffff);
+    entry(sinks mut&, 3, "alsa_output.usb-Sony_DualSense"&, "DualSense Wireless Controller Analog Surround 4.0"&, 4, 0xffffffff);
+    entry(sinks mut&, 5, "bluez_output.AA_BB"&, ""&, 2, 0xffffffff);
+    list: [8]pulse.Device = undefined;
+    n := pulse.parse_devices(sinks.elems, list mut&[..]);
+    check(n == 3, "three sinks"&);
+    check(list[0]&.name_text().eq("alsa_output.pci-0000_00_1f.3.analog-stereo"&), "a sink's name"&);
+    check(list[1]&.description_text().eq("DualSense Wireless Controller Analog Surround 4.0"&) and list[1].channels == 4, "its description and channels"&);
+    check(list[2]&.description_text().eq("bluez_output.AA_BB"&), "no description: its name"&);
+    // sources: a sink's monitor left out
+    sources := Bytes{ };
+    defer sources mut&.drop(a);
+    entry(sources mut&, 0, "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"&, "Monitor of Built-in Audio"&, 2, 0);
+    entry(sources mut&, 1, "alsa_input.pci-0000_00_1f.3.analog-stereo"&, "Built-in Audio Analog Stereo"&, 2, 0xffffffff);
+    n = pulse.parse_devices(sources.elems, list mut&[..]);
+    check(n == 1 and list[0]&.name_text().eq("alsa_input.pci-0000_00_1f.3.analog-stereo"&), "monitors left out"&);
+    // room for one: the rest dropped, no harm
+    n = pulse.parse_devices(sinks.elems, list mut&[0..1]);
+    check(n == 1, "as many as fit"&);
+    // damaged: cut short, or a value of another kind where a string goes
+    n = pulse.parse_devices(sinks.elems[0..sinks.elems.len - 7], list mut&[..]);
+    check(n == 2, "a reply cut short: the whole entries"&);
+    bad := Bytes{ };
+    defer bad mut&.drop(a);
+    u32_(bad mut&, 0);
+    u32_(bad mut&, 1);
+    check(pulse.parse_devices(bad.elems, list mut&[..]) == 0, "a number for a name: nothing"&);
+    check(pulse.parse_devices(""&, list mut&[..]) == 0, "an empty reply"&);
+    // the server's info: its defaults
+    info := Bytes{ };
+    defer info mut&.drop(a);
+    for t: in ["pulseaudio"&, "16.1"&, "someone"&, "box"&] { text(info mut&, t) }
+    byte(info mut&, 'a');
+    byte(info mut&, 3);
+    byte(info mut&, 2);
+    raw32(info mut&, 48000);
+    text(info mut&, "alsa_output.usb-Sony_DualSense"&);
+    text(info mut&, "alsa_input.pci-0000_00_1f.3.analog-stereo"&);
+    u32_(info mut&, 99);
+    (sink:, source:) = pulse.parse_defaults(info.elems);
+    check(sink.eq("alsa_output.usb-Sony_DualSense"&) and source.eq("alsa_input.pci-0000_00_1f.3.analog-stereo"&), "the defaults"&);
+    (sink2:, source2:) = pulse.parse_defaults(info.elems[0..20]);
+    check(sink2.len == 0 and source2.len == 0, "defaults from a short reply: none"&);
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

@@ -1,23 +1,33 @@
-// Sound out on Linux, through ALSA's library (libasound): on desktops it
-// goes on to PipeWire or PulseAudio by ALSA's "default" device. A thread
-// of the library's own writes each block, asking the program's render
-// procedure for it.
+// Sound out and in on Linux, through ALSA's library (libasound): on
+// desktops it goes on to PipeWire or PulseAudio by ALSA's "default"
+// device. A thread of the library's own writes each block, asking the
+// program's render procedure for it (or reads each block from the
+// microphone and gives it to the program's capture procedure).
 std := import("std.nox");
 using std.prelude;
 c := import("c");
 thread := std.thread;
 atomic := std.atomic;
 types := import("types.nox");
+pulse := import("pulse.nox");
 
 export {
     Speakers,
+    Microphone,
+    sound_devices,
 }
 
 MediaError := types.MediaError;
 SoundOptions := types.SoundOptions;
 
 Pcm := struct.opaque;
+Ctl := struct.opaque;
+PcmInfo := struct.opaque;
 
+extern "asound" snd_card_next: proc(card: *mut c.int) -> c.int;
+extern "asound" snd_card_get_name: proc(card: c.int, name: *mut ?[*mut]u8) -> c.int;
+extern "asound" snd_card_get_longname: proc(card: c.int, name: *mut ?[*mut]u8) -> c.int;
+extern free: proc(p: ?[*mut]u8);
 extern "asound" snd_pcm_open: proc(pcm: *mut ?*mut Pcm, name: c.str, stream: c.int, mode: c.int) -> c.int;
 extern "asound" snd_pcm_set_params: proc(pcm: *mut Pcm, format: c.int, access: c.int, channels: c.uint, rate: c.uint, soft_resample: c.int, latency: c.uint) -> c.int;
 extern "asound" snd_pcm_get_params: proc(pcm: *mut Pcm, buffer_size: *mut c.ulong, period_size: *mut c.ulong) -> c.int;
@@ -26,8 +36,20 @@ extern "asound" snd_pcm_recover: proc(pcm: *mut Pcm, err: c.int, silent: c.int) 
 extern "asound" snd_pcm_drop: proc(pcm: *mut Pcm) -> c.int;
 extern "asound" snd_pcm_close: proc(pcm: *mut Pcm) -> c.int;
 extern "asound" snd_strerror: proc(err: c.int) -> c.str;
+extern "asound" snd_pcm_start: proc(pcm: *mut Pcm) -> c.int;
+extern "asound" snd_pcm_readi: proc(pcm: *mut Pcm, buffer: [*mut]u8, frames: c.ulong) -> c.long;
+extern "asound" snd_ctl_open: proc(ctl: *mut ?*mut Ctl, name: c.str, mode: c.int) -> c.int;
+extern "asound" snd_ctl_close: proc(ctl: *mut Ctl) -> c.int;
+extern "asound" snd_ctl_pcm_next_device: proc(ctl: *mut Ctl, device: *mut c.int) -> c.int;
+extern "asound" snd_ctl_pcm_info: proc(ctl: *mut Ctl, info: *mut PcmInfo) -> c.int;
+extern "asound" snd_pcm_info_malloc: proc(info: *mut ?*mut PcmInfo) -> c.int;
+extern "asound" snd_pcm_info_free: proc(info: *mut PcmInfo);
+extern "asound" snd_pcm_info_set_device: proc(info: *mut PcmInfo, device: c.uint);
+extern "asound" snd_pcm_info_set_subdevice: proc(info: *mut PcmInfo, device: c.uint);
+extern "asound" snd_pcm_info_set_stream: proc(info: *mut PcmInfo, stream: c.int);
 
 PLAYBACK: c.int = 0;
+CAPTURE: c.int = 1;
 FORMAT_FLOAT_LE: c.int = 14;
 ACCESS_RW_INTERLEAVED: c.int = 3;
 MAX_FRAMES := 4096;
@@ -64,25 +86,48 @@ Speakers := struct {
     channels: u32,
 };
 
+// The device `options` asks for, opened for `stream` with its format set:
+// the device and its period (frames a block). A named one: the sound
+// server's (PipeWire or PulseAudio, through ALSA's "pulse" or "pipewire"
+// device) when it has one of that name with the channels asked for, else
+// the sound card itself.
+open_pcm := proc(options: SoundOptions, stream: c.int) -> Result(MediaError, (*mut Pcm, usize)) {
+    pcm: ?*mut Pcm = null;
+    err: c.int = 0;
+    if options.device? => words: {
+        if open_served(words, stream, options.channels)? => p: {
+            pcm = p;
+        } else {
+            card := find_card(words, stream)? orelse return .{ .sound = "no sound device of that name"& };
+            name: [32]u8 = [0].repeat(32);
+            card_name(card, name mut&);
+            device := c.str.within(name&[0..])? orelse return .{ .sound = "sound device name too long"& };
+            err = snd_pcm_open(pcm mut&, device, stream, 0);
+        }
+    } else {
+        device := c.str.within("default\x00"&)? orelse return .{ .sound = "no sound device"& };
+        err = snd_pcm_open(pcm mut&, device, stream, 0);
+    }
+    if err < 0 {
+        return .{ .sound = describe(err) };
+    }
+    opened := pcm? orelse return .{ .sound = "no sound device"& };
+    latency := c.uint.from(u32.from(options.latency * 1.0e6));
+    err = snd_pcm_set_params(opened, FORMAT_FLOAT_LE, ACCESS_RW_INTERLEAVED, c.uint.from(options.channels), c.uint.from(options.rate), 1, latency);
+    if err < 0 {
+        _ = snd_pcm_close(opened);
+        return .{ .sound = describe(err) };
+    }
+    buffer_size: c.ulong = 0;
+    period_size: c.ulong = 0;
+    _ = snd_pcm_get_params(opened, buffer_size mut&, period_size mut&);
+    return .{ .ok = (opened, std.math.clamp(usize.from(period_size), 64, MAX_FRAMES)) };
+};
+
 with T: type {
     Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
         a := std.heap.allocator;
-        pcm: ?*mut Pcm = null;
-        err := snd_pcm_open(pcm mut&, "default", PLAYBACK, 0);
-        if err < 0 {
-            return .{ .sound = describe(err) };
-        }
-        device := pcm?;
-        latency := c.uint.from(u32.from(options.latency * 1.0e6));
-        err = snd_pcm_set_params(device, FORMAT_FLOAT_LE, ACCESS_RW_INTERLEAVED, c.uint.from(options.channels), c.uint.from(options.rate), 1, latency);
-        if err < 0 {
-            _ = snd_pcm_close(device);
-            return .{ .sound = describe(err) };
-        }
-        buffer_size: c.ulong = 0;
-        period_size: c.ulong = 0;
-        _ = snd_pcm_get_params(device, buffer_size mut&, period_size mut&);
-        period := std.math.clamp(usize.from(period_size), 64, MAX_FRAMES);
+        (device:, period:) = try open_pcm(options, PLAYBACK);
         shared := a.create(Shared).ok orelse return close_after(device, .out_of_memory);
         shared* = .{ .pcm = device, .running = .{ .raw = true }, .channels = usize.from(options.channels), .period = period };
         feed := proc(s: *mut Shared, user: *mut T) {
@@ -118,6 +163,187 @@ with T: type {
 Speakers.close := proc(this: *mut Self) {
     shared := this*.shared;
     shared*.running mut&.store(false, .release);
+    this*.worker.join();
+    _ = snd_pcm_drop(shared*.pcm);
+    _ = snd_pcm_close(shared*.pcm);
+    std.heap.allocator.destroy(shared);
+    this* = undefined;
+};
+
+// The first sound card with a `stream` device whose name (or long name)
+// holds `words`.
+find_card := proc(words: *str, stream: c.int) -> ?c.int {
+    card: c.int = -1;
+    while snd_card_next(card mut&) >= 0 and card >= 0 {
+        if (card_named(card, words, false) or card_named(card, words, true)) and card_has(card, stream) { return card }
+    }
+    return null;
+};
+
+// Whether card N has a device for `stream` (playback or capture), as
+// `aplay -l` / `arecord -l` find them.
+card_has := proc(card: c.int, stream: c.int) -> bool {
+    name: [32]u8 = [0].repeat(32);
+    card_name(card, name mut&);
+    // "plughw:N" -> "hw:N"
+    control := c.str.within(name&[4..])? orelse return false;
+    ctl: ?*mut Ctl = null;
+    if snd_ctl_open(ctl mut&, control, 0) < 0 { return false }
+    handle := ctl? orelse return false;
+    defer _ = snd_ctl_close(handle);
+    info: ?*mut PcmInfo = null;
+    if snd_pcm_info_malloc(info mut&) < 0 { return false }
+    i := info? orelse return false;
+    defer snd_pcm_info_free(i);
+    device: c.int = -1;
+    while snd_ctl_pcm_next_device(handle, device mut&) >= 0 and device >= 0 {
+        snd_pcm_info_set_device(i, c.uint.from(u32.bitcast(device)));
+        snd_pcm_info_set_subdevice(i, 0);
+        snd_pcm_info_set_stream(i, stream);
+        if snd_ctl_pcm_info(handle, i) >= 0 { return true }
+    }
+    return false;
+};
+
+// The sound server's device whose name or description holds `words`,
+// opened through ALSA's "pulse" device (or "pipewire"), when it has at
+// least `channels` channels.
+open_served := proc(words: *str, stream: c.int, channels: u32) -> ?*mut Pcm {
+    list: [32]pulse.Device = undefined;
+    n := pulse.devices(list mut&[..], stream == CAPTURE)? orelse return null;
+    for d: in list&[0..n] {
+        if !types.names_device(d.description_text(), words) and !types.names_device(d.name_text(), words) { continue }
+        if d*.channels < channels { continue }      // a DualSense's 4 channels: the card itself
+        for plugin: in ["pulse:DEVICE="&, "pipewire:NODE="&] {
+            name: [200]u8 = [0].repeat(200);
+            text := d.name_text();
+            if plugin.len + text.len + 3 > name.len { continue }
+            std.mem.copy(name mut&[0..plugin.len], plugin);
+            name[plugin.len] = '"';
+            std.mem.copy(name mut&[plugin.len + 1..plugin.len + 1 + text.len], text);
+            name[plugin.len + 1 + text.len] = '"';
+            device := c.str.within(name&[0..])? orelse continue;
+            pcm: ?*mut Pcm = null;
+            if snd_pcm_open(pcm mut&, device, stream, 0) >= 0 { return pcm }
+        }
+        return null;
+    }
+    return null;
+};
+
+// The speakers (or microphones, `input`) there are, into `out`: as the
+// sound server (PipeWire or PulseAudio) lists them, by the names the
+// desktop shows; without one, "Default" then each sound card that has one.
+sound_devices := proc(out: *mut []types.SoundDevice, input: bool) -> *mut []types.SoundDevice {
+    n: usize = 0;
+    if out.len == 0 { return out[0..0] }
+    served: [32]pulse.Device = undefined;
+    if pulse.devices(served mut&[..], input)? => count: {
+        for d: in served&[0..count] {
+            if n >= out.len { break }
+            out[n]* = .{ .input = input, .default = d*.default };
+            out[n].set_name(d.description_text());
+            n += 1;
+        }
+        return out[0..n];
+    }
+    out[0]* = .{ .default = true, .input = input };
+    out[0].set_name("Default"&);
+    n = 1;
+    stream := CAPTURE if input else PLAYBACK;
+    card: c.int = -1;
+    while n < out.len and snd_card_next(card mut&) >= 0 and card >= 0 {
+        if !card_has(card, stream) { continue }
+        name: ?[*mut]u8 = null;
+        if snd_card_get_name(card, name mut&) < 0 { continue }
+        text := name? orelse continue;
+        length: usize = 0;
+        while length < 256 and text[length]* != 0 { length += 1 }
+        out[n]* = .{ .input = input };
+        out[n].set_name(text[0..length]);
+        free(text);
+        n += 1;
+    }
+    return out[0..n];
+};
+
+card_named := proc(card: c.int, words: *str, long: bool) -> bool {
+    name: ?[*mut]u8 = null;
+    got := snd_card_get_longname(card, name mut&) if long else snd_card_get_name(card, name mut&);
+    if got < 0 { return false }
+    text := name? orelse return false;
+    defer free(text);
+    length: usize = 0;
+    while length < 256 and text[length]* != 0 { length += 1 }
+    return types.names_device(text[0..length], words);
+};
+
+// "plughw:N" (with its 0): card N, its rate and format converted as needed.
+card_name := proc(card: c.int, out: *mut [32]u8) {
+    prefix := "plughw:"&;
+    for b: in prefix, i: in 0.. { out[i]* = b* }
+    at := prefix.len;
+    n := u32.bitcast(card);
+    if n >= 10 {
+        out[at]* = '0' + u8.truncate(n / 10 % 10);
+        at += 1;
+    }
+    out[at]* = '0' + u8.truncate(n % 10);
+    out[at + 1]* = 0;
+};
+
+// Sound coming in from a microphone. `capture(state, block)` is called on
+// the library's sound thread with each block of interleaved samples, from
+// -1 to 1, as they come; it must share what it keeps with the program's
+// own threads safely.
+Microphone := struct {
+    shared: *mut Shared,
+    worker: thread.Thread,
+    rate: u32,
+    channels: u32,
+};
+
+with T: type {
+    Microphone.open := proc(options: SoundOptions, state: *mut T, capture: proc(*mut T, *[]f32)) -> Result(MediaError, Self) {
+        a := std.heap.allocator;
+        (device:, period:) = try open_pcm(options, CAPTURE);
+        shared := a.create(Shared).ok orelse return close_after(device, .out_of_memory);
+        shared* = .{ .pcm = device, .running = .{ .raw = true }, .channels = usize.from(options.channels), .period = period };
+        listen := proc(s: *mut Shared, user: *mut T) {
+            block: [MAX_FRAMES * 8]f32 = undefined;
+            n := std.math.min(s*.period * s*.channels, block.len);
+            frames := n / s*.channels;
+            _ = snd_pcm_start(s*.pcm);
+            while s*.running&.load(.acquire) {
+                got := snd_pcm_readi(s*.pcm, ([*mut]u8).from(block mut&[0..].ptr), c.ulong.from(frames));
+                if got < 0 {
+                    // an overrun or a suspend: start again
+                    if snd_pcm_recover(s*.pcm, c.int.from(got), 1) < 0 {
+                        break;
+                    }
+                    continue;
+                }
+                capture(user, block&[0..usize.from(got) * s*.channels]);
+            }
+        };
+        switch thread.Thread.spawn(a, listen, (shared, state)) {
+            .ok => worker: do {
+                return Self{ .shared = shared, .worker = worker, .rate = options.rate, .channels = options.channels };
+            }
+            .err do {
+                _ = snd_pcm_close(device);
+                a.destroy(shared);
+                return .{ .sound = "can't start the sound thread"& };
+            }
+        }
+    };
+}
+
+// Stops listening.
+Microphone.close := proc(this: *mut Self) {
+    shared := this*.shared;
+    shared*.running mut&.store(false, .release);
+    // a read waits for a block at most: the thread sees `running` after it
     this*.worker.join();
     _ = snd_pcm_drop(shared*.pcm);
     _ = snd_pcm_close(shared*.pcm);

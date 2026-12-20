@@ -37,7 +37,7 @@ drain := proc(p: *mut pads.Pads, out: *mut [2048]u8) -> *[]u8 {
 test_pads := proc() {
     p := pads.Pads{ };
     text: [2048]u8 = undefined;
-    id := p mut&.add("Pad ✓"&)? orelse 0;
+    id := p mut&.add("Pad ✓"&, 0, 0)? orelse 0;
     check(id == 1, "first pad is 1"&);
     p mut&.button(id, 0, true);
     p mut&.button(id, 0, true);            // no change: no event
@@ -58,16 +58,38 @@ test_pads := proc() {
     long[62] = 0xe2;                        // "✓" at 62..65
     long[63] = 0x9c;
     long[64] = 0x93;
-    id2 := p mut&.add(long&[..])? orelse 0;
+    id2 := p mut&.add(long&[..], 0, 0)? orelse 0;
     check(p&.gamepads()[1].name().len == 62, "name cut before a character"&);
     p mut&.remove(id);
     got = drain(p mut&, text mut&);
     check(got.eq(".pad_added(2)\n.pad_removed(1)\n"&), "remove"&);
     check(p&.gamepads().len == 1 and p&.gamepads()[0]*.id == id2, "the other stays"&);
     for _ in 0..7 {
-        _ = p mut&.add("more"&);
+        _ = p mut&.add("more"&, 0, 0);
     }
     check(p&.gamepads().len == pads.MAX_PADS, "at most MAX_PADS"&);
+};
+
+test_kinds := proc() {
+    // by USB numbers first, then by words in the name
+    check(types.pad_kind(0x057e, 0x200e, "x"&) == .joycon_pair and types.pad_kind(0x057e, 0x2006, ""&) == .joycon_left, "Joy-Cons by number"&);
+    check(types.pad_kind(0x054c, 0x0ce6, ""&) == .ps5 and types.pad_kind(0x054c, 0x09cc, ""&) == .ps4 and types.pad_kind(0x054c, 0x0268, ""&) == .ps3, "Sony by number"&);
+    check(types.pad_kind(0x045e, 0x028e, ""&) == .xbox_360 and types.pad_kind(0x045e, 0x0b13, ""&) == .xbox, "Microsoft by number"&);
+    check(types.pad_kind(0, 0, "Joy-Con (R)"&) == .joycon_right and types.pad_kind(0, 0, "Nintendo Switch Combined Joy-Cons"&) == .joycon_pair, "Joy-Cons by name"&);
+    check(types.pad_kind(0, 0, "XInput controller 1"&) == .xbox and types.pad_kind(0, 0, "DualSense Wireless Controller"&) == .ps5, "by name"&);
+    check(types.pad_kind(0x1234, 0x5678, "Some Gamepad"&) == .other, "other"&);
+    // labels follow the kind
+    p := pads.Pads{ };
+    _ = p mut&.add("Joy-Con L+R"&, 0x057e, 0x200e);
+    _ = p mut&.add("DualSense Wireless Controller"&, 0x054c, 0x0ce6);
+    _ = p mut&.add("Xbox Wireless Controller"&, 0x045e, 0x0b13);
+    n := p&.gamepads()[0];
+    s := p&.gamepads()[1];
+    x := p&.gamepads()[2];
+    check(n.label(.south).eq("B"&) and n.label(.east).eq("A"&) and n.label(.left_shoulder).eq("L"&) and n.axis_label(.left_trigger).eq("ZL"&), "Nintendo labels"&);
+    check(n.label(.back).eq("−"&) and n.label(.start).eq("+"&) and n.label(.guide).eq("Home"&) and n.label(.misc).eq("Capture"&), "Nintendo small buttons"&);
+    check(s.label(.south).eq("Cross"&) and s.label(.right_shoulder).eq("R1"&) and s.axis_label(.right_trigger).eq("R2"&) and s.label(.back).eq("Create"&) and s.label(.start).eq("Options"&), "PlayStation labels"&);
+    check(x.label(.south).eq("A"&) and x.label(.left_shoulder).eq("LB"&) and x.axis_label(.left_trigger).eq("LT"&) and x.label(.back).eq("View"&), "Xbox labels"&);
 };
 
 test_evdev := proc() {
@@ -86,7 +108,7 @@ test_evdev := proc() {
     text: [2048]u8 = undefined;
     e := evdev.Evdev{ };
     d := evdev.Device{ .fd = -1, .number = 3 };
-    d.id = p mut&.add("fake"&)? orelse 0;
+    d.id = p mut&.add("fake"&, 0, 0)? orelse 0;
     d.role[0] = 0;              // ABS_X: left x, 0..255
     d.high[0] = 255;
     d.role[2] = 4;              // ABS_Z: left trigger, 0..1023
@@ -109,6 +131,7 @@ test_evdev := proc() {
 
 main := proc() -> i32 {
     test_pads();
+    test_kinds();
     test_evdev();
     println(f"{failed} failed");
     return 0 if failed == 0 else 1;

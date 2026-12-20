@@ -1,0 +1,270 @@
+// Linux input methods without a desktop: the D-Bus wire format
+// (platform/dbus.nox) written and read back, IBus's address file, and
+// our input context (platform/ibus.nox) against a pretend IBus on the
+// other end of a socket pair: keys asked about, chosen text, text being
+// composed and keys handed back.
+//
+//     nox run tests/ime_test.nox
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+dbus := import("../platform/dbus.nox");
+ibus := import("../platform/ibus.nox");
+
+extern socketpair: proc(domain: c.int, kind: c.int, protocol: c.int, fds: *mut [2]c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern close: proc(fd: c.int) -> c.int;
+
+static failed: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+CONTEXT := "org.freedesktop.IBus.InputContext"&;
+PATH := "/org/freedesktop/IBus/InputContext_7"&;
+
+// An IBusText in a variant, as IBus sends it.
+ibus_text := proc(w: *mut dbus.Writer, text: *[]u8) {
+    w.signature("(sa{sv}sv)"&);
+    w.align(8);
+    w.text("IBusText"&);
+    // attachments: one entry, to step over
+    w.u32(0);
+    at := w*.bytes.elems.len - 4;
+    w.align(8);
+    start := w*.bytes.elems.len;
+    w.align(8);
+    w.text("key"&);
+    w.signature("u"&);
+    w.u32(5);
+    length := u32.from(w*.bytes.elems.len - start);
+    for i: in 0..4 { w*.bytes.elems[at + i]* = u8.truncate(length >> u32.from(i * 8)) }
+    w.text(text);
+    // attributes: an IBusAttrList with no attributes
+    w.signature("(sa{sv}av)"&);
+    w.align(8);
+    w.text("IBusAttrList"&);
+    w.u32(0);
+    w.align(8);
+    w.u32(0);
+};
+
+// A signal from our input context, in wire form.
+signal := proc(serial: u32, path: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) -> dbus.Writer {
+    out := dbus.Writer{ };
+    dbus.encode(out mut&, dbus.SIGNAL, serial, 0, ""&, path, CONTEXT, member, signature, body);
+    return out;
+};
+
+send := proc(fd: c.int, bytes: *[]u8) {
+    _ = write(fd, bytes.ptr, bytes.len);
+};
+
+wire := proc() {
+    // a call written, then read back
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.u32(0x61);
+    body mut&.text("héllo"&);
+    body mut&.boolean(true);
+    out := dbus.Writer{ };
+    defer out mut&.drop();
+    dbus.encode_call(out mut&, 9, "org.freedesktop.IBus"&, PATH, CONTEXT, "ProcessKeyEvent"&, "usb"&, body.bytes.elems);
+    a := std.heap.allocator;
+    copy := a.alloc(u8, out.bytes.elems.len).ok orelse return;
+    std.mem.copy(copy, out.bytes.elems);
+    m := dbus.Message{ .bytes = copy };
+    check(dbus.parse(copy, m mut&), "a call reads back"&);
+    defer m mut&.free();
+    check(m.kind == dbus.CALL and m.serial == 9, "its kind and serial"&);
+    check(m.path.eq(PATH) and m.interface.eq(CONTEXT) and m.member.eq("ProcessKeyEvent"&) and m.signature.eq("usb"&), "its header fields"&);
+    r := m&.reader();
+    check(r mut&.u32() == 0x61, "its first value"&);
+    check(r mut&.text().eq("héllo"&), "its text"&);
+    check(r mut&.boolean() and r.ok, "its boolean"&);
+    _ = r mut&.u32();
+    check(!r.ok, "reading past the end is noticed"&);
+    // whole_length: not yet, the whole, not D-Bus
+    check((dbus.whole_length(out.bytes.elems[0..10])? orelse 99) == 0, "16 bytes needed to know the length"&);
+    check((dbus.whole_length(out.bytes.elems)? orelse 0) == out.bytes.elems.len, "the length from the header"&);
+    check(dbus.whole_length("B\x01\x00\x01aaaaaaaaaaaa"&) == null, "big-endian is refused"&);
+    // a reply, with its serial field
+    reply := dbus.Writer{ };
+    defer reply mut&.drop();
+    dbus.encode(reply mut&, dbus.REPLY, 3, 9, ""&, ""&, ""&, ""&, "b"&, "\x01\x00\x00\x00"&);
+    copy2 := a.alloc(u8, reply.bytes.elems.len).ok orelse return;
+    std.mem.copy(copy2, reply.bytes.elems);
+    m2 := dbus.Message{ .bytes = copy2 };
+    check(dbus.parse(copy2, m2 mut&) and m2.kind == dbus.REPLY and m2.reply_to == 9, "a reply reads back"&);
+    m2 mut&.free();
+    // an IBusText, attachments and attributes stepped over
+    t := dbus.Writer{ };
+    defer t mut&.drop();
+    ibus_text(t mut&, "한글"&);
+    t mut&.u32(77);
+    tr := dbus.Reader{ .bytes = t.bytes.elems };
+    check(ibus.read_text(tr mut&).eq("한글"&), "an IBusText's text"&);
+    check(tr mut&.u32() == 77 and tr.ok, "what follows an IBusText"&);
+    // a variant of another kind gives nothing
+    v := dbus.Writer{ };
+    defer v mut&.drop();
+    v mut&.signature("u"&);
+    v mut&.u32(5);
+    vr := dbus.Reader{ .bytes = v.bytes.elems };
+    check(ibus.read_text(vr mut&).len == 0 and vr.ok, "a variant that isn't text"&);
+};
+
+address := proc() {
+    out: [512]u8 = undefined;
+    f := ibus.socket_file(out mut&, "/home/a/.config"&, "abc"&, null, ":0"&)? orelse ""&;
+    check(f.eq("/home/a/.config/ibus/bus/abc-unix-0"&), "the file for :0"&);
+    f = ibus.socket_file(out mut&, "/c"&, "abc"&, null, "box:12.1"&)? orelse ""&;
+    check(f.eq("/c/ibus/bus/abc-box-12"&), "the file for host:12.1"&);
+    f = ibus.socket_file(out mut&, "/c"&, "abc"&, "wayland-0"&, ":1"&)? orelse ""&;
+    check(f.eq("/c/ibus/bus/abc-unix-wayland-0"&), "Wayland's display first"&);
+    a := std.heap.allocator;
+    file := "# made by ibus-daemon\nIBUS_ADDRESS=unix:path=/tmp/ibus-x,guid=12\r\nIBUS_DAEMON_PID=4\n"&;
+    if ibus.read_address(a, file)? => got: {
+        check(got.eq("unix:path=/tmp/ibus-x,guid=12"&), "the address in the file"&);
+        a.free(got);
+    } else {
+        check(false, "the address in the file"&);
+    }
+    check(ibus.read_address(a, "# nothing\n"&) == null, "a file without one"&);
+};
+
+// What the pretend IBus was asked: the next call's member and body.
+asked := proc(fd: c.int, buffer: *mut [4096]u8) -> ?dbus.Message {
+    n := read(fd, buffer[0..].ptr, buffer*.len);
+    if n <= 0 { return null }
+    m := dbus.Message{ .bytes = buffer[0..usize.from(n)] };
+    if !dbus.parse(buffer[0..usize.from(n)], m mut&) { return null }
+    return m;
+};
+
+context := proc() {
+    pair: [2]c.int = [-1, -1];
+    if socketpair(1, 1, 0, pair mut&) != 0 {
+        check(false, "a socket pair"&);
+        return;
+    }
+    peer := pair[1];
+    ime := ibus.Ime{ };
+    ime.bus.fd = pair[0];
+    std.mem.copy(ime.context mut&[0..PATH.len], PATH);
+    ime.context_len = PATH.len;
+    defer ime.bus mut&.close();
+    check(ime&.connected(), "connected"&);
+    seen: [4096]u8 = undefined;
+
+    // focus and the caret's place go out as calls
+    ime mut&.focus(true);
+    if asked(peer, seen mut&)? => m: {
+        check(m.member.eq("FocusIn"&) and m.path.eq(PATH) and m.interface.eq(CONTEXT), "FocusIn asked"&);
+    } else { check(false, "FocusIn asked"&) }
+    ime mut&.place([10, 20, 2, 18]);
+    if asked(peer, seen mut&)? => m: {
+        r := m&.reader();
+        ok := m.member.eq("SetCursorLocation"&) and m.signature.eq("iiii"&);
+        check(ok and r mut&.i32() == 10 and r mut&.i32() == 20 and r mut&.i32() == 2 and r mut&.i32() == 18, "SetCursorLocation asked"&);
+    } else { check(false, "SetCursorLocation asked"&) }
+    ime mut&.place([10, 20, 2, 18]);        // the same place: nothing sent
+
+    // a key: the pretend IBus takes it (its answer written first)
+    answer := dbus.Writer{ };
+    dbus.encode(answer mut&, dbus.REPLY, 1, ime.bus.serial + 1, ""&, ""&, ""&, ""&, "b"&, "\x01\x00\x00\x00"&);
+    // ... and says what is being composed, before it answers
+    preedit := dbus.Writer{ };
+    ibus_text(preedit mut&, "ㅎ"&);
+    preedit mut&.u32(1);
+    preedit mut&.boolean(true);
+    composing := signal(2, PATH, "UpdatePreeditText"&, "vub"&, preedit.bytes.elems);
+    send(peer, composing.bytes.elems);
+    send(peer, answer.bytes.elems);
+    check(ime mut&.key('g', 42, 0, true), "a key taken"&);
+    if asked(peer, seen mut&)? => m: {
+        r := m&.reader();
+        ok := m.member.eq("ProcessKeyEvent"&) and m.signature.eq("uuu"&);
+        check(ok and r mut&.u32() == 'g' and r mut&.u32() == 34 and r mut&.u32() == 0, "ProcessKeyEvent asked (code - 8)"&);
+    } else { check(false, "ProcessKeyEvent asked"&) }
+    note := ime mut&.next();
+    check(note != null, "the composition kept while waiting"&);
+    check(ime&.composing().eq("ㅎ"&) and ime.caret == 3, "composing ㅎ, caret after it"&);
+
+    // a release it doesn't take: the release bit set
+    answer = .{ };
+    dbus.encode(answer mut&, dbus.REPLY, 3, ime.bus.serial + 1, ""&, ""&, ""&, ""&, "b"&, "\x00\x00\x00\x00"&);
+    send(peer, answer.bytes.elems);
+    check(!ime mut&.key('g', 42, 1, false), "a release not taken"&);
+    if asked(peer, seen mut&)? => m: {
+        r := m&.reader();
+        _ = r mut&.u32();
+        _ = r mut&.u32();
+        check(r mut&.u32() == 1 | ibus.RELEASE_MASK, "the release bit and the state"&);
+    } else { check(false, "the release asked"&) }
+
+    // no answer: not taken (after the wait)
+    check(!ime mut&.key('x', 53, 0, true), "no answer: not taken"&);
+    _ = asked(peer, seen mut&);
+
+    // signals that come by themselves
+    unchanged := signal(4, PATH, "UpdatePreeditText"&, "vub"&, preedit.bytes.elems);
+    send(peer, unchanged.bytes.elems);
+    elsewhere := signal(5, "/org/freedesktop/IBus/InputContext_8"&, "HidePreeditText"&, ""&, ""&);
+    send(peer, elsewhere.bytes.elems);
+    chosen := dbus.Writer{ };
+    ibus_text(chosen mut&, "한"&);
+    commit := signal(6, PATH, "CommitText"&, "v"&, chosen.bytes.elems);
+    send(peer, commit.bytes.elems);
+    hide := signal(7, PATH, "HidePreeditText"&, ""&, ""&);
+    send(peer, hide.bytes.elems);
+    keys := dbus.Writer{ };
+    keys mut&.u32(0xff08);
+    keys mut&.u32(14);
+    keys mut&.u32(1);
+    forward := signal(8, PATH, "ForwardKeyEvent"&, "uuu"&, keys.bytes.elems);
+    send(peer, forward.bytes.elems);
+    got: [8]u8 = [0].repeat(8);
+    count: usize = 0;
+    forwarded: [3]u32 = [0, 0, 0];
+    while ime mut&.next()? => n: {
+        if count < got.len {
+            switch n {
+                .commit do {
+                    got[count] = 'c';
+                    check(ime&.committed().eq("한"&), "the chosen text"&);
+                }
+                .composition do {
+                    got[count] = 'p';
+                    check(ime&.composing().len == 0, "composing nothing after HidePreeditText"&);
+                }
+                .forward => f: do {
+                    got[count] = 'f';
+                    forwarded = f;
+                }
+            }
+            count += 1;
+        }
+    }
+    check(got&[0..count].eq("cpf"&), "an unchanged composition and another context's signals are left out"&);
+    check(forwarded[0] == 0xff08 and forwarded[1] == 14 and forwarded[2] == 1, "a key handed back"&);
+
+    // the input method going away mid-word: the composition ends
+    _ = ime mut&.set_composing("ㄱ"&, 1);
+    _ = close(peer);
+    note = ime mut&.next();
+    check(note != null and ime&.composing().len == 0 and !ime&.connected(), "the composition ends when IBus goes"&);
+};
+
+main := proc() -> i32 {
+    wire();
+    address();
+    context();
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

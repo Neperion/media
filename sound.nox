@@ -12,6 +12,7 @@ types := import("sound/types.nox");
 wav_codec := import("sound/wav.nox");
 flac_codec := import("sound/flac.nox");
 vorbis_codec := import("sound/vorbis.nox");
+mixer := import("sound/mixer.nox");
 
 export {
     Sound,
@@ -22,6 +23,9 @@ export {
     wav,
     flac,
     vorbis,
+    Mixer,
+    Play,
+    VoiceId,
 }
 
 Sound := types.Sound;
@@ -30,6 +34,9 @@ Format := types.Format;
 wav := wav_codec;
 flac := flac_codec;
 vorbis := vorbis_codec;
+Mixer := mixer.Mixer;
+Play := mixer.Play;
+VoiceId := mixer.VoiceId;
 
 format_of := proc(bytes: *[]u8) -> ?Format {
     if bytes.len >= 12 and bytes.starts_with("RIFF"&) and bytes[8..12].eq("WAVE"&) {

@@ -46,6 +46,9 @@ clock := import("platform/web.nox" if web else "platform/win32.nox" if windows e
 export {
     Window,
     Speakers,
+    Microphone,
+    SoundDevice,
+    sound_devices,
     Key,
     Button,
     Mods,
@@ -53,18 +56,31 @@ export {
     MouseMove,
     MouseButton,
     Wheel,
+    Cursor,
+    TextInput,
+    Composition,
+    Screen,
     PadId,
     PadButton,
     PadAxis,
+    PadKind,
+    pad_kind,
     PAD_BUTTONS,
     PAD_AXES,
     Gamepad,
+    Motion,
+    Touch,
+    PadFeatures,
+    TriggerEffect,
     PadButtonEvent,
     PadAxisEvent,
     Event,
     WindowOptions,
     WindowHandle,
     SoundOptions,
+    Mixer,
+    DUALSENSE_SOUND,
+    names_device,
     MediaError,
     seconds,
     run,
@@ -75,6 +91,12 @@ export {
 
 Window := backend.Window;
 Speakers := sound_backend.Speakers;
+Microphone := sound_backend.Microphone;
+// The speakers (or microphones, `input`) there are, into `out`: the
+// filled part. Names to give `SoundOptions.device`; `.default` marks what
+// null opens.
+sound_devices := sound_backend.sound_devices;
+SoundDevice := types.SoundDevice;
 seconds := clock.seconds;
 Key := types.Key;
 Button := types.Button;
@@ -83,18 +105,31 @@ KeyEvent := types.KeyEvent;
 MouseMove := types.MouseMove;
 MouseButton := types.MouseButton;
 Wheel := types.Wheel;
+Cursor := types.Cursor;
+TextInput := types.TextInput;
+Composition := types.Composition;
+Screen := types.Screen;
 PadId := types.PadId;
 PadButton := types.PadButton;
 PadAxis := types.PadAxis;
+PadKind := types.PadKind;
+pad_kind := types.pad_kind;
 PAD_BUTTONS := types.PAD_BUTTONS;
 PAD_AXES := types.PAD_AXES;
 Gamepad := types.Gamepad;
+Motion := types.Motion;
+Touch := types.Touch;
+PadFeatures := types.PadFeatures;
+TriggerEffect := types.TriggerEffect;
 PadButtonEvent := types.PadButtonEvent;
 PadAxisEvent := types.PadAxisEvent;
 Event := types.Event;
 WindowOptions := types.WindowOptions;
 WindowHandle := types.WindowHandle;
 SoundOptions := types.SoundOptions;
+Mixer := sound.Mixer;           // media.sound.Mixer, here too
+DUALSENSE_SOUND := types.DUALSENSE_SOUND;
+names_device := types.names_device;
 MediaError := types.MediaError;
 
 with T: type {

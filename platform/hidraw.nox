@@ -1,0 +1,140 @@
+// HID devices on Linux: /dev/hidraw<n>, read and written as whole
+// reports, feature reports through ioctls. Opening one needs its rights
+// (root, or a udev rule giving them to the person at the seat, as Steam's
+// steam-devices package does for Sony and Nintendo pads); without them
+// hid.nox leaves those pads to evdev and the kernel's drivers.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+
+export {
+    Handle,
+    Found,
+    Got,
+    list,
+    open_found,
+    read_report,
+    write_report,
+    get_feature,
+    close_handle,
+    NO_HANDLE,
+}
+
+extern open: proc(path: [*]u8, flags: c.int, ..) -> c.int;
+extern close: proc(fd: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern ioctl: proc(fd: c.int, request: c.ulong, ..) -> c.int;
+extern __errno_location: proc() -> *mut c.int;
+
+Handle := c.int;
+NO_HANDLE: Handle = -1;
+
+O_RDWR := 2;
+O_NONBLOCK := 2048;
+O_CLOEXEC := 524288;
+EAGAIN := 11;
+EINTR := 4;
+BUS_BLUETOOTH: u32 = 5;
+NODES := 64;
+
+// struct hidraw_devinfo, and its ioctl (_IOR('H', 0x03, ...))
+DevInfo := struct.ordered { bus: u32, vendor: i16, product: i16 };
+HIDIOCGRAWINFO: c.ulong = 0x80084803;
+
+// _IOC(read | write, 'H', 0x07, len): a feature report, its id in byte 0
+get_feature_request := proc(len: usize) -> c.ulong {
+    return c.ulong.from(0xc0000000 | (u32.truncate(len) & 0x3fff) << 16 | 0x4807);
+};
+
+// A device there: `key` names it while it stays (its node's number).
+Found := struct {
+    key: u64 = 0,
+    vendor: u16 = 0,
+    product: u16 = 0,
+    bluetooth: bool = false,
+};
+
+// "/dev/hidraw<n>" with its 0.
+path_of := proc(n: u32, out: *mut [32]u8) -> [*]u8 {
+    prefix := "/dev/hidraw"&;
+    for b: in prefix, i: in 0.. {
+        out[i]* = b*;
+    }
+    at := prefix.len;
+    if n >= 10 {
+        out[at]* = '0' + u8.truncate(n / 10);
+        at += 1;
+    }
+    out[at]* = '0' + u8.truncate(n % 10);
+    out[at + 1]* = 0;
+    return out[0..].ptr;
+};
+
+// The devices there, but those in `held` (their keys), that `wanted`
+// takes (by vendor and product), into `out`: how many.
+list := proc(held: *[]u64, wanted: proc(u16, u16) -> bool, out: *mut []Found) -> usize {
+    count: usize = 0;
+    for n: in 0..NODES {
+        if count == out.len { break }
+        key := u64.from(n);
+        seen := false;
+        for h: in held {
+            if h* == key { seen = true }
+        }
+        if seen { continue }
+        path: [32]u8 = undefined;
+        fd := open(path_of(u32.from(n), path mut&), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if fd < 0 { continue }
+        info := DevInfo{ .bus = 0, .vendor = 0, .product = 0 };
+        ok := ioctl(fd, HIDIOCGRAWINFO, ([*mut]u8).from(info mut&)) >= 0;
+        _ = close(fd);
+        if !ok { continue }
+        vendor := u16.bitcast(info.vendor);
+        product := u16.bitcast(info.product);
+        if !wanted(vendor, product) { continue }
+        out[count]* = .{ .key = key, .vendor = vendor, .product = product, .bluetooth = info.bus == BUS_BLUETOOTH };
+        count += 1;
+    }
+    return count;
+};
+
+open_found := proc(f: *Found) -> ?Handle {
+    path: [32]u8 = undefined;
+    fd := open(path_of(u32.truncate(f*.key), path mut&), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    return fd if fd >= 0 else null;
+};
+
+// What a read gave.
+Got := union {
+    nothing:,               // no report waiting
+    report: usize,          // one report, its length (byte 0 its id)
+    gone:,                  // unplugged
+};
+
+read_report := proc(h: Handle, buffer: *mut []u8) -> Got {
+    got := read(h, buffer.ptr, buffer.len);
+    if got < 0 {
+        errno := __errno_location()*;
+        return .nothing if errno == EAGAIN or errno == EINTR else .gone;
+    }
+    if got == 0 { return .gone }
+    return .{ .report = usize.from(got) };
+};
+
+write_report := proc(h: Handle, bytes: *[]u8) -> bool {
+    return write(h, bytes.ptr, bytes.len) == isize.from(bytes.len);
+};
+
+// Feature report `id` into `buffer` (its length: as long as the report):
+// how many bytes came, 0 when none.
+get_feature := proc(h: Handle, id: u8, buffer: *mut []u8) -> usize {
+    if buffer.len == 0 { return 0 }
+    buffer[0]* = id;
+    got := ioctl(h, get_feature_request(buffer.len), buffer.ptr);
+    return usize.from(got) if got > 0 else 0;
+};
+
+close_handle := proc(h: Handle) {
+    _ = close(h);
+};
