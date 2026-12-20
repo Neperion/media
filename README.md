@@ -160,6 +160,54 @@ for e: in win mut&.poll(events mut&[..]) {
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
   a GPU.
 
+### Several windows, dialogs and popups
+
+```nox
+dialog := try main mut&.open_window(.{ .title = "Save changes?"&, .size = [320, 160],
+    .kind = .dialog, .modal = true });
+menu := try main mut&.open_window(.{ .title = "Menu"&, .size = [180, 112],
+    .kind = .popup_menu, .position = [x, y] });     // from main's drawable area
+...
+for e: in menu mut&.poll(events mut&[..]) {
+    switch e* {
+        .dismissed do { menu mut&.close() }         // a press away from it
+        else { }
+    }
+}
+```
+
+- `win mut&.open_window(options)` opens another window on the same
+  connection as `win`; each one has its own events (`poll`, `wait`),
+  picture (`present`) and calls. A `wait` on one of them returns when any
+  of them has an event, so a program waits on one and polls the others.
+- `WindowOptions.kind`: `.normal` (its own taskbar button), `.dialog`
+  (over `win`, without a taskbar button; centred over it when no
+  `position` is given), `.popup_menu` (no frame; takes the keyboard and
+  the pointer until it closes) or `.tooltip` (no frame, never the focus,
+  the pointer goes through it). The `position` of a window other than a
+  normal one is from `win`'s drawable area's top left, in pixels.
+- `modal: true` on a dialog: `win` gets no keys, buttons or pointer moves
+  while it is open, and a press on `win` brings the dialog forward.
+- `.dismissed`: a popup menu's end, when a press lands outside it (on
+  another program, or on one of the program's own windows, which gets
+  the press too) or the program loses the focus. The program closes it.
+- What isn't a window's own goes to the first one: pads and joysticks,
+  sound devices, the system's events (look, power, screens), drops, the
+  input method and the portal's answers. Close the other windows before
+  the first; its close closes those still open on Wayland and X11.
+- X11: one connection, events routed by window; popups are
+  override-redirect windows with `_NET_WM_WINDOW_TYPE_POPUP_MENU` or
+  `_TOOLTIP` (menus grab the pointer and keyboard), dialogs are transient
+  for their opener with `_NET_WM_STATE_MODAL`. Windows: owned windows
+  (popups `WS_POPUP` with `WS_EX_NOACTIVATE`; a modal dialog disables its
+  owner, as `DialogBox` does). Wayland: `xdg_popup` (menus grab the seat;
+  the compositor places popups and may slide or flip them to stay on the
+  screen), dialogs are toplevels with their opener as parent and
+  xdg-dialog-v1's modal where offered (no positions: the compositor
+  places them). A page: canvases floating over the page above their
+  opener (a modal dialog covers its opener with a sheet that takes the
+  presses).
+
 ### The desktop: its look, power, languages and more
 
 ```nox
@@ -281,6 +329,9 @@ don't change: the same calls and events, with these differences.
 - Clipboard and drops: the data device (text, and `text/uri-list` for
   files); `flash()`: xdg-activation; `keep_awake`: idle-inhibit;
   `set_icon`: xdg-toplevel-icon where offered.
+- Other windows (`open_window`) share the first one's connection and
+  seat: the pointer's and keyboard's events go to the window whose
+  surface they are on; the clipboard is the first window's for all.
 - `present` waits for the compositor's frame callback (what a GPU's
   swap interval of 1 does), a twentieth of a second at most.
 
@@ -968,6 +1019,8 @@ headless Chrome and keeps a picture of it.
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
 - `examples/clipboard.nox`: copy and paste from the command line.
+- `examples/windows.nox`: several windows: another one (N), a modal dialog (D), a
+  popup menu (right click) and a tooltip (rest on the blue square).
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
