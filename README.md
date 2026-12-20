@@ -160,6 +160,93 @@ for e: in win mut&.poll(events mut&[..]) {
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
   a GPU.
 
+### The desktop: its look, power, languages and more
+
+```nox
+look := win mut&.appearance();          // and `.appearance` events from now on
+theme := dark_theme if look.dark else light_theme;
+if look.accent? => rgb: { theme.accent = rgb }
+battery := media.power();               // .state, .percent, .seconds
+langs: [8]media.Language = undefined;
+for l: in media.languages(langs mut&[0..]) { println(f"{l.tag()#s}") }    // "de-DE", "en"
+```
+
+- `win mut&.appearance()`: whether the desktop is dark (`known` false when
+  it doesn't say), its accent colour (`?u32`, 0xRRGGBB) and high
+  contrast. The first call starts following it: `.appearance` events say
+  when the person changes it. Linux: the desktop portal's Settings
+  (`org.freedesktop.appearance`, which GNOME, KDE and others fill), read
+  over media's own D-Bus client; Windows: the registry's
+  AppsUseLightTheme, DWM's accent colour, SPI_GETHIGHCONTRAST, and the
+  title bar follows dark mode; a page: `prefers-color-scheme`,
+  `prefers-contrast`, `forced-colors` and CSS's AccentColor.
+- `media.power()`: no battery, on battery, charging or charged, the
+  percent left and the seconds left on battery. Linux:
+  `/sys/class/power_supply` (a mouse's battery doesn't count); Windows:
+  GetSystemPowerStatus; a page: the Battery Status API (Chrome, Edge).
+- `media.languages(out)`: the languages the person reads, most wanted
+  first, as BCP 47 tags. Linux: `LANGUAGE`, then the locale (`LC_ALL`,
+  `LC_MESSAGES`, `LANG`); Windows: GetUserPreferredUILanguages; a page:
+  `navigator.languages`.
+- Keys as the person sees them: `win&.key_char(.w, false)` is what the key
+  types on their layout (`'z'` on AZERTY; dead keys give their accent), and
+  `win&.key_name(key, buf mut&)` a name to show ("Z", "Ö", "Left Shift",
+  "Keypad Enter"), for "Press Z to jump" and key binding screens. X11: the
+  server's keymap; Wayland: the compositor's (read by media); Windows:
+  ToUnicode on the keyboard layout; a page: the Keyboard Map API (Chrome,
+  Edge; English names elsewhere).
+- A window that draws its own title bar (`.borderless`):
+  `win mut&.set_drag_areas(areas)` says which parts move the window
+  (`edges` 0; a double click maximizes or restores) and which resize it
+  (`media.EDGE_TOP | media.EDGE_LEFT`: a corner). The window manager does
+  the moving, so it snaps and tiles as with its own frame. X11:
+  _NET_WM_MOVERESIZE (a move starts once the pointer moves, as GTK does,
+  so double clicks still arrive); Wayland: `xdg_toplevel.move` and
+  `.resize`; Windows: WM_NCHITTEST. A page has no frame: nothing.
+- `win mut&.set_aspect(16, 9)` keeps the drawable area's shape while the
+  person resizes it (WM_NORMAL_HINTS, the configured size on Wayland,
+  WM_SIZING); `set_aspect(0, 0)` lets go.
+- `win mut&.set_opacity(0.8)`: the whole window see-through. X11:
+  _NET_WM_WINDOW_OPACITY (a compositing window manager shows it); Wayland:
+  the alpha-modifier protocol, else `present` blends its pictures itself;
+  Windows: a layered window; a page: the canvas's CSS opacity.
+- `.transparent = true` in the options: the desktop shows through where
+  pixels aren't opaque. `present` then takes 0xAARRGGBB, premultiplied
+  (`media.Window` on X11 gets a 32-bit visual; Wayland ARGB buffers;
+  Windows a layered window filled with UpdateLayeredWindow, without a
+  frame; a page an unpremultiplied canvas). GPU programs draw with
+  premultiplied alpha (on Windows only `present` is see-through for now).
+- `win mut&.set_progress(.{ .value = 0.4 })`: the taskbar button shows how
+  far a long task is (`.busy`, `.paused`, `.failed`, `.none`). Windows:
+  ITaskbarList3; Linux: Unity's LauncherEntry signal, which KDE Plasma's
+  task manager, Dash to Dock and Dash to Panel show (they find the program
+  by `WindowOptions.app_id`: its .desktop file's name, the program file's
+  name when not given, also the Wayland app id and X11's WM_CLASS).
+- `win mut&.set_cursor_picture(pixels, w, h, hot)`: a pointer of the
+  program's own (0xAARRGGBB, not premultiplied); `set_cursor(shape)` goes
+  back to a system one. X11: RENDER cursors; Wayland: a cursor surface;
+  Windows: CreateIconFromResourceEx; a page: a CSS `url()` cursor.
+- `media.message_box(.{ .title, .text, .kind = .warning, .buttons })`
+  shows a message and waits for one of up to 3 buttons: their index, null
+  when closed (`win mut&.message_box(box)` puts it over the window).
+  Linux: zenity, else kdialog (both run as programs; null when neither is
+  there); Windows: MessageBoxW, its buttons renamed; a page: `alert` and
+  `confirm` (the browser's own buttons).
+- Display modes: `win mut&.display_modes(out)` lists the resolutions and
+  refresh rates of the screen the window is on, and
+  `win mut&.fullscreen_mode(mode)` goes fullscreen at one of them (a game
+  at a lower resolution); the screen goes back when the window leaves
+  fullscreen or closes. X11: RandR SetCrtcConfig; Windows:
+  ChangeDisplaySettingsEx. Wayland compositors and pages keep the screen's
+  own mode: they list only it, and other modes return false.
+- More events: `.screen_changed` (the window went to another screen: its
+  scale or refresh may differ), `.screens_changed` (screens came, went or
+  changed: ask `screens()` again; X11 RandR, Wayland outputs, Windows
+  WM_DISPLAYCHANGE and work area changes, a page's screen `change`), and
+  `.occluded` (the window can't be seen at all: covered or minimized on
+  X11, minimized on Windows, xdg-shell's `suspended` on Wayland, a hidden
+  tab in a page).
+
 ### Wayland
 
 On Linux the window is a Wayland one where a Wayland compositor is there
@@ -597,7 +684,7 @@ Windows and in a page:
 | `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
 | `testers/files.nox` | Files or text dragged onto it (a highlight and a dot while held over, a ring where they land), Open files, Open a folder and Save as through the system's dialogs, a button opening the Nox website in the browser, the files listed, and the first picture among them shown (a GIF animated) or the text. |
 | `testers/joystick.nox` | Every controller plugged in, raw: its axes as bars from the middle, its hats as compasses, its buttons as numbered lights that flash when pressed; what kind it is, its vendor, product and GUID, and whether a mapping makes it a gamepad (the testers carry SDL_GameControllerDB). A wheel with force feedback gets a spring, pulls left and right, a shake and Stop. |
-| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, and what happened lately (moves and the pointer coming and going too). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
+| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, the desktop's look, power and languages, see-through, taskbar progress, a message box, a pointer picture, and what happened lately (moves, the pointer coming and going, screen changes, being hidden, the look changing). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
 
 ```sh
 nox run testers/gamepad.nox
@@ -678,6 +765,10 @@ headless Chrome and keeps a picture of it.
   over on it, its pixels at scale 1 and 2), and a window on a running
   compositor (a headless Weston in CI): size, frame, title, clipboard,
   resizing, borderless.
+- `tests/system_test.nox`: the battery from made-up power supplies
+  (`tests/power/`), locales as languages, the portal's look from a
+  ReadAll reply, the taskbar progress signal, drag areas, app ids, key
+  names, premultiplied colours.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
 

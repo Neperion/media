@@ -125,6 +125,20 @@ for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", 
     if (name === "window") {
         await page.setViewportSize({ width: 1100, height: 720 });
         await page.waitForTimeout(400);
+        // the message box: the browser's confirm, answered Yes
+        let asked = "";
+        page.once("dialog", async (d) => { asked = d.type() + ": " + d.message(); await d.accept(); });
+        await page.mouse.click(345, 452);
+        await page.waitForTimeout(300);
+        if (!asked.startsWith("confirm")) logs.push("FAIL no confirm from the message box: " + asked);
+        // its own pointer: a CSS url() cursor on the canvas
+        await page.mouse.click(465, 452);
+        await page.waitForTimeout(200);
+        const cursor = await page.$eval("canvas", (c) => c.style.cursor);
+        if (!cursor.startsWith("url(")) logs.push("FAIL the pointer picture: " + cursor.slice(0, 40));
+        await page.mouse.click(465, 452);
+        await page.mouse.move(600, 600);
+        await page.waitForTimeout(300);
     }
     await page.screenshot({ path: `${out}/page-${name}.png` });
     const errors = logs.filter((l) => /error|panic|trap|^FAIL/i.test(l));

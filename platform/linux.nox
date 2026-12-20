@@ -7,10 +7,27 @@ using std.prelude;
 types := import("types.nox");
 x11 := import("x11.nox");
 wayland := import("wayland.nox");
+system := import("system.nox");
+portal := import("portal.nox");
 
 export {
     Window,
+    power,
+    languages,
+    message_box,
 }
+
+power := system.power;
+languages := system.languages;
+// A message box (zenity's or kdialog's): the button chosen, null when it
+// was closed or there is no way to show one.
+message_box := portal.message_box;
+
+// The same, over this window.
+Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
+    _ = this;
+    return portal.message_box(box);
+};
 
 Event := types.Event;
 MediaError := types.MediaError;
@@ -258,7 +275,8 @@ Window.position := proc(this: *Self) -> [2]i32 {
 
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
-// ignored). It goes at the window's top left corner.
+// ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
+// premultiplied). It goes at the window's top left corner.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     switch this*.b {
         .x11 mut& => w: do { w.present(pixels, width, height); }
@@ -435,5 +453,101 @@ Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
     switch this*.b {
         .x11 mut& => w: do { return w.warp(x, y) }
         .wayland mut& => w: do { return w.warp(x, y) }
+    }
+};
+
+// How the desktop looks: dark or light, its accent colour, high contrast.
+// The first call starts following it: `.appearance` events say when it
+// changes from then on.
+Window.appearance := proc(this: *mut Self) -> types.Appearance {
+    switch this*.b {
+        .x11 mut& => w: do { return w.appearance() }
+        .wayland mut& => w: do { return w.appearance() }
+    }
+};
+
+// Areas of the window that move it or resize it when pressed, for windows
+// that draw their own title bar (borderless). Up to 16; the last area that
+// holds the pointer wins. A double click on a move area maximizes or restores.
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_drag_areas(areas) }
+        .wayland mut& => w: do { w.set_drag_areas(areas) }
+    }
+};
+
+// Keeps the window's width:height ratio while the person resizes it;
+// 0, 0 lets it go.
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_aspect(width, height) }
+        .wayland mut& => w: do { w.set_aspect(width, height) }
+    }
+};
+
+// How see-through the whole window is: 1 opaque, 0 invisible.
+Window.set_opacity := proc(this: *mut Self, opacity: f32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_opacity(opacity) }
+        .wayland mut& => w: do { w.set_opacity(opacity) }
+    }
+};
+
+// What the taskbar button shows: how far a long task is (Windows' taskbar;
+// on Linux, taskbars that read Unity's LauncherEntry: KDE, Dash to Dock).
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_progress(progress) }
+        .wayland mut& => w: do { w.set_progress(progress) }
+    }
+};
+
+// What `key` types on the person's keyboard layout (with Shift held:
+// `shift`), null when it types nothing (Enter, arrows, F1...): to label
+// keys as the person sees them ("Press Z" on AZERTY for `.w`).
+Window.key_char := proc(this: *Self, key: types.Key, shift: bool) -> ?u32 {
+    switch this*.b {
+        .x11 => w: do { return w&.key_char(key, shift) }
+        .wayland => w: do { return w&.key_char(key, shift) }
+    }
+};
+
+// The name to show for `key` on the person's layout, into `out`: what it
+// types ("Z", "Ö"), else its English name ("Left Shift", "F5").
+Window.key_name := proc(this: *Self, key: types.Key, out: *mut [32]u8) -> *str {
+    switch this*.b {
+        .x11 => w: do { return w&.key_name(key, out) }
+        .wayland => w: do { return w&.key_name(key, out) }
+    }
+};
+
+// The pointer over the window becomes this picture: `pixels` holds
+// `width` x `height` colours, rows from the top, each 0xAARRGGBB (not
+// premultiplied); `hot` is the pixel that points. `set_cursor` goes back
+// to a system shape. False when the system can't make it.
+Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32, hot: [2]u32) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.set_cursor_picture(pixels, width, height, hot) }
+        .wayland mut& => w: do { return w.set_cursor_picture(pixels, width, height, hot) }
+    }
+};
+
+// The modes the screen the window is on can be driven at (its
+// resolutions and refresh rates), into `out`: the filled part.
+Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> *mut []types.DisplayMode {
+    switch this*.b {
+        .x11 mut& => w: do { return w.display_modes(out) }
+        .wayland mut& => w: do { return w.display_modes(out) }
+    }
+};
+
+// Fullscreen at another display mode (one of `display_modes`): the
+// screen changes to it while the window is fullscreen, and goes back when
+// it leaves fullscreen or closes. Null: fullscreen at the desktop's own
+// mode. False when the system refused.
+Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.fullscreen_mode(mode) }
+        .wayland mut& => w: do { return w.fullscreen_mode(mode) }
     }
 };

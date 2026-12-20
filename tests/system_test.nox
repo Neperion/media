@@ -1,0 +1,226 @@
+// The desktop round's pure parts: the battery from a made-up
+// /sys/class/power_supply (tests/power/), locale names as languages, the
+// portal's look (a ReadAll reply as D-Bus writes it), the taskbar
+// progress signal's body, drag areas, app ids, key names, premultiplied
+// colours.
+//
+//     nox run tests/system_test.nox      (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+system := import("../platform/system.nox");
+dbus := import("../platform/dbus.nox");
+portal := import("../platform/portal.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+test_power := proc() {
+    p := system.power_at("tests/power/laptop"&);
+    check(p.state == .on_battery, f"laptop: {p.state.tag_name()#s}");
+    check(p.percent == 57, f"laptop percent {p.percent}");
+    check(p.seconds == 7200, f"laptop seconds {p.seconds}");          // 20 Wh at 10 W: 2 hours
+    p = system.power_at("tests/power/charging"&);
+    check(p.state == .charging, f"charging: {p.state.tag_name()#s}");
+    check(p.percent == 80, f"charging percent {p.percent}");
+    check(p.seconds == null, "no time left while charging");
+    p = system.power_at("tests/power/desktop"&);
+    check(p.state == .no_battery, f"desktop: {p.state.tag_name()#s}");
+    check(p.percent == null, "desktop has no percent");
+    p = system.power_at("tests/power/none"&);
+    check(p.state == .unknown, "no folder: unknown");
+};
+
+language := proc(text: *[]u8, want: *[]u8) {
+    if types.parse_language(text)? => l: {
+        check(l&.tag().eq(want), f"{text#s}: {l&.tag()#s} not {want#s}");
+    } else {
+        check(want.len == 0, f"{text#s}: none, not {want#s}");
+    }
+};
+
+test_languages := proc() {
+    language("de_DE.UTF-8@euro"&, "de-DE"&);
+    language("en_US.UTF-8"&, "en-US"&);
+    language("pt_BR"&, "pt-BR"&);
+    language("fr"&, "fr"&);
+    language("C"&, ""&);
+    language("POSIX"&, ""&);
+    language("C.UTF-8"&, ""&);
+    language(""&, ""&);
+};
+
+// The array helpers portal.nox uses, for writing a reply here.
+ArrayStart := struct { length_at: usize, first: usize };
+
+begin_array := proc(w: *mut dbus.Writer) -> ArrayStart {
+    w.u32(0);
+    at := w*.bytes.elems.len - 4;
+    w.align(8);
+    return .{ .length_at = at, .first = w*.bytes.elems.len };
+};
+
+end_array := proc(w: *mut dbus.Writer, start: ArrayStart) {
+    n := u32.truncate(w*.bytes.elems.len - start.first);
+    for i: in 0..4 { w*.bytes.elems[start.length_at + i]* = u8.truncate(n >> u32.truncate(i * 8)) }
+};
+
+test_appearance := proc() {
+    // ReadAll's a{sa{sv}}: another namespace first, then the appearance
+    w := dbus.Writer{ };
+    defer w mut&.drop();
+    outer := begin_array(w mut&);
+    w mut&.align(8);
+    w mut&.text("org.gnome.desktop.interface"&);
+    other := begin_array(w mut&);
+    w mut&.align(8);
+    w mut&.text("color-scheme"&);
+    w mut&.signature("s"&);
+    w mut&.text("prefer-light"&);
+    end_array(w mut&, other);
+    w mut&.align(8);
+    w mut&.text("org.freedesktop.appearance"&);
+    inner := begin_array(w mut&);
+    w mut&.align(8);
+    w mut&.text("color-scheme"&);
+    w mut&.signature("u"&);
+    w mut&.u32(1);                              // dark
+    w mut&.align(8);
+    w mut&.text("accent-color"&);
+    w mut&.signature("(ddd)"&);
+    w mut&.f64(1.0);
+    w mut&.f64(0.5);
+    w mut&.f64(0.0);
+    w mut&.align(8);
+    w mut&.text("contrast"&);
+    w mut&.signature("u"&);
+    w mut&.u32(1);                              // high
+    end_array(w mut&, inner);
+    end_array(w mut&, outer);
+    look := portal.read_appearance(w.bytes.elems);
+    check(look.known and look.dark, f"dark: known {look.known} dark {look.dark}");
+    check(look.accent == 0xff8000, f"accent {look.accent}");
+    check(look.high_contrast, "high contrast");
+    // light, no accent
+    v := dbus.Writer{ };
+    defer v mut&.drop();
+    light_all := begin_array(v mut&);
+    v mut&.align(8);
+    v mut&.text("org.freedesktop.appearance"&);
+    light_dict := begin_array(v mut&);
+    v mut&.align(8);
+    v mut&.text("color-scheme"&);
+    v mut&.signature("u"&);
+    v mut&.u32(2);                              // light
+    end_array(v mut&, light_dict);
+    end_array(v mut&, light_all);
+    light := portal.read_appearance(v.bytes.elems);
+    check(light.known and !light.dark, "light");
+    check(light.accent == null and !light.high_contrast, "light: no accent, no contrast");
+};
+
+test_launcher := proc() {
+    w := dbus.Writer{ };
+    defer w mut&.drop();
+    portal.encode_launcher(w mut&, "notes"&, .{ .failed = 0.25 });
+    r := dbus.Reader{ .bytes = w.bytes.elems };
+    check(r mut&.text().eq("application://notes.desktop"&), "the app's uri");
+    length := usize.from(r mut&.u32());
+    r mut&.align(8);
+    end := r.at + length;
+    progress: f64 = -1.0;
+    visible := false;
+    urgent := false;
+    while r.at < end and r.ok {
+        r mut&.align(8);
+        key := r mut&.text();
+        kind := r mut&.signature();
+        if key.eq("progress"&) and kind.eq("d"&) { progress = r mut&.f64() }
+        else if key.eq("progress-visible"&) and kind.eq("b"&) { visible = r mut&.boolean() }
+        else if key.eq("urgent"&) and kind.eq("b"&) { urgent = r mut&.boolean() }
+        else { r mut&.skip(kind) }
+    }
+    check(r.ok and r.at == end, "the dict read to its end");
+    check(progress == 0.25 and visible and urgent, f"failed at a quarter: {progress} {visible} {urgent}");
+};
+
+test_drag_areas := proc() {
+    areas := types.DragAreas{ };
+    list: [3]types.DragArea = [
+        .{ .box = [0.0, 0.0, 400.0, 30.0] },                                        // a title bar
+        .{ .box = [360.0, 0.0, 40.0, 30.0], .edges = 0 },
+        .{ .box = [392.0, 292.0, 8.0, 8.0], .edges = types.EDGE_BOTTOM | types.EDGE_RIGHT },
+    ];
+    areas mut&.set(list&[0..]);
+    check(areas&.at(10.0, 10.0) == 0, "the title bar moves");
+    check(areas&.at(200.0, 100.0) == null, "the inside is the program's");
+    check(areas&.at(395.0, 295.0) == types.EDGE_BOTTOM | types.EDGE_RIGHT, "the corner resizes");
+    check(areas&.at(400.0, 10.0) == null, "the right edge is outside (width is exclusive)");
+    many: [20]types.DragArea = [types.DragArea{ .box = [0.0, 0.0, 1.0, 1.0] }].repeat(20);
+    areas mut&.set(many&[0..]);
+    check(areas.count == 16, "16 areas at most");
+};
+
+app := proc(chosen: ?*str, program: *[]u8, want: *[]u8) {
+    out: [128]u8 = undefined;
+    got := types.app_id(chosen, program, out mut&);
+    check(got.eq(want), f"app id {got#s} not {want#s}");
+};
+
+test_app_id := proc() {
+    app(null, "/usr/bin/notes"&, "notes"&);
+    app(null, "C:\\Programs\\Notes.exe"&, "Notes"&);
+    app("org.example.Notes"&, "/x/y"&, "org.example.Notes"&);
+    app(null, "/tmp/a b?c"&, "abc"&);
+    app(null, "/"&, "nox"&);
+};
+
+name := proc(key: types.Key, typed: ?u32, want: *[]u8) {
+    out: [32]u8 = undefined;
+    got := types.key_name(key, typed, out mut&);
+    check(got.eq(want), f"key {types.Key.tag_of(key)}: {got#s} not {want#s}");
+};
+
+test_key_names := proc() {
+    name(.z, 'y', "Y"&);                        // German
+    name(.semicolon, 0xf6, "Ö"&);
+    name(.minus, 0xdf, "ß"&);                   // no capital
+    name(.q, 0x3c2, "ς"&);                      // final sigma stays
+    name(.w, 0x3c2 + 1, "Σ"&);                  // σ
+    name(.left_shift, null, "Left Shift"&);
+    name(.kp_enter, null, "Keypad Enter"&);
+    name(.kp_7, '7', "Keypad 7"&);              // a keypad key whatever it types
+    name(.page_up, null, "Page Up"&);
+    name(.n5, null, "5"&);
+    name(.f11, null, "F11"&);
+    name(.space, ' ', "Space"&);
+    name(types.Key.from(0xe8), null, "Key 232"&);
+};
+
+test_premultiplied := proc() {
+    check(types.premultiplied(0xff123456) == 0xff123456, "opaque unchanged");
+    check(types.premultiplied(0x00ffffff) == 0, "clear is 0");
+    check(types.premultiplied(0x80ff8000) == 0x80804000, f"half orange {types.premultiplied(0x80ff8000)#x}");
+};
+
+main := proc() {
+    test_power();
+    test_languages();
+    test_appearance();
+    test_launcher();
+    test_drag_areas();
+    test_app_id();
+    test_key_names();
+    test_premultiplied();
+    if failed > 0 {
+        println(f"{failed} failed");
+        std.process.exit(1);
+    }
+    println("system: all passed");
+};

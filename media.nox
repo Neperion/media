@@ -100,6 +100,22 @@ export {
     DUALSENSE_SOUND,
     names_device,
     MediaError,
+    Appearance,
+    Power,
+    PowerState,
+    Language,
+    DragArea,
+    Progress,
+    MessageBox,
+    MessageKind,
+    DisplayMode,
+    message_box,
+    EDGE_TOP,
+    EDGE_BOTTOM,
+    EDGE_LEFT,
+    EDGE_RIGHT,
+    power,
+    languages,
     seconds,
     run,
     image,
@@ -167,6 +183,32 @@ Mixer := sound.Mixer;           // media.sound.Mixer, here too
 DUALSENSE_SOUND := types.DUALSENSE_SOUND;
 names_device := types.names_device;
 MediaError := types.MediaError;
+Appearance := types.Appearance;
+Power := types.Power;
+PowerState := types.PowerState;
+Language := types.Language;
+// Part of a borderless window that moves it (edges 0) or resizes it from
+// the EDGE_* sides it names: `Window.set_drag_areas`.
+DragArea := types.DragArea;
+// What a window's taskbar button shows: `Window.set_progress`.
+Progress := types.Progress;
+MessageBox := types.MessageBox;
+MessageKind := types.MessageKind;
+// A screen's resolution and refresh rate: `Window.display_modes`.
+DisplayMode := types.DisplayMode;
+// Shows a message and waits for the person to press one of its buttons:
+// the button's index, null when the box was closed (or can't be shown).
+// `Window.message_box` shows it over a window.
+message_box := backend.message_box;
+EDGE_TOP := types.EDGE_TOP;
+EDGE_BOTTOM := types.EDGE_BOTTOM;
+EDGE_LEFT := types.EDGE_LEFT;
+EDGE_RIGHT := types.EDGE_RIGHT;
+// Where the computer's power comes from, and how full its battery is.
+power := backend.power;
+// The languages the person reads, most wanted first, into `out`: the
+// filled part (`l&.tag()`: "de-DE").
+languages := backend.languages;
 
 with T: type {
     // Runs the program's frames: `frame(state)` again and again until it

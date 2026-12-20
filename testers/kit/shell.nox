@@ -259,6 +259,7 @@ same_cmd := proc(a: ui.Cmd, b: ui.Cmd) -> bool {
             if b.clip => y: { return same_rect(x, y) }
             return false;
         }
+        else { return false }          // (pictures and paths: drawn again)
     }
 };
 

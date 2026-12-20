@@ -23,6 +23,7 @@ keymap := import("keymap.nox");
 xcursor := import("xcursor.nox");
 sndwatch := import("sndwatch.nox");
 portal := import("portal.nox");
+system := import("system.nox");
 xkb := import("xkb.nox");
 decor := import("decor.nox");
 p := import("wayland/protocol.nox");
@@ -145,6 +146,7 @@ Buffer := struct {
     memory: usize = 0,
     bytes: usize = 0,
     size: [2]u32 = [0, 0],
+    format: u32 = 0,
     busy: bool = false,
 };
 
@@ -199,6 +201,7 @@ State := struct {
     icon_manager: ?*mut Proxy = null,
     output_manager: ?*mut Proxy = null,
     subcompositor: ?*mut Proxy = null,
+    alpha_manager: ?*mut Proxy = null,
     // the window
     surface: ?*mut Proxy = null,
     xdg_surface: ?*mut Proxy = null,
@@ -219,6 +222,9 @@ State := struct {
     cursor_buffer: Buffer = .{ },
     cursor_hot: [2]i32 = [0, 0],
     cursor_made: types.Cursor = .hidden,    // what cursor_buffer holds
+    custom: ?*mut []u32 = null,             // set_cursor_picture's picture, premultiplied
+    custom_size: [2]u32 = [0, 0],
+    custom_hot: [2]u32 = [0, 0],
     cursor_scale: i32 = 0,
     outputs: [MAX_OUTPUTS]Output = [Output{ }].repeat(MAX_OUTPUTS),
     buffers: [3]Buffer = [Buffer{ }].repeat(3),
@@ -232,12 +238,24 @@ State := struct {
     resizable: bool = true,
     pixels_asked: [2]u32 = [0, 0],          // an unscaled window's size in pixels, as asked
     configured: bool = false,
+    screens_dirty: bool = false,            // outputs came, went or changed: `.screens_changed` at the gather's end
+    entered_once: bool = false,             // on an output once (a later enter: `.screen_changed`)
+    occluded: bool = false,                 // xdg_toplevel's suspended state, as last told
     pending_size: [2]i32 = [0, 0],
     pending_states: u32 = 0,                // bits: 1 maximized, 2 fullscreen, 8 activated
     states: u32 = 0,
     is_fullscreen: bool = false,
     shown: u8 = 0,                          // 0 normal, 2 maximized
     floating: [2]u32 = [0, 0],              // the logical size when neither maximized nor fullscreen
+    drag_areas: types.DragAreas = .{ },
+    drag_from: ?[2]f32 = null,      // a press on a moving drag area, not yet moved (where)
+    move_serial: u32 = 0,           // that press's
+    drag_release: bool = false,     // the press was a drag area's: its release is too
+    aspect: [2]u32 = [0, 0],                // width to height while resized (0: any)
+    alpha: ?*mut Proxy = null,              // the window's alpha modifier, once opacity was set
+    fade: f32 = 1.0,                        // the opacity `present` applies itself (no alpha modifier)
+    app: system.AppId = .{ },               // WindowOptions.app_id, or the program's name
+    transparent: bool = false,              // WindowOptions.transparent: pixels carry alpha
     min_size: [2]u32 = [0, 0],
     max_size: [2]u32 = [0, 0],
     borderless: bool = false,
@@ -444,6 +462,7 @@ State.on_registry := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
                 destroy(o*.xdg, p.ZXDG_OUTPUT_V1_DESTROY);
                 if o*.proxy? => x: { wl_proxy_destroy(x) }
                 o* = .{ };
+                this*.screens_dirty = true;
             }
         }
         return;
@@ -466,9 +485,12 @@ State.on_registry := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
                 o*.proxy = bind(this, registry, name, p.wl_output&, at_most(offered, 4), KIND_OUTPUT);
                 o*.id = name;
                 this.describe_output(o);
+                this*.screens_dirty = true;
                 break;
             }
         }
+    } else if what.eq("wp_alpha_modifier_v1"&) {
+        this*.alpha_manager = bind(this, registry, name, p.wp_alpha_modifier_v1&, 1, KIND_IGNORED);
     } else if what.eq("wl_subcompositor"&) {
         this*.subcompositor = bind(this, registry, name, p.wl_subcompositor&, 1, KIND_IGNORED);
     } else if what.eq("wp_viewporter"&) {
@@ -523,6 +545,7 @@ State.on_output := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [
     switch opcode {
         0 do { o*.position = [args[0]*.i, args[1]*.i] }                                   // geometry
         1 do { if args[0]*.u & 1 != 0 { o*.mode = [args[1]*.i, args[2]*.i]; o*.refresh = args[3]*.i } }   // mode (current)
+        2 do { this*.screens_dirty = true }                                               // done: what changed is said
         3 do {
             o*.scale = args[0]*.i;                                                         // scale
             if o*.entered { this.rescale() }
@@ -551,6 +574,10 @@ State.on_surface := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
         0, 1 do {                       // enter, leave: an output
             if args[0]*.o? => output: {
                 if this.output_of(output)? => o: { o*.entered = opcode == 0 }
+            }
+            if opcode == 0 {
+                if this*.entered_once { this.push(.screen_changed) }
+                this*.entered_once = true;
             }
             if this*.buffer_scale == 0 or version_of(this*.surface?) < 6 { this.rescale() }
         }
@@ -614,6 +641,7 @@ State.on_toplevel := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
                             1 do { states |= 1 }        // maximized
                             2 do { states |= 2 }        // fullscreen
                             4 do { states |= 8 }        // activated
+                            9 do { states |= 16 }       // suspended: can't be seen (xdg-shell 6)
                             else { }
                         }
                     }
@@ -635,6 +663,12 @@ State.on_configure := proc(this: *mut Self, proxy: *mut Proxy, serial: u32) {
     w := this*.pending_size[0];
     h := this*.pending_size[1];
     if this.wants_frame() { h -= decor.BAR }
+    if w > 0 and h > 0 and this*.states & 3 == 0 and this*.aspect[0] > 0 and this*.aspect[1] > 0 {
+        // the aspect asked: the largest size of that shape in the box given
+        aw := i32.from(this*.aspect[0]);
+        ah := i32.from(this*.aspect[1]);
+        if w * ah > h * aw { w = std.math.max(h * aw / ah, 1) } else { h = std.math.max(w * ah / aw, 1) }
+    }
     if w > 0 and h > 0 {
         this*.logical = [u32.from(w), u32.from(h)];
     } else if was & 3 != 0 and this*.states & 3 == 0 and this*.floating[0] > 0 {
@@ -647,6 +681,9 @@ State.on_configure := proc(this: *mut Self, proxy: *mut Proxy, serial: u32) {
         this.push(.maximized if shown == 2 else .restored);
     }
     this*.shown = shown;
+    occluded := this*.states & 16 != 0;
+    if this*.configured and occluded != this*.occluded { this.push(.{ .occluded = occluded }) }
+    this*.occluded = occluded;
     this*.configured = true;
     this.update_area();
     this.layout_frame();
@@ -780,6 +817,23 @@ State.key := proc(this: *mut Self, code: u32, down: bool, repeat: bool) {
     if ch != 0 { this.push(.{ .text = ch }) }
 };
 
+// What `key` types on the person's keyboard layout (with Shift held:
+// `shift`), null when it types nothing (Enter, arrows, F1...): to label
+// keys as the person sees them ("Press Z" on AZERTY for `.w`).
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+    s := this*.s;
+    code := keymap.evdev_of(key)? orelse return null;
+    k := s*.keys? orelse return null;
+    ch := k.char(code + 8, 1 if shift else 0, s*.group);        // Shift: XKB's first real modifier
+    return null if ch == 0 else ch;
+};
+
+// The name to show for `key` on the person's layout, into `out`: what it
+// types ("Z", "Ö"), else its English name ("Left Shift", "F5").
+Window.key_name := proc(this: *Self, key: Key, out: *mut [32]u8) -> *str {
+    return types.key_name(key, this.key_char(key, false), out);
+};
+
 // Held keys' repeats, as the compositor's rate says.
 State.repeat_keys := proc(this: *mut Self, now: f64) {
     if this*.repeat_code == 0 or !this*.focused { return }
@@ -832,6 +886,16 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             dx := x - this*.position[0];
             dy := y - this*.position[1];
             this*.position = [x, y];
+            // a press on a moving drag area: the move starts once the
+            // pointer moves, so a double click still reaches us
+            if this*.drag_from? => from: {
+                far := 4.0 * k;
+                if std.math.abs(x - from[0]) > far or std.math.abs(y - from[1]) > far {
+                    this*.drag_from = null;
+                    this.drag_window(0, 1, this*.move_serial);
+                }
+                return;
+            }
             if this*.captured { return }        // the relative pointer says it
             this.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy } });
         }
@@ -857,6 +921,26 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             if down {
                 d := 5.0 * k;
                 clicks = this*.clicks mut&.press(button, f64.from(args[1]*.u) / 1000.0, x, y, 0.4, [d, d]);
+            }
+            // a drag area: the compositor moves or resizes the window
+            if down and button == 1 and !this*.captured {
+                if this*.drag_areas&.at(x, y)? => edges: {
+                    this*.drag_release = true;
+                    if edges == 0 and clicks != 2 {
+                        this*.drag_from = [x, y];
+                        this*.move_serial = args[0]*.u;
+                    } else {
+                        this*.drag_from = null;
+                        this.drag_window(edges, clicks, args[0]*.u);
+                    }
+                    return;
+                }
+            }
+            if down and button == 1 { this*.drag_release = false }     // (the window manager kept the last one)
+            if !down and button == 1 and this*.drag_release {
+                this*.drag_release = false;
+                this*.drag_from = null;
+                return;
             }
             this.push(.{ .button = .{ .button = types.Button.from(button), .down = down, .x = x, .y = y, .clicks = clicks } });
         }
@@ -911,6 +995,25 @@ State.apply_cursor := proc(this: *mut Self) {
         _ = wl_proxy_marshal_flags(pointer, p.WL_POINTER_SET_CURSOR, null, version_of(pointer), 0, serial, usize.from(0), i32.from(0), i32.from(0));
         return;
     }
+    // a picture of the program's (set_cursor_picture), over the window's inside
+    if this*.custom? => pixels: {
+        if this*.pointer_surface == this*.surface {
+            compositor := this*.compositor? orelse return;
+            if this*.cursor_surface == null {
+                this*.cursor_surface = wl_proxy_marshal_flags(compositor, p.WL_COMPOSITOR_CREATE_SURFACE, p.wl_surface&, version_of(compositor), 0, usize.from(0));
+            }
+            surface := this*.cursor_surface? orelse return;
+            if !this.fill(this*.cursor_buffer mut&, this*.custom_size[0], this*.custom_size[1], FORMAT_ARGB8888) { return }
+            std.mem.copy(([*mut]u32).from(this*.cursor_buffer.memory)[0..pixels.len], pixels);
+            _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_SET_BUFFER_SCALE, null, version_of(surface), 0, i32.from(1));
+            _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_ATTACH, null, version_of(surface), 0, this*.cursor_buffer.proxy?, i32.from(0), i32.from(0));
+            _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_DAMAGE, null, version_of(surface), 0, i32.from(0), i32.from(0), i32.from(32767), i32.from(32767));
+            _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0);
+            this*.cursor_made = .hidden;            // (the buffer no longer holds a theme's)
+            _ = wl_proxy_marshal_flags(pointer, p.WL_POINTER_SET_CURSOR, null, version_of(pointer), 0, serial, surface, i32.from(this*.custom_hot[0]), i32.from(this*.custom_hot[1]));
+            return;
+        }
+    }
     at := usize.from(types.Cursor.tag_of(shape));
     if this*.shape_device? => device: {
         if at < SHAPES.len {
@@ -956,7 +1059,7 @@ State.make_cursor := proc(this: *mut Self, shape: types.Cursor, whole: i32) -> b
 // A buffer of `width` x `height` pixels in shared memory (made again when
 // its size changes).
 State.fill := proc(this: *mut Self, b: *mut Buffer, width: u32, height: u32, format: u32) -> bool {
-    if b*.proxy != null and b*.size[0] == width and b*.size[1] == height { return true }
+    if b*.proxy != null and b*.size[0] == width and b*.size[1] == height and b*.format == format { return true }
     shm := this*.shm? orelse return false;
     Self.drop_buffer(b);
     bytes := usize.from(width) * usize.from(height) * 4;
@@ -975,7 +1078,7 @@ State.fill := proc(this: *mut Self, b: *mut Buffer, width: u32, height: u32, for
     }
     buffer := made?;
     listen(this, buffer, KIND_BUFFER);
-    b* = .{ .proxy = buffer, .memory = at, .bytes = bytes, .size = [width, height] };
+    b* = .{ .proxy = buffer, .memory = at, .bytes = bytes, .size = [width, height], .format = format };
     return true;
 };
 
@@ -1177,6 +1280,21 @@ State.frame_button := proc(this: *mut Self, code: u32, down: bool, serial: u32, 
         }
     } else if code == 0x111 and down and hit.part == .title {
         _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SHOW_WINDOW_MENU, null, version, 0, seat, serial, i32.from(this*.frame_at[0]), i32.from(this*.frame_at[1]));
+    }
+    _ = wl_display_flush(this*.display);
+};
+
+// A press on a drag area (`set_drag_areas`): the compositor moves or
+// resizes the window; a double click on a moving area maximizes it.
+State.drag_window := proc(this: *mut Self, edges: u8, clicks: u8, serial: u32) {
+    top := this*.toplevel? orelse return;
+    seat := this*.seat? orelse return;
+    if edges == 0 and clicks == 2 {
+        this.toggle_maximized();
+    } else if edges == 0 {
+        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_MOVE, null, version_of(top), 0, seat, serial);
+    } else if this*.resizable {
+        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_RESIZE, null, version_of(top), 0, seat, serial, u32.from(edges));
     }
     _ = wl_display_flush(this*.display);
 };
@@ -1446,6 +1564,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     state*.min_size = options.min_size;
     state*.max_size = options.max_size;
     state*.borderless = options.borderless;
+    state*.transparent = options.transparent;
     state*.registry = wl_proxy_marshal_flags(display, p.WL_DISPLAY_GET_REGISTRY, p.wl_registry&, version_of(display), 0, usize.from(0));
     if state*.registry? => r: { listen(state, r, KIND_REGISTRY) }
     _ = wl_display_roundtrip(display);      // the globals
@@ -1470,7 +1589,8 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     state*.toplevel = make(state, xs, p.XDG_SURFACE_GET_TOPLEVEL, p.xdg_toplevel&, KIND_TOPLEVEL);
     if state*.toplevel == null { return this mut&.fail("can't make an xdg toplevel"&) }
     top := state*.toplevel?;
-    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_APP_ID, null, version_of(top), 0, "nox\x00"&.ptr);
+    state*.app = system.AppId.of(options.app_id);
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_APP_ID, null, version_of(top), 0, state*.app.bytes[&]);
     this&.set_title(options.title);
     // the desktop's decorations, where it draws them
     if state*.decoration_manager? => m: {
@@ -1497,6 +1617,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     if !state*.configured { return this mut&.fail("the Wayland compositor didn't configure the window"&) }
     _ = wl_display_roundtrip(display);      // the scale it has
     state*.count = 0;                       // (what that said, the window starts with)
+    state*.screens_dirty = false;
     // gamepad mappings: Linux's lines, and SDL's variable's
     state*.pads.platform = "Linux"&;
     if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
@@ -1528,9 +1649,11 @@ Window.close := proc(this: *mut Self) {
     if s*.keys? => k: { a.destroy(k) }
     for b: in s*.buffers mut& { State.drop_buffer(b) }
     State.drop_buffer(s*.cursor_buffer mut&);
+    s.drop_custom();
     for piece: in s*.pieces mut& { State.drop_piece(piece) }
     s*.fonts mut&.drop(a);
     destroy(s*.inhibitor, p.ZWP_IDLE_INHIBITOR_V1_DESTROY);
+    destroy(s*.alpha, p.WP_ALPHA_MODIFIER_SURFACE_V1_DESTROY);
     destroy(s*.decoration, p.ZXDG_TOPLEVEL_DECORATION_V1_DESTROY);
     destroy(s*.viewport, p.WP_VIEWPORT_DESTROY);
     destroy(s*.fractional, p.WP_FRACTIONAL_SCALE_V1_DESTROY);
@@ -1662,6 +1785,48 @@ Window.set_borderless := proc(this: *mut Self, on: bool) {
     _ = wl_display_flush(s*.display);
 };
 
+// What the taskbar button shows: how far a long task is (through the
+// session bus; taskbars that read Unity's LauncherEntry show it).
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
+    s := this*.s;
+    s*.portal mut&.set_progress(s*.app&.text(), progress);
+};
+
+// Where `set_drag_areas` says a press moves or resizes the window.
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
+    this*.s*.drag_areas mut&.set(areas);
+};
+
+// Keeps the drawable area's width to height at `width` to `height` while
+// the user resizes it (0, 0: any). Wayland has no way to tell the
+// compositor, so the window takes the largest size of that shape within
+// what the compositor offers.
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
+    this*.s*.aspect = [width, height];
+};
+
+// How opaque the whole window is, 0 to 1 (alpha-modifier, where the
+// compositor has it; elsewhere pictures `present` shows).
+Window.set_opacity := proc(this: *mut Self, opacity: f32) {
+    s := this*.s;
+    if s*.alpha_manager == null {
+        // no alpha modifier (Weston): `present` blends the pixels itself
+        s*.fade = std.math.clamp(opacity, 0.0, 1.0);
+        return;
+    }
+    if s*.alpha == null {
+        manager := s*.alpha_manager? orelse return;
+        surface := s*.surface? orelse return;
+        s*.alpha = wl_proxy_marshal_flags(manager, p.WP_ALPHA_MODIFIER_V1_GET_SURFACE, p.wp_alpha_modifier_surface_v1&, version_of(manager), 0, usize.from(0), surface);
+    }
+    alpha := s*.alpha? orelse return;
+    v := std.math.clamp(opacity, 0.0, 1.0);
+    _ = wl_proxy_marshal_flags(alpha, p.WP_ALPHA_MODIFIER_SURFACE_V1_SET_MULTIPLIER, null, version_of(alpha), 0, u32.from(f64.from(v) * 4294967295.0));
+    // (taken with the window's next commit)
+    if s*.surface? => surface: { _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0) }
+    _ = wl_display_flush(s*.display);
+};
+
 // Wayland has no "above others" for programs to ask: nothing happens.
 Window.set_on_top := proc(this: *mut Self, on: bool) {
     _ = this;
@@ -1714,6 +1879,31 @@ Window.keep_awake := proc(this: *mut Self, on: bool) {
 
 // The screens (outputs): their places and sizes in the compositor's
 // units scaled to pixels, as xdg-output gives them where it can.
+// The modes the screen the window is on can be driven at, into `out`:
+// Wayland tells programs only the one it is at.
+Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> *mut []types.DisplayMode {
+    s := this*.s;
+    for o: in s*.outputs& {
+        if o*.proxy != null and o*.entered and o*.mode[0] > 0 and out.len > 0 {
+            out[0]* = .{ .size = [u32.bitcast(o*.mode[0]), u32.bitcast(o*.mode[1])], .refresh = f32.from(o*.refresh) / 1000.0 };
+            return out[0..1];
+        }
+    }
+    return out[0..0];
+};
+
+// Fullscreen at a display mode: Wayland leaves modes to the compositor,
+// so only the screen's own (or null) works; false for others.
+Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> bool {
+    if mode? => want: {
+        modes: [1]types.DisplayMode = undefined;
+        now := this.display_modes(modes mut&[0..]);
+        if now.len == 0 or now[0]*.size[0] != want.size[0] or now[0]*.size[1] != want.size[1] { return false }
+    }
+    this.fullscreen(true);
+    return true;
+};
+
 Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []types.Screen {
     s := this*.s;
     n: usize = 0;
@@ -1767,10 +1957,36 @@ make_with := proc(state: *mut State, parent: *mut Proxy, opcode: u32, interface:
 // How the pointer looks over the window (while it isn't captured).
 Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
     s := this*.s;
-    if shape == s*.shape { return }
+    if shape == s*.shape and s*.custom == null { return }
     s*.shape = shape;
+    s.drop_custom();
     s.apply_cursor();
     _ = wl_display_flush(s*.display);
+};
+
+// The pointer over the window becomes this picture: `pixels` holds
+// `width` x `height` colours, rows from the top, each 0xAARRGGBB (not
+// premultiplied); `hot` is the pixel that points. `set_cursor` goes back
+// to a system shape. False when the system can't make it.
+Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32, hot: [2]u32) -> bool {
+    s := this*.s;
+    if width == 0 or height == 0 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return false }
+    count := usize.from(width) * usize.from(height);
+    copy := std.heap.allocator.alloc(u32, count).ok orelse return false;
+    for v: in copy, from: in pixels[0..count] { v* = types.premultiplied(from*) }
+    s.drop_custom();
+    if s*.shape == .hidden { s*.shape = .arrow }        // (a hidden pointer would hide the picture)
+    s*.custom = copy;
+    s*.custom_size = [width, height];
+    s*.custom_hot = [std.math.min(hot[0], width - 1), std.math.min(hot[1], height - 1)];
+    s.apply_cursor();
+    _ = wl_display_flush(s*.display);
+    return true;
+};
+
+State.drop_custom := proc(this: *mut Self) {
+    if this*.custom? => old: { std.heap.allocator.free(old) }
+    this*.custom = null;
 };
 
 // A text field has the keyboard (`input`), or none has (null): the
@@ -1816,9 +2032,25 @@ Window.handle := proc(this: *Self) -> WindowHandle {
     return .{ .wayland = .{ .display = ([*mut]u8).from(s*.display), .surface = ([*mut]u8).from(s*.surface?) } };
 };
 
+// Copies `from` into `to` with alpha: each pixel's own (premultiplied,
+// `transparent`) or opaque, times `fade`.
+faded := proc(to: *mut []u32, from: *[]u32, fade: f32, transparent: bool) {
+    k := u32.from(fade * 256.0);
+    for d: in to, v: in from {
+        px := v* if transparent else v* | 0xff000000;
+        if k >= 256 {
+            d* = px;
+        } else {
+            rb := ((px & 0x00ff00ff) * k >> 8) & 0x00ff00ff;
+            ag := ((px >> 8 & 0x00ff00ff) * k) & 0xff00ff00;
+            d* = rb | ag;
+        }
+    }
+};
+
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
-// ignored). It covers the window (a picture of another size is scaled to
+// ignored; with WindowOptions.transparent, 0xAARRGGBB premultiplied). It covers the window (a picture of another size is scaled to
 // it where the compositor can).
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
@@ -1846,8 +2078,15 @@ Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32)
         }
     }
     b := chosen? orelse return;         // all three in use: this frame is dropped
-    if !s.fill(b, width, height, FORMAT_XRGB8888) { return }
-    std.mem.copy(([*mut]u32).from(b*.memory)[0..usize.from(width) * usize.from(height)], pixels[0..usize.from(width) * usize.from(height)]);
+    count := usize.from(width) * usize.from(height);
+    if s*.fade < 1.0 or s*.transparent {
+        // with alpha: premultiplied, as the compositor blends it
+        if !s.fill(b, width, height, FORMAT_ARGB8888) { return }
+        faded(([*mut]u32).from(b*.memory)[0..count], pixels[0..count], s*.fade, s*.transparent);
+    } else {
+        if !s.fill(b, width, height, FORMAT_XRGB8888) { return }
+        std.mem.copy(([*mut]u32).from(b*.memory)[0..count], pixels[0..count]);
+    }
     version := version_of(surface);
     if s*.viewport? => v: {
         _ = wl_proxy_marshal_flags(v, p.WP_VIEWPORT_SET_DESTINATION, null, version_of(v), 0, i32.from(s*.logical[0]), i32.from(s*.logical[1]));
@@ -1934,6 +2173,11 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
     s.repeat_keys(clock.seconds());
     if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
     if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
+    if s*.portal mut&.appearance_changed()? => look: { s.push(.{ .appearance = look }) }
+    if s*.screens_dirty {
+        s*.screens_dirty = false;
+        if s*.configured { s.push(.screens_changed) }
+    }
     n: usize = 0;
     while n < events.len {
         e := s.pop()? orelse break;
@@ -2053,6 +2297,12 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
     got := portal.run_fallback_dialog(dialog, s*.file_list mut&)? orelse return .{ .file = "no file dialog here: no desktop portal, zenity or kdialog"& };
     s.push(.{ .chosen = got });
     return .ok;
+};
+
+// How the desktop looks (the desktop portal's settings: GNOME, KDE and
+// others); the first call starts following it (`.appearance` events).
+Window.appearance := proc(this: *mut Self) -> types.Appearance {
+    return this*.s*.portal mut&.watch_appearance();
 };
 
 Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {

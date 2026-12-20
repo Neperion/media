@@ -1,0 +1,132 @@
+// What Windows says about the computer and the person: the look (dark or
+// light apps, the accent colour, high contrast) from the registry and
+// SystemParametersInfo, the battery (GetSystemPowerStatus) and the
+// languages (GetUserPreferredUILanguages).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    appearance,
+    dark_title_bar,
+    power,
+    languages,
+}
+
+Handle := [*mut]u8;
+HighContrast := struct.ordered { size: u32, flags: u32, scheme: ?[*mut]u16 };
+PowerStatus := struct.ordered {
+    ac_line: u8,            // 0 off, 1 on, 255 unknown
+    battery_flag: u8,       // 128: no battery, 255: unknown, 8: charging
+    percent: u8,            // 255: unknown
+    saver: u8,
+    seconds: u32,           // 0xffffffff: unknown
+    full_seconds: u32,
+};
+
+extern "advapi32" RegGetValueW: proc.callconv(.winapi)(key: usize, subkey: [*]u16, value: [*]u16, flags: u32, kind: ?*mut u32, data: ?[*mut]u8, size: ?*mut u32) -> i32;
+extern "user32" SystemParametersInfoW: proc.callconv(.winapi)(action: u32, param: u32, data: [*mut]u8, ini: u32) -> i32;
+extern "dwmapi" DwmSetWindowAttribute: proc.callconv(.winapi)(hwnd: Handle, attribute: u32, value: [*]u8, size: u32) -> i32;
+extern "kernel32" GetSystemPowerStatus: proc.callconv(.winapi)(status: *mut PowerStatus) -> i32;
+extern "kernel32" GetUserPreferredUILanguages: proc.callconv(.winapi)(flags: u32, count: *mut u32, buffer: ?[*mut]u16, size: *mut u32) -> i32;
+
+HKEY_CURRENT_USER: usize = 0x80000001;
+RRF_RT_REG_DWORD: u32 = 0x00000010;
+SPI_GETHIGHCONTRAST: u32 = 0x0042;
+HCF_HIGHCONTRASTON: u32 = 0x00000001;
+DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+MUI_LANGUAGE_NAME: u32 = 0x8;
+
+// ASCII text as a 0-terminated UTF-16 string (the names used here are ASCII).
+Wide := struct { units: [96]u16 = [0].repeat(96) };
+
+wide := proc(text: *[]u8) -> Wide {
+    out := Wide{ };
+    n := std.math.min(text.len, out.units.len - 1);
+    for i: in 0..n { out.units[i] = u16.from(text[i]*) }
+    return out;
+};
+
+dword := proc(key: *[]u8, value: *[]u8) -> ?u32 {
+    k := wide(key);
+    v := wide(value);
+    data: u32 = 0;
+    size: u32 = 4;
+    if RegGetValueW(HKEY_CURRENT_USER, k.units&[0..].ptr, v.units&[0..].ptr, RRF_RT_REG_DWORD, null, ([*mut]u8).from(data mut&), size mut&) != 0 { return null }
+    return data;
+};
+
+// Apps' dark or light (Settings > Personalization > Colors), the accent
+// colour, and high contrast.
+appearance := proc() -> types.Appearance {
+    out := types.Appearance{ };
+    if dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"&, "AppsUseLightTheme"&)? => light: {
+        out.known = true;
+        out.dark = light == 0;
+    }
+    // 0xAABBGGRR
+    if dword("Software\\Microsoft\\Windows\\DWM"&, "AccentColor"&)? => abgr: {
+        out.accent = (abgr & 0xff) << 16 | (abgr & 0xff00) | (abgr >> 16) & 0xff;
+    }
+    contrast := HighContrast{ .size = 16, .flags = 0, .scheme = null };
+    if SystemParametersInfoW(SPI_GETHIGHCONTRAST, 16, ([*mut]u8).from(contrast mut&), 0) != 0 {
+        out.high_contrast = contrast.flags & HCF_HIGHCONTRASTON != 0;
+    }
+    return out;
+};
+
+// The window's title bar dark (Windows 10 20H1 and later) or light.
+dark_title_bar := proc(hwnd: Handle, dark: bool) {
+    on: i32 = 1 if dark else 0;
+    _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ([*]u8).from(on&), 4);
+};
+
+power := proc() -> types.Power {
+    out := types.Power{ };
+    status: PowerStatus = undefined;
+    if GetSystemPowerStatus(status mut&) == 0 { return out }
+    if status.battery_flag == 255 { return out }
+    if status.battery_flag & 128 != 0 {
+        out.state = .no_battery;
+        return out;
+    }
+    if status.percent != 255 { out.percent = std.math.min(status.percent, 100) }
+    if status.battery_flag & 8 != 0 {
+        out.state = .charging;
+    } else if status.ac_line == 1 {
+        out.state = .charged;
+    } else if status.ac_line == 0 {
+        out.state = .on_battery;
+        if status.seconds != 0xffffffff { out.seconds = status.seconds }
+    }
+    return out;
+};
+
+// The display languages the person chose, most wanted first, into `out`.
+languages := proc(out: *mut []types.Language) -> *mut []types.Language {
+    count: u32 = 0;
+    buffer: [1024]u16 = undefined;
+    size: u32 = buffer.len;
+    if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, count mut&, buffer mut&[0..].ptr, size mut&) == 0 { return out[0..0] }
+    n: usize = 0;
+    // "en-US\0de-DE\0\0"
+    word: [32]u8 = undefined;
+    len: usize = 0;
+    for i: in 0..usize.from(size) {
+        unit := buffer[i];
+        if unit == 0 {
+            if len == 0 { break }
+            if n < out.len {
+                if types.parse_language(word&[0..len])? => l: {
+                    out[n]* = l;
+                    n += 1;
+                }
+            }
+            len = 0;
+        } else if len < word.len and unit < 128 {
+            word[len] = u8.from(unit);
+            len += 1;
+        }
+    }
+    return out[0..n];
+};

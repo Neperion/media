@@ -13,8 +13,12 @@ export {
     Portal,
     encode_open,
     read_response,
+    read_appearance,
+    read_setting,
+    encode_launcher,
     zenity_args,
     run_fallback_dialog,
+    message_box,
     xdg_open,
 }
 
@@ -29,6 +33,10 @@ Portal := struct {
     request: std.List(u8) = .{ },       // the request a dialog answers on (its path)
     waiting: bool = false,              // a dialog is open
     tokens: u32 = 0,
+    // the desktop's look (the Settings portal), once asked
+    watching: bool = false,
+    appearance: types.Appearance = .{ },
+    appearance_news: bool = false,      // changed since the program last heard
 };
 
 // The session bus: DBUS_SESSION_BUS_ADDRESS, else the user's bus socket.
@@ -62,9 +70,118 @@ Portal.close := proc(this: *mut Self) {
     this* = .{ };
 };
 
-// The bus's socket while a dialog is open (for the window's poll), or -1.
+// The bus's socket while a dialog is open or the look is followed (for
+// the window's poll), or -1.
 Portal.fd := proc(this: *Self) -> i32 {
-    return this*.bus.fd if this*.waiting else -1;
+    return this*.bus.fd if this*.waiting or this*.watching else -1;
+};
+
+SETTINGS := "org.freedesktop.portal.Settings"&;
+APPEARANCE := "org.freedesktop.appearance"&;
+
+// How the desktop looks (dark or light, accent, contrast), read the
+// first time and followed from then on: the portal's SettingChanged
+// signals update it (`appearance_news` says when).
+Portal.watch_appearance := proc(this: *mut Self) -> types.Appearance {
+    if this*.watching or this*.tried and this*.bus.fd < 0 { return this*.appearance }
+    if !this.connect() { return this*.appearance }
+    this*.watching = true;
+    match := "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'"&;
+    rule := dbus.Writer{ };
+    defer rule mut&.drop();
+    rule mut&.text(match);
+    if this*.bus mut&.call_wait("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "AddMatch"&, "s"&, rule.bytes.elems, 1000)? => m: {
+        copy := m;
+        copy mut&.free();
+    }
+    // ReadAll(as namespaces) -> a{sa{sv}}
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    names := begin_array(body mut&, 4);
+    body mut&.text(APPEARANCE);
+    end_array(body mut&, names);
+    reply := this*.bus mut&.call_wait(DESKTOP, DESKTOP_PATH, SETTINGS, "ReadAll"&, "as"&, body.bytes.elems, 1000)? orelse return this*.appearance;
+    copy := reply;
+    defer copy mut&.free();
+    this*.appearance = read_appearance(reply.body);
+    return this*.appearance;
+};
+
+// ReadAll's answer, a{sa{sv}}: the appearance namespace's keys.
+read_appearance := proc(body: *[]u8) -> types.Appearance {
+    out := types.Appearance{ };
+    r := dbus.Reader{ .bytes = body };
+    length := usize.from(r mut&.u32());
+    r mut&.align(8);
+    end := r.at + length;
+    while r.at < end and r.ok {
+        r mut&.align(8);
+        space := r mut&.text();
+        inner := usize.from(r mut&.u32());
+        r mut&.align(8);
+        stop := r.at + inner;
+        while r.at < stop and r.ok {
+            r mut&.align(8);
+            key := r mut&.text();
+            kind := r mut&.signature();
+            if space.eq(APPEARANCE) {
+                read_setting(r mut&, key, kind, out mut&);
+            } else {
+                r mut&.skip(kind);
+            }
+        }
+    }
+    return out;
+};
+
+// One of the appearance namespace's values, `kind` its signature, into `out`.
+read_setting := proc(r: *mut dbus.Reader, key: *[]u8, kind: *[]u8, out: *mut types.Appearance) {
+    // (old portals wrap the value in a second variant)
+    k := kind;
+    if k.eq("v"&) { k = r.signature() }
+    if key.eq("color-scheme"&) and k.eq("u"&) {
+        v := r.u32();
+        out*.known = v == 1 or v == 2;
+        out*.dark = v == 1;
+    } else if key.eq("accent-color"&) and k.eq("(ddd)"&) {
+        r.align(8);
+        red := r.f64();
+        green := r.f64();
+        blue := r.f64();
+        in_range := proc(v: f64) -> bool { return v >= 0.0 and v <= 1.0 };
+        if in_range(red) and in_range(green) and in_range(blue) {
+            byte := proc(v: f64) -> u32 { return u32.from(v * 255.0 + 0.5) };
+            out*.accent = byte(red) << 16 | byte(green) << 8 | byte(blue);
+        } else {
+            out*.accent = null;
+        }
+    } else if key.eq("contrast"&) and k.eq("u"&) {
+        out*.high_contrast = r.u32() == 1;
+    } else {
+        r.skip(k);
+    }
+};
+
+// SettingChanged(s namespace, s key, v value).
+Portal.setting_changed := proc(this: *mut Self, body: *[]u8) {
+    r := dbus.Reader{ .bytes = body };
+    space := r mut&.text();
+    key := r mut&.text();
+    kind := r mut&.signature();
+    if !space.eq(APPEARANCE) or !r.ok { return }
+    was := this*.appearance;
+    read_setting(r mut&, key, kind, this*.appearance mut&);
+    now := this*.appearance;
+    if was.dark != now.dark or was.known != now.known or was.accent != now.accent or was.high_contrast != now.high_contrast {
+        this*.appearance_news = true;
+    }
+};
+
+// The new look, once, after it changed.
+Portal.appearance_changed := proc(this: *mut Self) -> ?types.Appearance {
+    if !this*.appearance_news { return null }
+    this*.appearance_news = false;
+    return this*.appearance;
 };
 
 // Asks for a dialog; false when there is no portal (use the fallback).
@@ -106,20 +223,70 @@ Portal.open_uri := proc(this: *mut Self, parent: *[]u8, url: *[]u8) -> bool {
     return true;
 };
 
+// The taskbar button's progress, for the program whose .desktop file is
+// `app` (without ".desktop"): Unity's LauncherEntry signal, which KDE
+// Plasma's task manager, Dash to Dock / Dash to Panel and others show.
+Portal.set_progress := proc(this: *mut Self, app: *[]u8, progress: types.Progress) {
+    if !this.connect() { return }
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    encode_launcher(body mut&, app, progress);
+    // the path: any, one per program
+    hash: u32 = 2166136261;
+    for b: in app { hash = u32.wrapping.mul(hash ^ u32.from(b*), 16777619) }
+    path := f"/com/canonical/unity/launcherentry/{hash}".allocate(std.heap.allocator).ok orelse return;
+    defer std.heap.allocator.free(path);
+    _ = this*.bus mut&.emit(path, "com.canonical.Unity.LauncherEntry"&, "Update"&, "sa{sv}"&, body.bytes.elems);
+};
+
+// LauncherEntry.Update's body: the app's URI, then progress,
+// progress-visible and urgent (a failure asks for attention).
+encode_launcher := proc(w: *mut dbus.Writer, app: *[]u8, progress: types.Progress) {
+    uri := f"application://{app#s}.desktop".allocate(std.heap.allocator).ok orelse return;
+    defer std.heap.allocator.free(uri);
+    w.text(uri);
+    shown := true;
+    value: f32 = 0.0;
+    urgent := false;
+    switch progress {
+        .none do { shown = false }
+        .busy do { value = 0.0 }            // (no "busy" there: an empty bar)
+        .value => v: do { value = v }
+        .paused => v: do { value = v }
+        .failed => v: do {
+            value = v;
+            urgent = true;
+        }
+    }
+    dict := begin_array(w, 8);
+    entry(w, "progress"&, "d"&);
+    w.f64(f64.from(std.math.clamp(value, 0.0, 1.0)));
+    entry(w, "progress-visible"&, "b"&);
+    w.boolean(shown);
+    entry(w, "urgent"&, "b"&);
+    w.boolean(urgent);
+    end_array(w, dict);
+};
+
 // The dialog's answer, once it came: whether files were chosen (put in
 // `files`). Null while it is open.
 Portal.answer := proc(this: *mut Self, files: *mut types.FileList) -> ?bool {
-    if !this*.waiting { return null }
+    if !this*.waiting and !this*.watching { return null }
     while this*.bus mut&.next()? => m: {
         copy := m;
         defer copy mut&.free();
+        if m.kind == dbus.SIGNAL and m.member.eq("SettingChanged"&) {
+            this.setting_changed(m.body);
+            continue;
+        }
+        if !this*.waiting { continue }
         if m.kind == dbus.SIGNAL and m.member.eq("Response"&) and m.path.eq(this*.request.elems) {
             this*.waiting = false;
             files.clear();
             return read_response(m.body, files);
         }
     }
-    if this*.bus.fd < 0 {
+    if this*.bus.fd < 0 and this*.waiting {
         this*.waiting = false;              // the bus went away
         return false;
     }
@@ -301,6 +468,81 @@ run_fallback_dialog := proc(dialog: types.FileDialog, files: *mut types.FileList
         _ = args mut&.append(a, "--separate-output"&);
     }
     return run_dialog(args.elems, files);
+};
+
+// A message box through zenity (GNOME's), else kdialog (KDE's): the
+// button chosen, null when it was closed or neither program is there.
+message_box := proc(box: types.MessageBox) -> ?usize {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    n := std.math.min(box.buttons.len, 3);
+    args := std.List(*[]u8){ };
+    defer args mut&.drop(a);
+    add := proc(list: *mut std.List(*[]u8), arg: *[]u8) { _ = list.append(std.heap.allocator, arg) };
+    programs: [2]*[]u8 = ["zenity"&, "kdialog"&];
+    for program: in programs& {
+        found := std.process.find_program(s, a, program*).ok orelse continue;
+        if found? => path: { a.free(path) } else { continue }
+        args mut&.clear();
+        add(args mut&, program*);
+        add(args mut&, "--title"&);
+        add(args mut&, box.title);
+        zenity := program*.eq("zenity"&);
+        if zenity {
+            if n <= 1 {
+                add(args mut&, "--warning"& if box.kind == .warning else "--error"& if box.kind == .error else "--info"&);
+            } else {
+                add(args mut&, "--question"&);
+                add(args mut&, "--icon=dialog-warning"& if box.kind == .warning else "--icon=dialog-error"& if box.kind == .error else "--icon=dialog-question"&);
+                add(args mut&, "--cancel-label"&);
+                add(args mut&, box.buttons[1]*);
+                if n == 3 {
+                    add(args mut&, "--extra-button"&);
+                    add(args mut&, box.buttons[2]*);
+                }
+            }
+            if n >= 1 {
+                add(args mut&, "--ok-label"&);
+                add(args mut&, box.buttons[0]*);
+            }
+            add(args mut&, "--no-markup"&);
+            add(args mut&, "--text"&);
+            add(args mut&, box.text);
+        } else {
+            if n <= 1 {
+                add(args mut&, "--sorry"& if box.kind == .warning else "--error"& if box.kind == .error else "--msgbox"&);
+            } else {
+                add(args mut&, "--yesno"& if n == 2 else "--yesnocancel"&);
+            }
+            add(args mut&, box.text);
+            if n >= 2 {
+                add(args mut&, "--yes-label"&);
+                add(args mut&, box.buttons[0]*);
+                add(args mut&, "--no-label"&);
+                add(args mut&, box.buttons[1]*);
+            }
+            if n == 3 {
+                add(args mut&, "--cancel-label"&);
+                add(args mut&, box.buttons[2]*);
+            }
+        }
+        result := std.process.run(s, a, args.elems, .{ }).ok orelse continue;
+        defer result mut&.drop(a);
+        code: i32 = -1;
+        if result.term == .exited { code = i32.from(result.term.exited) }
+        if zenity and n == 3 and code == 1 {
+            // the extra button says its label
+            out := result.stdout;
+            end := out.len;
+            while end > 0 and out[end - 1]* == '\n' { end -= 1 }
+            if out[0..end].eq(box.buttons[2]*) { return 2 }
+        }
+        if code == 0 { return 0 }
+        if code == 1 and n >= 2 { return 1 }
+        if code == 2 and n == 3 and !zenity { return 2 }
+        return null;
+    }
+    return null;
 };
 
 // Runs a dialog program; its output's lines are the paths. Null when it
