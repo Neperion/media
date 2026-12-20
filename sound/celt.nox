@@ -383,7 +383,7 @@ unquant_energy_finalise := proc(start: i32, end: i32, old: *mut [42]f32, fine_qu
             if fine_quant[k]* >= 8 or fine_priority[k]* != i32.from(prio) { continue }
             for c: in 0..usize.from(c_count) {
                 q2 := ec.bits(1);
-                offset := (f32.from(q2) - 0.5) * f32.from(i32.from(1) << u32.bitcast(14 - fine_quant[k]* - 1)) * (1.0 / 16384.0);
+                offset := (f32.from(q2) - 0.5) * f32.from(i32.from(1) << u32.bitcast(14 - (fine_quant[k]*) - 1)) * (1.0 / 16384.0);
                 old[k + c * NB_EBANDS]* += offset;
                 bits_left -= 1;
             }
