@@ -286,6 +286,16 @@ describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
                         u.spacer();
                         if u.button_primary("Both") { this.rumble(this*.strength, this*.strength) }
                     });
+                    if this.pad()? => p: {
+                        if p*.can.trigger_rumble {
+                            u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
+                                u.label("In the triggers");
+                                u.spacer();
+                                if u.button("Left") { this.rumble_triggers(this*.strength, 0.0) }
+                                if u.button("Right") { this.rumble_triggers(0.0, this*.strength) }
+                            });
+                        }
+                    }
                     if !this*.rumbled {
                         u.caption("This controller didn't take it.");
                     }
@@ -471,6 +481,12 @@ App.rumble := proc(this: *mut Self, low: f32, high: f32) {
         this*.rumble_low = low;
         this*.rumble_high = high;
     }
+};
+
+// The motors in an Xbox pad's triggers.
+App.rumble_triggers := proc(this: *mut Self, left: f32, right: f32) {
+    pad := this.pad()? orelse return;
+    this*.rumbled = this*.shell.win mut&.rumble_triggers(pad*.id, left, right, 0.6);
 };
 
 // ---------------------------------------------------------------- pictures

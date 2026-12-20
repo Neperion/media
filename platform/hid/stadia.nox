@@ -1,0 +1,86 @@
+// Google's Stadia Controller (USB, or Bluetooth once switched to its
+// Bluetooth mode), read and driven as HID as SDL does: its rumble, which
+// the system's generic HID driver leaves out. Report 0x03 in (10 or 11
+// bytes), 0x05 out (two 16-bit motor strengths).
+std := import("std.nox");
+using std.prelude;
+device := import("device.nox");
+
+export {
+    start,
+    input,
+    output,
+}
+
+Device := device.Device;
+Reading := device.Reading;
+Out := device.Out;
+Ask := device.Ask;
+
+start := proc(d: *mut Device, now: f64, out: *mut Out) -> Ask {
+    _ = now; _ = out;
+    d*.ready = true;
+    return .nothing;
+};
+
+// The hat: 0 up, then clockwise to 7 up-left; 8 none. [up, right, down, left]
+HAT: [9][4]bool = [
+    [true, false, false, false], [true, true, false, false],
+    [false, true, false, false], [false, true, true, false],
+    [false, false, true, false], [false, false, true, true],
+    [false, false, false, true], [true, false, false, true],
+    [false, false, false, false],
+];
+
+stick := proc(v: u8) -> f32 {
+    if v == 0x80 { return 0.0 }
+    return std.math.clamp((f32.from(v) - 128.0) / 127.0, -1.0, 1.0);
+};
+
+input := proc(d: *mut Device, r: *[]u8, now: f64, into: *mut Reading) -> bool {
+    _ = d; _ = now;
+    if r.len < 10 or r[0]* != 0x03 { return false }
+    hat := HAT[usize.from(std.math.min(r[1]*, 8))];
+    into.button(.dpad_up, hat[0]);
+    into.button(.dpad_right, hat[1]);
+    into.button(.dpad_down, hat[2]);
+    into.button(.dpad_left, hat[3]);
+    b2 := r[2]*;
+    b3 := r[3]*;
+    into.button(.back, b2 & 0x40 != 0);
+    into.button(.guide, b2 & 0x10 != 0);
+    into.button(.start, b2 & 0x20 != 0);
+    into.button(.right_stick, b2 & 0x80 != 0);
+    into.button(.misc, b2 & 0x01 != 0);             // capture (the Assistant button, 0x02, has no place)
+    into.button(.south, b3 & 0x40 != 0);
+    into.button(.east, b3 & 0x20 != 0);
+    into.button(.west, b3 & 0x10 != 0);
+    into.button(.north, b3 & 0x08 != 0);
+    into.button(.left_shoulder, b3 & 0x04 != 0);
+    into.button(.right_shoulder, b3 & 0x02 != 0);
+    into.button(.left_stick, b3 & 0x01 != 0);
+    into.axis(.left_x, stick(r[4]*));
+    into.axis(.left_y, stick(r[5]*));
+    into.axis(.right_x, stick(r[6]*));
+    into.axis(.right_y, stick(r[7]*));
+    into.axis(.left_trigger, f32.from(r[8]*) / 255.0);
+    into.axis(.right_trigger, f32.from(r[9]*) / 255.0);
+    return true;
+};
+
+strength := proc(v: f32) -> u16 {
+    return u16.from(std.math.clamp(v, 0.0, 1.0) * 65535.0 + 0.5);
+};
+
+output := proc(d: *mut Device, out: *mut Out) -> usize {
+    out.clear();
+    b := out*.bytes mut&;
+    low := strength(d*.low);
+    high := strength(d*.high);
+    b[0]* = 0x05;
+    b[1]* = u8.truncate(low);
+    b[2]* = u8.truncate(low >> 8);
+    b[3]* = u8.truncate(high);
+    b[4]* = u8.truncate(high >> 8);
+    return 5;
+};

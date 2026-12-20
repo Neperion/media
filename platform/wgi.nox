@@ -1,0 +1,328 @@
+// Xbox gamepads on Windows through Windows.Gaming.Input (Windows 10 and
+// later), in place of XInput when the system has it: any number of pads
+// (XInput stops at four), the Elite's paddles, the rumble motors in the
+// triggers, and each pad's name and USB ids. WinRT is COM underneath: a
+// factory from RoGetActivationFactory, procedures called by their place
+// in each object's table (checked against MinGW's headers). Like XInput
+// it has no events here: `update` reads each pad, and the list of pads
+// once a second.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+pads := import("pads.nox");
+
+export {
+    Wgi,
+}
+
+PadId := types.PadId;
+Object := [*mut]u8;
+Hstring := ?[*mut]u8;
+Guid := struct.ordered { a: u32, b: u16, c: u16, d: [8]u8 };
+
+IID_IGamepadStatics := Guid{ .a = 0x8bbce529, .b = 0xd49c, .c = 0x39e9, .d = [0x95, 0x60, 0xe4, 0x7d, 0xde, 0x96, 0xb7, 0xc8] };
+IID_IRawGameControllerStatics := Guid{ .a = 0xeb8d0792, .b = 0xe95a, .c = 0x4b19, .d = [0xaf, 0xc7, 0x0a, 0x59, 0xf8, 0xbf, 0x75, 0x9e] };
+IID_IGameController := Guid{ .a = 0x1baf6522, .b = 0x5f64, .c = 0x42c5, .d = [0x82, 0x67, 0xb9, 0xfe, 0x22, 0x15, 0xbf, 0xbd] };
+IID_IRawGameController2 := Guid{ .a = 0x43c0c035, .b = 0xbb73, .c = 0x4756, .d = [0xa7, 0x87, 0x3e, 0xd6, 0xbe, 0xa6, 0x17, 0xbd] };
+
+// places in the tables (IInspectable takes 0 to 5)
+GAMEPADS: usize = 10;               // IGamepadStatics.get_Gamepads
+GET_AT: usize = 6;                  // IVectorView.GetAt
+GET_SIZE: usize = 7;                // IVectorView.get_Size
+PUT_VIBRATION: usize = 7;           // IGamepad
+CURRENT_READING: usize = 8;         // IGamepad
+FROM_GAME_CONTROLLER: usize = 11;   // IRawGameControllerStatics
+PRODUCT_ID: usize = 9;              // IRawGameController
+VENDOR_ID: usize = 10;
+DISPLAY_NAME: usize = 8;            // IRawGameController2
+
+// GamepadReading (64 bytes) and GamepadVibration
+Reading := struct.ordered {
+    time: u64,
+    buttons: u32,
+    _pad: u32,
+    left_trigger: f64,
+    right_trigger: f64,
+    left_x: f64,
+    left_y: f64,
+    right_x: f64,
+    right_y: f64,
+};
+
+Vibration := struct.ordered {
+    left: f64,                      // the big, low-frequency motor
+    right: f64,
+    left_trigger: f64,
+    right_trigger: f64,
+};
+
+extern "runtimeobject" RoInitialize: proc.callconv(.winapi)(kind: u32) -> i32;
+extern "runtimeobject" RoGetActivationFactory: proc.callconv(.winapi)(class: Hstring, iid: *Guid, out: *mut ?Object) -> i32;
+extern "runtimeobject" WindowsCreateString: proc.callconv(.winapi)(text: [*]u16, length: u32, out: *mut Hstring) -> i32;
+extern "runtimeobject" WindowsDeleteString: proc.callconv(.winapi)(text: Hstring) -> i32;
+extern "runtimeobject" WindowsGetStringRawBuffer: proc.callconv(.winapi)(text: Hstring, length: ?*mut u32) -> ?[*]u16;
+
+MAX_PADS := 16;
+
+// GamepadButtons bits and the PadButton each is.
+BITS: [18][2]u32 = [
+    [0x4, 0],               // A: south
+    [0x8, 1],               // B: east
+    [0x10, 2],              // X: west
+    [0x20, 3],              // Y: north
+    [0x2, 4],               // view: back
+    [0x1, 6],               // menu: start
+    [0x1000, 7],            // left stick
+    [0x2000, 8],            // right stick
+    [0x400, 9],             // left shoulder
+    [0x800, 10],            // right shoulder
+    [0x40, 11],             // up
+    [0x80, 12],             // down
+    [0x100, 13],            // left
+    [0x200, 14],            // right
+    [0x4000, 18],           // paddle 1 (upper right): right paddle
+    [0x8000, 20],           // paddle 2 (lower right)
+    [0x10000, 17],          // paddle 3 (upper left): left paddle
+    [0x20000, 19],          // paddle 4 (lower left)
+];
+
+Slot := struct {
+    pad: ?Object = null,            // IGamepad (held)
+    id: PadId = 0,
+    time: u64 = 0,                  // the last reading's
+    seen: bool = false,
+    motors: Vibration = .{ .left = 0.0, .right = 0.0, .left_trigger = 0.0, .right_trigger = 0.0 },
+    until: f64 = 0.0,               // when the motors stop
+    triggers_until: f64 = 0.0,
+};
+
+Wgi := struct {
+    statics: ?Object = null,        // IGamepadStatics
+    raw: ?Object = null,            // IRawGameControllerStatics (names and ids)
+    tried: bool = false,
+    slots: [MAX_PADS]Slot = [Slot{ }].repeat(MAX_PADS),
+    next_look: f64 = 0.0,
+};
+
+method := proc(obj: Object, index: usize) -> usize {
+    table := (*[*]usize).from(obj)*;
+    return table[index]*;
+};
+
+release := proc(obj: ?Object) {
+    if obj? => o: {
+        f := (*proc.callconv(.C)(this: Object) -> u32).from(method(o, 2));
+        _ = f*(o);
+    }
+};
+
+query := proc(obj: Object, iid: *Guid) -> ?Object {
+    out: ?Object = null;
+    f := (*proc.callconv(.C)(this: Object, iid: *Guid, out: *mut ?Object) -> i32).from(method(obj, 0));
+    if f*(obj, iid, out mut&) < 0 { return null }
+    return out;
+};
+
+// A WinRT class's factory, by its name.
+factory := proc(name: *str, iid: *Guid) -> ?Object {
+    wide: [64]u16 = [0].repeat(64);
+    bytes: *[]u8 = name;
+    for b: in bytes, i: in 0.. { wide[i] = u16.from(b*) }
+    text: Hstring = null;
+    if WindowsCreateString(wide&[0..].ptr, u32.truncate(name.len), text mut&) < 0 { return null }
+    defer _ = WindowsDeleteString(text);
+    out: ?Object = null;
+    if RoGetActivationFactory(text, iid, out mut&) < 0 { return null }
+    return out;
+};
+
+// Whether Windows.Gaming.Input is there (asked once).
+Wgi.ready := proc(this: *mut Self) -> bool {
+    if !this*.tried {
+        this*.tried = true;
+        _ = RoInitialize(1);                // multithreaded (a thread already initialised keeps its kind)
+        this*.statics = factory("Windows.Gaming.Input.Gamepad"&, IID_IGamepadStatics&);
+        this*.raw = factory("Windows.Gaming.Input.RawGameController"&, IID_IRawGameControllerStatics&);
+    }
+    return this*.statics != null;
+};
+
+// A pad's name and USB ids, from its RawGameController.
+Described := struct { length: usize = 0, vendor: u16 = 0x045e, product: u16 = 0 };
+
+Wgi.describe := proc(this: *Self, pad: Object, name: *mut [128]u8) -> Described {
+    raw_statics := this*.raw? orelse return .{ };
+    controller := query(pad, IID_IGameController&)? orelse return .{ };
+    defer release(controller);
+    from := (*proc.callconv(.C)(this: Object, controller: Object, out: *mut ?Object) -> i32).from(method(raw_statics, FROM_GAME_CONTROLLER));
+    got: ?Object = null;
+    if from*(raw_statics, controller, got mut&) < 0 { return .{ } }
+    raw := got? orelse return .{ };
+    defer release(raw);
+    vendor: u16 = 0x045e;
+    product: u16 = 0;
+    get16 := (*proc.callconv(.C)(this: Object, out: *mut u16) -> i32).from(method(raw, VENDOR_ID));
+    _ = get16*(raw, vendor mut&);
+    get16 = (*proc.callconv(.C)(this: Object, out: *mut u16) -> i32).from(method(raw, PRODUCT_ID));
+    _ = get16*(raw, product mut&);
+    n: usize = 0;
+    if query(raw, IID_IRawGameController2&)? => raw2: {
+        text: Hstring = null;
+        get_name := (*proc.callconv(.C)(this: Object, out: *mut Hstring) -> i32).from(method(raw2, DISPLAY_NAME));
+        if get_name*(raw2, text mut&) >= 0 {
+            length: u32 = 0;
+            if WindowsGetStringRawBuffer(text, length mut&)? => wide: {
+                for i: in 0..usize.from(length) {
+                    c := wide[i]*;
+                    if n >= name*.len { break }
+                    // (names are ASCII in practice: others become '?')
+                    name[n]* = u8.truncate(c) if c < 0x80 else '?';
+                    n += 1;
+                }
+            }
+            _ = WindowsDeleteString(text);
+        }
+        release(raw2);
+    }
+    return .{ .length = n, .vendor = vendor, .product = product };
+};
+
+// The pads there are now: new ones added, gone ones removed.
+Wgi.look := proc(this: *mut Self, p: *mut pads.Pads) {
+    statics := this*.statics? orelse return;
+    list: ?Object = null;
+    get_list := (*proc.callconv(.C)(this: Object, out: *mut ?Object) -> i32).from(method(statics, GAMEPADS));
+    if get_list*(statics, list mut&) < 0 { return }
+    view := list? orelse return;
+    defer release(list);
+    count: u32 = 0;
+    size := (*proc.callconv(.C)(this: Object, out: *mut u32) -> i32).from(method(view, GET_SIZE));
+    at := (*proc.callconv(.C)(this: Object, index: u32, out: *mut ?Object) -> i32).from(method(view, GET_AT));
+    if size*(view, count mut&) < 0 { return }
+    for s: in this*.slots mut& { s*.seen = false }
+    for i: in 0..count {
+        item: ?Object = null;
+        if at*(view, i, item mut&) < 0 { continue }
+        pad := item? orelse continue;
+        known := false;
+        for s: in this*.slots mut& {
+            if s*.pad == pad {
+                s*.seen = true;
+                known = true;
+            }
+        }
+        if known {
+            release(pad);
+            continue;
+        }
+        if !this.add_pad(p, pad) { release(pad) }
+    }
+    for s: in this*.slots mut& {
+        if s*.pad != null and !s*.seen {
+            p.remove(s*.id);            // unplugged
+            release(s*.pad);
+            s* = .{ };
+        }
+    }
+};
+
+// A new pad into a free slot (false: no room, or no room in `p`).
+Wgi.add_pad := proc(this: *mut Self, p: *mut pads.Pads, pad: Object) -> bool {
+    free: ?*mut Slot = null;
+    for s: in this*.slots mut& {
+        if s*.pad == null and free == null { free = s }
+    }
+    slot := free? orelse return false;
+    name: [128]u8 = undefined;
+    d := this.describe(pad, name mut&);
+    shown: *[]u8 = name&[0..d.length] if d.length > 0 else "Xbox controller"&;
+    id := p.add(shown, d.vendor, d.product)? orelse return false;
+    slot* = .{ .pad = pad, .id = id, .seen = true };
+    if p.find(id)? => g: {
+        g*.can.rumble = true;
+        g*.can.trigger_rumble = true;
+    }
+    return true;
+};
+
+axis := proc(v: f64) -> f32 {
+    return f32.from(std.math.clamp(v, -1.0, 1.0));
+};
+
+// What the pads say now, into `p`. `now`: seconds (media.seconds()).
+Wgi.update := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
+    if now >= this*.next_look {
+        this*.next_look = now + 1.0;
+        this.look(p);
+    }
+    for s: in this*.slots mut& {
+        pad := s*.pad? orelse continue;
+        if (s*.until > 0.0 and now >= s*.until) or (s*.triggers_until > 0.0 and now >= s*.triggers_until) {
+            if s*.until > 0.0 and now >= s*.until {
+                s*.until = 0.0;
+                s*.motors.left = 0.0;
+                s*.motors.right = 0.0;
+            }
+            if s*.triggers_until > 0.0 and now >= s*.triggers_until {
+                s*.triggers_until = 0.0;
+                s*.motors.left_trigger = 0.0;
+                s*.motors.right_trigger = 0.0;
+            }
+            put(pad, s*.motors);
+        }
+        reading := Reading{ .time = 0, .buttons = 0, ._pad = 0, .left_trigger = 0.0, .right_trigger = 0.0, .left_x = 0.0, .left_y = 0.0, .right_x = 0.0, .right_y = 0.0 };
+        read := (*proc.callconv(.C)(this: Object, out: *mut Reading) -> i32).from(method(pad, CURRENT_READING));
+        if read*(pad, reading mut&) < 0 { continue }
+        if reading.time == s*.time { continue }         // nothing new
+        s*.time = reading.time;
+        id := s*.id;
+        for bit: in BITS& {
+            p.button(id, usize.from(bit[1]*), reading.buttons & bit[0]* != 0);
+        }
+        p.axis(id, 0, axis(reading.left_x));
+        p.axis(id, 1, -axis(reading.left_y));          // (up is +1 here)
+        p.axis(id, 2, axis(reading.right_x));
+        p.axis(id, 3, -axis(reading.right_y));
+        p.axis(id, 4, axis(reading.left_trigger));
+        p.axis(id, 5, axis(reading.right_trigger));
+    }
+};
+
+put := proc(pad: Object, v: Vibration) {
+    f := (*proc.callconv(.C)(this: Object, v: Vibration) -> i32).from(method(pad, PUT_VIBRATION));
+    _ = f*(pad, v);
+};
+
+// Whether any pad is plugged in (then a waiting window wakes to look).
+Wgi.any := proc(this: *Self) -> bool {
+    for s: in this*.slots& {
+        if s*.pad != null { return true }
+    }
+    return false;
+};
+
+Wgi.slot_of := proc(this: *mut Self, pad: PadId) -> ?*mut Slot {
+    for s: in this*.slots mut& {
+        if pad != 0 and s*.pad != null and s*.id == pad { return s }
+    }
+    return null;
+};
+
+Wgi.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, duration: f32, now: f64) -> bool {
+    s := this.slot_of(pad)? orelse return false;
+    s*.motors.left = f64.from(std.math.clamp(low, 0.0, 1.0));
+    s*.motors.right = f64.from(std.math.clamp(high, 0.0, 1.0));
+    s*.until = now + f64.from(std.math.max(duration, 0.0));
+    put(s*.pad?, s*.motors);
+    return true;
+};
+
+// The motors in the triggers (Xbox One and later pads).
+Wgi.rumble_triggers := proc(this: *mut Self, pad: PadId, left: f32, right: f32, duration: f32, now: f64) -> bool {
+    s := this.slot_of(pad)? orelse return false;
+    s*.motors.left_trigger = f64.from(std.math.clamp(left, 0.0, 1.0));
+    s*.motors.right_trigger = f64.from(std.math.clamp(right, 0.0, 1.0));
+    s*.triggers_until = now + f64.from(std.math.max(duration, 0.0));
+    put(s*.pad?, s*.motors);
+    return true;
+};

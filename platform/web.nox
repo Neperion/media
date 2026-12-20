@@ -65,6 +65,8 @@ extern "media" media_pad_next: proc(id: u32, out: [*mut]f64) -> bool;
 extern "media" media_pad_name: proc(index: u32, out: [*mut]u8, cap: u32) -> u32;
 extern "media" media_pad_ids: proc(index: u32) -> u32;
 extern "media" media_pad_can_rumble: proc(index: u32) -> bool;
+extern "media" media_pad_can_rumble_triggers: proc(index: u32) -> bool;
+extern "media" media_pad_rumble_triggers: proc(index: u32, left: f32, right: f32, ms: f64) -> bool;
 extern "media" media_pad_standard: proc(index: u32) -> bool;     // the standard layout: a gamepad too     // vendor << 16 | product, 0 when not said
 extern "media" media_pad_rumble: proc(index: u32, low: f32, high: f32, ms: f64) -> bool;
 extern "media" media_clipboard_set: proc(text: [*]u8, len: u32);
@@ -444,7 +446,10 @@ Window.read_pads := proc(this: *mut Self) {
                 len := media_pad_name(u32.from(index), name mut&[0..].ptr, 64);
                 ids := media_pad_ids(u32.from(index));
                 this*.pad_ids[index] = this*.pads mut&.add(name&[0..usize.from(len)], u16.from(ids >> 16), u16.from(ids & 0xffff))? orelse 0;
-                if this*.pads mut&.find(this*.pad_ids[index])? => g: { g*.can.rumble = media_pad_can_rumble(u32.from(index)) }
+                if this*.pads mut&.find(this*.pad_ids[index])? => g: {
+                    g*.can.rumble = media_pad_can_rumble(u32.from(index));
+                    g*.can.trigger_rumble = media_pad_can_rumble_triggers(u32.from(index));
+                }
             }
             2 do {
                 this*.pads mut&.remove(id);
@@ -524,6 +529,17 @@ Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, du
     for id: in this*.pad_ids&, index: in 0.. {
         if pad != 0 and id* == pad {
             return media_pad_rumble(u32.from(index), low, high, f64.from(duration) * 1000.0);
+        }
+    }
+    return false;
+};
+
+// The motors in an Xbox pad's triggers ("trigger-rumble": Chrome and
+// Edge on Windows; `pad.can.trigger_rumble`).
+Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, right: f32, duration: f32) -> bool {
+    for id: in this*.pad_ids&, index: in 0.. {
+        if pad != 0 and id* == pad {
+            return media_pad_rumble_triggers(u32.from(index), left, right, f64.from(duration) * 1000.0);
         }
     }
     return false;

@@ -381,6 +381,17 @@ Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, du
     }
 };
 
+// The motors in an Xbox pad's triggers, from 0 to 1, for `duration`
+// seconds (`pad.can.trigger_rumble`: on Linux, Xbox pads over Bluetooth,
+// which media drives itself).
+Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, right: f32, duration: f32) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.rumble_triggers(pad, left, right, duration) }
+        .wayland mut& => w: do { return w.rumble_triggers(pad, left, right, duration) }
+        .kms mut& => w: do { return w.rumble_triggers(pad, left, right, duration) }
+    }
+};
+
 // A Nintendo pad's rumble, per side (`side`: 0 left, 1 right, 2 both): a
 // low band and a high band, `bands` = [low Hz, low strength, high Hz,
 // high strength] (41 to 626 Hz, 82 to 1253 Hz, strengths 0 to 1), for

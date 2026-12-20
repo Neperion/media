@@ -7,6 +7,8 @@ using std.prelude;
 types := import("types.nox");
 pads := import("pads.nox");
 xinput := import("xinput.nox");
+wgi := import("wgi.nox");
+dinputff := import("dinputff.nox");
 hid := import("hid.nox");
 winjoy := import("winjoy.nox");
 keymap := import("keymap.nox");
@@ -341,6 +343,8 @@ State := struct {
     scaled: bool = false,           // keeps its size in normal pixels (WindowOptions.scaled)
     pads: pads.Pads = .{ },
     xinput: xinput.XInput = .{ },
+    wgi: wgi.Wgi = .{ },                // in place of XInput where Windows has it
+    feedback: dinputff.Feedback = .{ }, // joysticks' forces (DirectInput)
     hid: hid.Hid = .{ },            // Sony's and Nintendo's pads (XInput doesn't see them)
     winjoy: winjoy.WinJoy = .{ },   // other HID game controllers: wheels, sticks, other pads
     file_list: types.FileList = .{ },   // the last drop or dialog's (Window.files)
@@ -589,6 +593,7 @@ Window.close := proc(this: *mut Self) {
     if state*.custom? => c: { _ = DestroyCursor(c) }
     state*.hid mut&.close_all();
     state*.winjoy mut&.close_all();
+    state*.feedback mut&.close_all();
     state*.pads.mappings mut&.drop();
     if state*.awake { _ = SetThreadExecutionState(0x80000000) }      // ES_CONTINUOUS alone: sleep allowed again
     for icon: in state*.icons {
@@ -1340,9 +1345,19 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         }
         if s*.first {
             s*.pads mut&.focus(s*.focused or GetActiveWindow() != null);
-            s*.xinput mut&.update(s*.pads mut&, seconds());
+            if s*.wgi mut&.ready() {
+                s*.wgi mut&.update(s*.pads mut&, seconds());
+            } else {
+                s*.xinput mut&.update(s*.pads mut&, seconds());
+            }
             s*.hid mut&.update(s*.pads mut&, seconds());
             s*.winjoy mut&.update(s*.pads mut&, seconds());
+            // whether DirectInput can push back on each joystick (looked for once)
+            for j: in s*.pads.sticks mut&[0..s*.pads.stick_count] {
+                if !j*.can.force and j*.pad == 0 and j*.vendor != 0 {
+                    j*.can.force = s*.feedback mut&.can(j*.id, j*.vendor, j*.product);
+                }
+            }
         }
         if s*.drops? => t: {
             // what a drag over the window said (OLE calls it while messages are taken)
@@ -1353,7 +1368,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
             break;
         }
         // XInput has no events: wake to look at the pads (and for new ones)
-        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if s*.xinput&.any() or s*.hid&.any() or s*.winjoy&.any() else 1000, 0x04ff);
+        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if s*.xinput&.any() or s*.wgi&.any() or s*.hid&.any() or s*.winjoy&.any() else 1000, 0x04ff);
     }
     this*.captured = s*.captured;
     n := std.math.min(events.len, s*.count);
@@ -1378,15 +1393,22 @@ Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
     return this*.state*.pads&.joysticks();
 };
 
-// Force feedback: not on Windows yet (DirectInput's, a later step).
+// A force on a wheel or a stick (`joystick.can.force`), through
+// DirectInput: the device is opened exclusively the first time.
 Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
-    _ = this; _ = joystick; _ = force;
-    return false;
+    s := this*.state;
+    at := s*.pads&.stick_slot(joystick)? orelse return false;
+    j := s*.pads.sticks[at];
+    return s*.feedback mut&.apply(s*.hwnd, joystick, j.vendor, j.product, force);
 };
 
+// The wheel's own centring (DirectInput: on when `strength` > 0) and how
+// strong every force is (`gain`, 0 to 1).
 Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
-    _ = this; _ = joystick; _ = strength; _ = gain;
-    return false;
+    s := this*.state;
+    at := s*.pads&.stick_slot(joystick)? orelse return false;
+    j := s*.pads.sticks[at];
+    return s*.feedback mut&.autocenter(s*.hwnd, joystick, j.vendor, j.product, strength, gain);
 };
 
 // Adds gamepad mappings: lines of SDL_GameControllerDB's file (all of it,
@@ -1400,7 +1422,15 @@ Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
 // one, from 0 to 1, for `duration` seconds. False when it can't.
 Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
     if this*.state*.hid mut&.rumble(pad, low, high, duration, seconds()) { return true }
+    if this*.state*.wgi mut&.rumble(pad, low, high, duration, seconds()) { return true }
     return this*.state*.xinput mut&.rumble(pad, low, high, duration, seconds());
+};
+
+// The motors in an Xbox pad's triggers, from 0 to 1, for `duration`
+// seconds. False when the pad has none (`pad.can.trigger_rumble`).
+Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, right: f32, duration: f32) -> bool {
+    if this*.state*.hid mut&.rumble_triggers(pad, left, right, duration, seconds()) { return true }
+    return this*.state*.wgi mut&.rumble_triggers(pad, left, right, duration, seconds());
 };
 
 // A Nintendo pad's rumble, per side (`side`: 0 left, 1 right, 2 both): a

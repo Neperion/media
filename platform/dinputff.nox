@@ -1,0 +1,335 @@
+// Force feedback on Windows (wheels, flight sticks): DirectInput 8, the
+// one way Windows drives a device's forces. A joystick media reads over
+// HID (winjoy.nox) is found again among DirectInput's force-feedback
+// devices by its USB numbers, opened exclusively (forces need that, the
+// window's handle with it) and given one effect of each kind, made the
+// first time it's asked for and changed after. DirectInput is COM: places
+// in each table, structure layouts and GUIDs checked against MinGW's
+// headers.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Feedback,
+}
+
+JoystickId := types.JoystickId;
+Object := [*mut]u8;
+Guid := struct.ordered { a: u32, b: u16, c: u16, d: [8]u8 };
+
+IID_IDirectInput8W := Guid{ .a = 0xbf798031, .b = 0x483a, .c = 0x4da2, .d = [0xaa, 0x99, 0x5d, 0x64, 0xed, 0x36, 0x97, 0x00] };
+GUID_XAxis := Guid{ .a = 0xa36d02e0, .b = 0xc9f3, .c = 0x11cf, .d = [0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] };
+// the effects: constant, spring, damper, friction, sine (a shake)
+EFFECTS: [5]Guid = [
+    Guid{ .a = 0x13541c20, .b = 0x8e33, .c = 0x11d0, .d = [0x9a, 0xd0, 0x00, 0xa0, 0xc9, 0xa0, 0x6e, 0x35] },
+    Guid{ .a = 0x13541c27, .b = 0x8e33, .c = 0x11d0, .d = [0x9a, 0xd0, 0x00, 0xa0, 0xc9, 0xa0, 0x6e, 0x35] },
+    Guid{ .a = 0x13541c28, .b = 0x8e33, .c = 0x11d0, .d = [0x9a, 0xd0, 0x00, 0xa0, 0xc9, 0xa0, 0x6e, 0x35] },
+    Guid{ .a = 0x13541c2a, .b = 0x8e33, .c = 0x11d0, .d = [0x9a, 0xd0, 0x00, 0xa0, 0xc9, 0xa0, 0x6e, 0x35] },
+    Guid{ .a = 0x13541c23, .b = 0x8e33, .c = 0x11d0, .d = [0x9a, 0xd0, 0x00, 0xa0, 0xc9, 0xa0, 0x6e, 0x35] },
+];
+CONSTANT := 0;
+SPRING := 1;
+DAMPER := 2;
+FRICTION := 3;
+SINE := 4;
+
+// IDirectInput8W, IDirectInputDevice8W, IDirectInputEffect
+CREATE_DEVICE: usize = 3;
+ENUM_DEVICES: usize = 4;
+SET_PROPERTY: usize = 6;
+ACQUIRE: usize = 7;
+UNACQUIRE: usize = 8;
+SET_DATA_FORMAT: usize = 11;
+SET_COOPERATIVE_LEVEL: usize = 13;
+CREATE_EFFECT: usize = 18;
+SET_PARAMETERS: usize = 6;
+START: usize = 7;
+STOP: usize = 8;
+UNLOAD: usize = 11;
+
+DIRECTINPUT_VERSION: u32 = 0x0800;
+DI8DEVCLASS_GAMECTRL: u32 = 4;
+DIEDFL_ATTACHEDONLY_FF: u32 = 0x101;        // attached, with force feedback
+DISCL_EXCLUSIVE_BACKGROUND: u32 = 9;
+DIDFT_ANY_AXIS: u32 = 0x80ffff03;           // an axis, any instance, optional
+DIDF_ABSAXIS: u32 = 1;
+DIEFF_CARTESIAN_OFFSETS: u32 = 0x12;
+DIEP_TYPESPECIFICPARAMS_START: u32 = 0x20000100;
+DIEB_NOTRIGGER: u32 = 0xffffffff;
+INFINITE: u32 = 0xffffffff;
+NOMINAL_MAX: f32 = 10000.0;
+DIPROP_FFGAIN: usize = 7;
+DIPROP_AUTOCENTER: usize = 9;
+
+// DIDEVICEINSTANCEW, 1100 bytes: guidInstance at 4, guidProduct at 20
+Instance := struct.ordered { size: u32, instance: Guid, product: Guid, rest: [1064]u8 };
+
+ObjectFormat := struct.ordered { guid: ?*Guid, offset: u32, kind: u32, flags: u32, _pad: u32 };
+DataFormat := struct.ordered { size: u32, object_size: u32, flags: u32, data_size: u32, count: u32, _pad: u32, objects: *ObjectFormat };
+
+// DIEFFECT, 80 bytes
+Effect := struct.ordered {
+    size: u32,
+    flags: u32,
+    duration: u32,
+    sample_period: u32,
+    gain: u32,
+    trigger_button: u32,
+    trigger_repeat: u32,
+    axis_count: u32,
+    axes: *[1]u32,
+    directions: *[1]i32,
+    envelope: ?[*mut]u8,
+    params_size: u32,
+    _pad: u32,
+    params: [*]u8,
+    start_delay: u32,
+    _pad2: u32,
+};
+
+Condition := struct.ordered { offset: i32, positive: i32, negative: i32, positive_saturation: u32, negative_saturation: u32, dead_band: i32 };
+Periodic := struct.ordered { magnitude: u32, offset: i32, phase: u32, period: u32 };
+PropDword := struct.ordered { size: u32, header_size: u32, object: u32, how: u32, data: u32 };
+
+extern "kernel32" GetModuleHandleW: proc.callconv(.winapi)(name: ?[*]u16) -> ?[*mut]u8;
+extern "dinput8" DirectInput8Create: proc.callconv(.winapi)(instance: ?[*mut]u8, version: u32, iid: *Guid, out: *mut ?Object, outer: ?Object) -> i32;
+
+method := proc(obj: Object, index: usize) -> usize {
+    table := (*[*]usize).from(obj)*;
+    return table[index]*;
+};
+
+release := proc(obj: ?Object) {
+    if obj? => o: {
+        f := (*proc.callconv(.C)(this: Object) -> u32).from(method(o, 2));
+        _ = f*(o);
+    }
+};
+
+MAX := 8;
+
+Device := struct {
+    id: JoystickId = 0,
+    device: ?Object = null,         // IDirectInputDevice8W, acquired
+    effects: [5]?Object = [null].repeat(5),
+};
+
+// What a joystick turned out to be (looked for once).
+Probed := struct { id: JoystickId = 0, force: bool = false };
+
+Feedback := struct {
+    input: ?Object = null,          // IDirectInput8W
+    tried: bool = false,
+    devices: [MAX]Device = [Device{ }].repeat(MAX),
+    probed: [16]Probed = [Probed{ }].repeat(16),
+};
+
+// What EnumDevices is looking for, and what it found.
+Search := struct {
+    product: u32,                   // MAKELONG(vendor, product), as guidProduct's first part
+    found: bool,
+    instance: Guid,
+};
+
+found_one := proc.callconv(.winapi)(inst: *Instance, context: ?[*mut]u8) -> i32 {
+    search := (*mut Search).from(context?);
+    if inst*.product.a == search*.product {
+        search*.instance = inst*.instance;
+        search*.found = true;
+        return 0;                   // DIENUM_STOP
+    }
+    return 1;
+};
+
+Feedback.ready := proc(this: *mut Self) -> bool {
+    if !this*.tried {
+        this*.tried = true;
+        out: ?Object = null;
+        if DirectInput8Create(GetModuleHandleW(null), DIRECTINPUT_VERSION, IID_IDirectInput8W&, out mut&, null) >= 0 {
+            this*.input = out;
+        }
+    }
+    return this*.input != null;
+};
+
+// Whether DirectInput has the joystick with these USB numbers as a
+// force-feedback device (asked once a joystick).
+Feedback.can := proc(this: *mut Self, id: JoystickId, vendor: u16, product: u16) -> bool {
+    for p: in this*.probed& {
+        if p*.id == id { return p*.force }
+    }
+    search := Search{ .product = 0, .found = false, .instance = GUID_XAxis };
+    if vendor != 0 and this.ready() { _ = this.find(vendor, product, search mut&) }
+    for p: in this*.probed mut& {
+        if p*.id == 0 {
+            p* = .{ .id = id, .force = search.found };
+            break;
+        }
+    }
+    return search.found;
+};
+
+Feedback.find := proc(this: *mut Self, vendor: u16, product: u16, search: *mut Search) -> bool {
+    di := this*.input? orelse return false;
+    search* = .{ .product = u32.from(vendor) | u32.from(product) << 16, .found = false, .instance = GUID_XAxis };
+    enumerate := (*proc.callconv(.C)(this: Object, kind: u32, callback: *proc.callconv(.winapi)(*Instance, ?[*mut]u8) -> i32, context: [*mut]u8, flags: u32) -> i32).from(method(di, ENUM_DEVICES));
+    _ = enumerate*(di, DI8DEVCLASS_GAMECTRL, found_one&, ([*mut]u8).from(search), DIEDFL_ATTACHEDONLY_FF);
+    return search*.found;
+};
+
+// The device of a joystick, opened the first time.
+Feedback.open := proc(this: *mut Self, window: [*mut]u8, id: JoystickId, vendor: u16, product: u16) -> ?*mut Device {
+    for d: in this*.devices mut& {
+        if d*.id == id and d*.device != null { return d }
+    }
+    if !this.ready() { return null }
+    search := Search{ .product = 0, .found = false, .instance = GUID_XAxis };
+    if !this.find(vendor, product, search mut&) { return null }
+    free: ?*mut Device = null;
+    for d: in this*.devices mut& {
+        if d*.device == null and free == null { free = d }
+    }
+    slot := free? orelse return null;
+    di := this*.input?;
+    create := (*proc.callconv(.C)(this: Object, guid: *Guid, out: *mut ?Object, outer: ?Object) -> i32).from(method(di, CREATE_DEVICE));
+    got: ?Object = null;
+    if create*(di, search.instance&, got mut&, null) < 0 { return null }
+    dev := got? orelse return null;
+    // one optional axis is enough of a data format to be acquired
+    axis := ObjectFormat{ .guid = GUID_XAxis&, .offset = 0, .kind = DIDFT_ANY_AXIS, .flags = 0, ._pad = 0 };
+    format := DataFormat{ .size = 32, .object_size = 24, .flags = DIDF_ABSAXIS, .data_size = 4, .count = 1, ._pad = 0, .objects = axis& };
+    set_format := (*proc.callconv(.C)(this: Object, format: *DataFormat) -> i32).from(method(dev, SET_DATA_FORMAT));
+    set_level := (*proc.callconv(.C)(this: Object, window: [*mut]u8, flags: u32) -> i32).from(method(dev, SET_COOPERATIVE_LEVEL));
+    acquire := (*proc.callconv(.C)(this: Object) -> i32).from(method(dev, ACQUIRE));
+    if set_format*(dev, format&) < 0 or set_level*(dev, window, DISCL_EXCLUSIVE_BACKGROUND) < 0 or acquire*(dev) < 0 {
+        release(dev);
+        return null;
+    }
+    slot* = .{ .id = id, .device = dev };
+    return slot;
+};
+
+scaled := proc(v: f32) -> i32 {
+    return i32.from(std.math.clamp(v, -1.0, 1.0) * NOMINAL_MAX);
+};
+
+unsigned := proc(v: f32) -> u32 {
+    return u32.from(std.math.clamp(v, 0.0, 1.0) * NOMINAL_MAX);
+};
+
+// One effect: made and started the first time, changed (and started
+// again) after; `strength` 0 stops it.
+Device.effect := proc(this: *mut Self, which: usize, params: [*]u8, size: u32, on: bool) -> bool {
+    dev := this*.device? orelse return false;
+    if !on {
+        if this*.effects[which]? => e: {
+            stop := (*proc.callconv(.C)(this: Object) -> i32).from(method(e, STOP));
+            _ = stop*(e);
+        }
+        return true;
+    }
+    axes: [1]u32 = [0];                     // DIJOFS_X
+    directions: [1]i32 = [0];
+    effect := Effect{
+        .size = 80, .flags = DIEFF_CARTESIAN_OFFSETS, .duration = INFINITE, .sample_period = 0,
+        .gain = 10000, .trigger_button = DIEB_NOTRIGGER, .trigger_repeat = 0, .axis_count = 1,
+        .axes = axes&, .directions = directions&, .envelope = null, .params_size = size, ._pad = 0,
+        .params = params, .start_delay = 0, ._pad2 = 0,
+    };
+    if this*.effects[which]? => e: {
+        set := (*proc.callconv(.C)(this: Object, effect: *Effect, flags: u32) -> i32).from(method(e, SET_PARAMETERS));
+        return set*(e, effect&, DIEP_TYPESPECIFICPARAMS_START) >= 0;
+    }
+    create := (*proc.callconv(.C)(this: Object, guid: *Guid, effect: *Effect, out: *mut ?Object, outer: ?Object) -> i32).from(method(dev, CREATE_EFFECT));
+    got: ?Object = null;
+    if create*(dev, EFFECTS&[which], effect&, got mut&, null) < 0 { return false }
+    e := got? orelse return false;
+    this*.effects[which] = e;
+    start := (*proc.callconv(.C)(this: Object, times: u32, flags: u32) -> i32).from(method(e, START));
+    return start*(e, 1, 0) >= 0;
+};
+
+Device.close := proc(this: *mut Self) {
+    for e: in this*.effects mut& {
+        if e*? => effect: {
+            unload := (*proc.callconv(.C)(this: Object) -> i32).from(method(effect, UNLOAD));
+            _ = unload*(effect);
+            release(effect);
+        }
+        e* = null;
+    }
+    if this*.device? => dev: {
+        unacquire := (*proc.callconv(.C)(this: Object) -> i32).from(method(dev, UNACQUIRE));
+        _ = unacquire*(dev);
+        release(dev);
+    }
+    this* = .{ };
+};
+
+// A force on a joystick (see types.Force).
+Feedback.apply := proc(this: *mut Self, window: [*mut]u8, id: JoystickId, vendor: u16, product: u16, force: types.Force) -> bool {
+    d := this.open(window, id, vendor, product)? orelse return false;
+    switch force {
+        .constant => v: do {
+            magnitude: [1]i32 = [scaled(v)];
+            return d.effect(CONSTANT, ([*]u8).from(magnitude&), 4, v != 0.0);
+        }
+        .spring => s: do {
+            c := Condition{ .offset = scaled(s.center), .positive = scaled(s.strength), .negative = scaled(s.strength), .positive_saturation = 10000, .negative_saturation = 10000, .dead_band = 0 };
+            return d.effect(SPRING, ([*]u8).from(c&), 24, s.strength > 0.0);
+        }
+        .damper => v: do {
+            c := Condition{ .offset = 0, .positive = scaled(v), .negative = scaled(v), .positive_saturation = 10000, .negative_saturation = 10000, .dead_band = 0 };
+            return d.effect(DAMPER, ([*]u8).from(c&), 24, v > 0.0);
+        }
+        .friction => v: do {
+            c := Condition{ .offset = 0, .positive = scaled(v), .negative = scaled(v), .positive_saturation = 10000, .negative_saturation = 10000, .dead_band = 0 };
+            return d.effect(FRICTION, ([*]u8).from(c&), 24, v > 0.0);
+        }
+        .shake => s: do {
+            period := u32.from(1000000.0 / std.math.max(s.frequency, 0.1));      // microseconds
+            p := Periodic{ .magnitude = unsigned(s.strength), .offset = 0, .phase = 0, .period = period };
+            return d.effect(SINE, ([*]u8).from(p&), 16, s.strength > 0.0);
+        }
+        .stop do {
+            for which: in 0..5 { _ = d.effect(which, ([*]u8).from(d), 0, false) }
+            return true;
+        }
+    }
+};
+
+// The wheel's own centring spring (DirectInput has it on or off) and the
+// strength of every force (`gain`).
+Feedback.autocenter := proc(this: *mut Self, window: [*mut]u8, id: JoystickId, vendor: u16, product: u16, strength: f32, gain: f32) -> bool {
+    d := this.open(window, id, vendor, product)? orelse return false;
+    dev := d*.device? orelse return false;
+    set := (*proc.callconv(.C)(this: Object, property: usize, value: *PropDword) -> i32).from(method(dev, SET_PROPERTY));
+    unacquire := (*proc.callconv(.C)(this: Object) -> i32).from(method(dev, UNACQUIRE));
+    acquire := (*proc.callconv(.C)(this: Object) -> i32).from(method(dev, ACQUIRE));
+    _ = unacquire*(dev);
+    centre := PropDword{ .size = 20, .header_size = 16, .object = 0, .how = 0, .data = 1 if strength > 0.0 else 0 };
+    ok := set*(dev, DIPROP_AUTOCENTER, centre&) >= 0;
+    level := PropDword{ .size = 20, .header_size = 16, .object = 0, .how = 0, .data = unsigned(gain) };
+    _ = set*(dev, DIPROP_FFGAIN, level&);
+    _ = acquire*(dev);
+    return ok;
+};
+
+// A joystick gone.
+Feedback.forget := proc(this: *mut Self, id: JoystickId) {
+    for d: in this*.devices mut& {
+        if d*.id == id and d*.device != null { d.close() }
+    }
+    for p: in this*.probed mut& {
+        if p*.id == id { p* = .{ } }
+    }
+};
+
+Feedback.close_all := proc(this: *mut Self) {
+    for d: in this*.devices mut& {
+        if d*.device != null { d.close() }
+    }
+    release(this*.input);
+    this* = .{ };
+};

@@ -1,5 +1,6 @@
 // Gamepads media drives itself over HID, as SDL's HIDAPI drivers do: Sony's
-// DualSense and DualShock 4, Nintendo's Switch Pro Controller and Joy-Cons.
+// DualSense and DualShock 4, Nintendo's Switch Pro Controller and Joy-Cons,
+// Xbox pads over Bluetooth (Linux) and Google's Stadia Controller.
 // It reads their reports and writes theirs (hid/sony.nox, hid/nintendo.nox),
 // so their motion sensors, touchpads, lights, adaptive triggers and
 // Nintendo's rumble are there on every system, and the system's own pad
@@ -16,6 +17,8 @@ pads := import("pads.nox");
 device := import("hid/device.nox");
 sony := import("hid/sony.nox");
 nintendo := import("hid/nintendo.nox");
+xbox := import("hid/xbox.nox");
+stadia := import("hid/stadia.nox");
 port := import("hidwin.nox" if builtin.target.os == .windows else "hidraw.nox");
 
 export {
@@ -44,7 +47,22 @@ wanted := proc(vendor: u16, product: u16) -> bool {
                 else { return false }
             }
         }
+        // Xbox pads over Bluetooth: on Linux (Windows.Gaming.Input has them on Windows)
+        0x045e do { return builtin.target.os != .windows and xbox.wanted(product) }
+        0x18d1 do { return product == 0x9400 }                  // Stadia Controller
         else { return false }
+    }
+};
+
+// Which driver speaks a device's reports.
+Driver := union { sony:, nintendo:, xbox:, stadia: };
+
+driver_of := proc(vendor: u16) -> Driver {
+    switch vendor {
+        0x054c do { return .sony }
+        0x045e do { return .xbox }
+        0x18d1 do { return .stadia }
+        else { return .nintendo }
     }
 };
 
@@ -124,13 +142,22 @@ Hid.look := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
         kind := types.pad_kind(f*.vendor, f*.product, ""&);
         this*.slots[free] = .{
             .used = true, .key = f*.key, .handle = h, .vendor = f*.vendor, .product = f*.product,
-            .dev = .{ .kind = kind, .bluetooth = f*.bluetooth },
+            .dev = .{ .kind = kind, .product = f*.product, .bluetooth = f*.bluetooth },
         };
         this.give_pad(p, free);
     }
 };
 
-name_of := proc(kind: types.PadKind) -> *str {
+name_of := proc(kind: types.PadKind, vendor: u16, product: u16) -> *str {
+    if vendor == 0x18d1 { return "Stadia Controller"& }
+    if vendor == 0x045e {
+        switch product {
+            0x0b05, 0x0b22 do { return "Xbox Elite Wireless Controller Series 2"& }
+            0x0b13 do { return "Xbox Wireless Controller"& }
+            0x0b0c, 0x0b21 do { return "Xbox Adaptive Controller"& }
+            else { return "Xbox One S Controller"& }
+        }
+    }
     switch kind {
         .ps5 do { return "DualSense Wireless Controller"& }
         .ps4 do { return "DualShock 4 Wireless Controller"& }
@@ -151,7 +178,7 @@ Hid.give_pad := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
         for o: in this*.slots mut&, j: usize in 0.. {
             if j != i and o*.used and o*.dev.kind == other and o*.partner == MAX {
                 p.remove(o*.pad);
-                pair := p.add(name_of(.joycon_pair), 0x057e, 0x200e)? orelse 0;
+                pair := p.add(name_of(.joycon_pair, 0x057e, 0x200e), 0x057e, 0x200e)? orelse 0;
                 o*.pad = pair;
                 o*.partner = i;
                 s*.pad = pair;
@@ -161,7 +188,7 @@ Hid.give_pad := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
             }
         }
     }
-    s*.pad = p.add(name_of(kind), s*.vendor, s*.product)? orelse 0;
+    s*.pad = p.add(name_of(kind, s*.vendor, s*.product), s*.vendor, s*.product)? orelse 0;
     this.describe(p, i);
 };
 
@@ -169,16 +196,22 @@ Hid.give_pad := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
 Hid.describe := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
     s := this*.slots&[i];
     g := p.find(s*.pad)? orelse return;
-    sonyish := s*.vendor == 0x054c;
-    g*.can = .{
-        .rumble = true,
-        .motion = true,
-        .touchpad = sonyish,
-        .light = sonyish,
-        .player_lights = s*.dev.kind != .ps4,
-        .trigger_effects = s*.dev.kind == .ps5,
-        .hd_rumble = !sonyish,
-    };
+    switch driver_of(s*.vendor) {
+        .xbox do { g*.can = .{ .rumble = true, .trigger_rumble = true } }
+        .stadia do { g*.can = .{ .rumble = true } }
+        else {
+            sonyish := s*.vendor == 0x054c;
+            g*.can = .{
+                .rumble = true,
+                .motion = true,
+                .touchpad = sonyish,
+                .light = sonyish,
+                .player_lights = s*.dev.kind != .ps4,
+                .trigger_effects = s*.dev.kind == .ps5,
+                .hd_rumble = !sonyish,
+            };
+        }
+    }
     g*.wireless = s*.dev.bluetooth;
 };
 
@@ -192,7 +225,7 @@ Hid.drop := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
     if partner < MAX {
         o := this*.slots mut&[partner];
         o*.partner = MAX;
-        o*.pad = p.add(name_of(o*.dev.kind), o*.vendor, o*.product)? orelse 0;
+        o*.pad = p.add(name_of(o*.dev.kind, o*.vendor, o*.product), o*.vendor, o*.product)? orelse 0;
         o*.dev.dirty = true;
         this.describe(p, partner);
     }
@@ -210,10 +243,11 @@ Hid.read_slot := proc(this: *mut Self, p: *mut pads.Pads, i: usize, now: f64) ->
                 r := device.Reading{ };
                 report := buffer&[0..n];
                 said := false;
-                if s*.vendor == 0x054c {
-                    said = sony.input(s*.dev mut&, report, now, r mut&);
-                } else {
-                    said = nintendo.input(s*.dev mut&, report, now, r mut&);
+                switch driver_of(s*.vendor) {
+                    .sony do { said = sony.input(s*.dev mut&, report, now, r mut&) }
+                    .nintendo do { said = nintendo.input(s*.dev mut&, report, now, r mut&) }
+                    .xbox do { said = xbox.input(s*.dev mut&, report, now, r mut&) }
+                    .stadia do { said = stadia.input(s*.dev mut&, report, now, r mut&) }
                 }
                 if said { this.apply(p, i, r&) }
             }
@@ -252,10 +286,16 @@ Hid.apply := proc(this: *mut Self, p: *mut pads.Pads, i: usize, r: *device.Readi
 Hid.drive := proc(this: *mut Self, i: usize, now: f64) {
     s := this*.slots mut&[i];
     d := s*.dev mut&;
-    sonyish := s*.vendor == 0x054c;
+    driver := driver_of(s*.vendor);
     if !d*.ready {
         for _ in 0..4 {
-            ask := sony.start(d, now, this*.out mut&) if sonyish else nintendo.start(d, now, this*.out mut&);
+            ask: device.Ask = .nothing;
+            switch driver {
+                .sony do { ask = sony.start(d, now, this*.out mut&) }
+                .nintendo do { ask = nintendo.start(d, now, this*.out mut&) }
+                .xbox do { ask = xbox.start(d, now, this*.out mut&) }
+                .stadia do { ask = stadia.start(d, now, this*.out mut&) }
+            }
             switch ask {
                 .nothing do { return }
                 .write => n: do {
@@ -278,12 +318,23 @@ Hid.drive := proc(this: *mut Self, i: usize, now: f64) {
         d*.hd_on = false;
         d*.dirty = true;
     }
+    if d*.trigger_rumble_until > 0.0 and now >= d*.trigger_rumble_until {
+        d*.trigger_rumble_until = 0.0;
+        d*.trigger_rumble = [0.0, 0.0];
+        d*.dirty = true;
+    }
     // (a Switch pad stops rumbling without fresh packets: keep them coming)
-    keep := !sonyish and d*.rumble_until > 0.0 and now - d*.sent_at > 0.05;
+    keep := driver == .nintendo and d*.rumble_until > 0.0 and now - d*.sent_at > 0.05;
     if !d*.dirty and !keep { return }
     d*.dirty = false;
     d*.sent_at = now;
-    n := sony.output(d, this*.out mut&) if sonyish else nintendo.output(d, this*.out mut&);
+    n: usize = 0;
+    switch driver {
+        .sony do { n = sony.output(d, this*.out mut&) }
+        .nintendo do { n = nintendo.output(d, this*.out mut&) }
+        .xbox do { n = xbox.output(d, this*.out mut&) }
+        .stadia do { n = stadia.output(d, this*.out mut&) }
+    }
     _ = port.write_report(s*.handle, this*.out.bytes&[0..n]);
 };
 
@@ -314,7 +365,7 @@ Hid.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, seconds: f3
 // frequency (Hz) and a strength (0 to 1). `side`: 0 left, 1 right, 2 both.
 Hid.rumble_hd := proc(this: *mut Self, pad: PadId, side: u32, bands: [4]f32, seconds: f32, now: f64) -> bool {
     return this.each(pad, proc(d: *mut Device) {
-        if d*.kind == .ps4 or d*.kind == .ps5 { return }
+        if d*.kind != .switch_pro and d*.kind != .joycon_left and d*.kind != .joycon_right and d*.kind != .joycon_pair { return }
         if !d*.hd_on {
             d*.hd = [[160.0, 0.0, 320.0, 0.0], [160.0, 0.0, 320.0, 0.0]];
         }
@@ -328,6 +379,20 @@ Hid.rumble_hd := proc(this: *mut Self, pad: PadId, side: u32, bands: [4]f32, sec
         d*.hd_on = true;
         d*.rumble_until = now + f64.from(seconds);
     });
+};
+
+// The motors in an Xbox pad's triggers.
+Hid.rumble_triggers := proc(this: *mut Self, pad: PadId, left: f32, right: f32, seconds: f32, now: f64) -> bool {
+    any := false;
+    for s: in this*.slots mut& {
+        if s*.used and pad != 0 and s*.pad == pad and driver_of(s*.vendor) == .xbox {
+            s*.dev.trigger_rumble = [left, right];
+            s*.dev.trigger_rumble_until = now + f64.from(seconds) if left > 0.0 or right > 0.0 else 0.0;
+            s*.dev.dirty = true;
+            any = true;
+        }
+    }
+    return any;
 };
 
 Hid.light := proc(this: *mut Self, pad: PadId, r: u8, g: u8, b: u8) -> bool {

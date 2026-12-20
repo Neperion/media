@@ -413,6 +413,18 @@ export class Media {
                 media_pad_can_rumble(index) {
                     return self.padsSeen[index]?.pad?.vibrationActuator?.playEffect ? 1 : 0;
                 },
+                media_pad_can_rumble_triggers(index) {
+                    // Chrome on Windows has "trigger-rumble" for Xbox pads
+                    const effects = self.padsSeen[index]?.pad?.vibrationActuator?.effects;
+                    return effects?.includes?.("trigger-rumble") ? 1 : 0;
+                },
+                media_pad_rumble_triggers(index, left, right, ms) {
+                    const actuator = self.padsSeen[index]?.pad?.vibrationActuator;
+                    if (!actuator?.effects?.includes?.("trigger-rumble")) return 0;
+                    const clamp = (v) => Math.min(Math.max(v, 0), 1);
+                    actuator.playEffect("trigger-rumble", { duration: Math.round(ms), leftTrigger: clamp(left), rightTrigger: clamp(right), strongMagnitude: 0, weakMagnitude: 0 }).catch(() => { });
+                    return 1;
+                },
                 media_pad_ids(index) {
                     return self.padsSeen[index]?.ids ?? 0;
                 },

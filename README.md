@@ -9,7 +9,7 @@ system's own interfaces, with no SDL or other C library in between.
 | Linux, Wayland | wayland-client (xdg-shell and the usual extensions), keymaps read by media itself; gamepads and joysticks through evdev | ALSA (to PipeWire or PulseAudio) | works (tried on Weston) |
 | Linux, BSD (X11) | xcb; gamepads and joysticks through evdev (Linux) | ALSA (to PipeWire or PulseAudio) | works |
 | Page (`--target wasm32-freestanding`) | a canvas, DOM events (`js/media.js`), the Gamepad API | AudioWorklet (`js/media-sound.js`) | works |
-| Windows | Win32 (raw input for captured mice), XInput, HID | WASAPI | works (cross-built with MinGW, tried on Windows) |
+| Windows | Win32 (raw input for captured mice), Windows.Gaming.Input (XInput without it), HID, DirectInput force feedback | WASAPI | works (cross-built with MinGW, tried on Windows) |
 | Linux, no desktop (a console, a kiosk) | the screen through KMS (DRM dumb buffers), keyboards and mice through evdev | ALSA | works on a pretend card (`tests/fake_drm.c`), not tried on a real one |
 | macOS | AppKit, GameController and AVFoundation through the Objective-C runtime | Core Audio (AudioQueue) | compiles and links for Apple silicon and Intel Macs, not run on a Mac yet |
 
@@ -642,9 +642,23 @@ _ = win mut&.rumble_hd(id, 2, [160.0, 0.6, 640.0, 0.3], 0.5);   // Nintendo: Hz 
   /dev/input; reading them needs the seat's rights (systemd gives them to
   the person logged in). Pads that need a mapping (most cheap generic
   ones) are joysticks, and gamepads once a mapping names them (below).
-- Windows: XInput, Xbox pads and those that act like one, four at most;
-  the guide button isn't reported. PlayStation and Nintendo pads: HID
-  (above).
+- Windows: Windows.Gaming.Input (`platform/wgi.nox`, Windows 10 and
+  later): Xbox pads and those that act like one, as many as are plugged
+  in, with their names and USB numbers, the Elite's paddles and the
+  motors in the triggers; XInput (four at most) where it isn't there.
+  Windows may give it nothing while none of the program's windows has
+  the focus; the guide button isn't reported. PlayStation and Nintendo
+  pads: HID (above).
+- `win mut&.rumble_triggers(pad, left, right, seconds)`: the motors in
+  an Xbox One or Series pad's triggers (`pad.can.trigger_rumble`):
+  Windows.Gaming.Input on Windows, media's own Bluetooth driver on Linux,
+  Chrome's `"trigger-rumble"` in a page (Chrome and Edge on Windows).
+- More pads driven over HID: Xbox One, Series, Elite Series 2 and
+  Adaptive pads over Bluetooth on Linux (`platform/hid/xbox.nox`: trigger
+  rumble, the Elite's paddles unless a profile maps them, the Series'
+  share button as `.misc`, battery), and Google's Stadia Controller
+  (`platform/hid/stadia.nox`: its rumble, which the kernel's generic
+  driver leaves out; capture is `.misc`).
 - Page: the Gamepad API, which shows a pad only after one of its buttons
   is pressed; `rumble` uses `vibrationActuator` where the browser has it.
   No motion, touch positions, lights or trigger effects there (WebHID
@@ -696,13 +710,18 @@ _ = win mut&.force(id, .stop);
 - Force feedback (`force`, `autocenter`): Linux, on what the kernel's
   driver offers (`j.can.force`: Logitech, Thrustmaster and Fanatec wheels
   through their drivers, FFB joysticks): a constant push, a spring, a
-  damper, friction, a shake, each held until changed or `.stop`. Windows
-  (DirectInput's effects) comes later; the page has none.
+  damper, friction, a shake, each held until changed or `.stop`. Windows:
+  DirectInput 8 (`platform/dinputff.nox`): the joystick is found again
+  among DirectInput's force-feedback devices by its USB numbers and
+  opened exclusively the first time a force is asked for; `autocenter`
+  turns the wheel's own centring on or off (DirectInput has no strength
+  for it) and sets the strength of every force (`gain`). The page has
+  none.
 - Linux: every evdev device that udev calls a joystick (sticks, wheels,
   pedals, throttles), plugged in and out like pads. Windows: HID
   joysticks, wheels and pads beyond XInput (`platform/winjoy.nox`, read
   through hid.dll, numbered as DirectInput numbers them, so Windows
-  mapping lines fit); Xbox pads stay XInput's, four at most. Page: every
+  mapping lines fit); Xbox pads are Windows.Gaming.Input's. Page: every
   Gamepad API pad is a joystick too, raw; those with the standard layout
   are gamepads as well (the browser maps them).
 - Not run on real wheels or sticks yet: the numbering, the mappings and
@@ -1112,7 +1131,7 @@ headless Chrome and keeps a picture of it.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
 - `platform/kms.nox`: the screen with no desktop (Linux).
 - `platform/objc.nox` (the Objective-C runtime and the frameworks), `platform/cocoa.nox`, `platform/mackeys.nox`, `platform/coreaudio.nox`, `platform/avcamera.nox` (cameras): macOS.
-- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/mfcamera.nox` (cameras): Windows.
+- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/wgi.nox` (Xbox pads), `platform/dinputff.nox` (force feedback), `platform/mfcamera.nox` (cameras): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
@@ -1169,7 +1188,9 @@ headless Chrome and keeps a picture of it.
   CRC, platform), mappings (half axes, inverted, hats to sticks);
   `-- mappings/gamecontrollerdb.txt` reads the whole database too.
 - `tests/hid_test.nox`: the HID drivers on made-up reports (DualSense,
-  DualShock 4, Switch Pro, a Joy-Con), and the output reports they write.
+  DualShock 4, Switch Pro, a Joy-Con, Xbox pads over Bluetooth in each
+  firmware's layout, an Elite's paddles, a Stadia Controller), and the
+  output reports they write.
 - `tests/cursor_test.nox`: the cursor-theme reader on made-up Xcursor
   files (sizes, animations, damaged files) and X resources.
 - `tests/mixer_test.nox`: the mixer on blocks rendered by hand: pan,
