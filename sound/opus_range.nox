@@ -1,0 +1,352 @@
+// Opus's range decoder (RFC 6716 section 4.1), as libopus's entdec.c has
+// it (libopus: BSD licence, sound/LICENSE-libopus): symbols by cumulative
+// frequencies or inverse CDF tables, raw bits from the packet's end, and
+// the bit counts both ends use to make the same choices; the Laplace
+// symbols of CELT's band energies; and PVQ codewords to pulses (cwrs.c).
+std := import("std.nox");
+using std.prelude;
+tables := import("celt_tables.nox");
+
+export {
+    Range,
+    BITRES,
+    ilog,
+}
+
+BITRES: u32 = 3;                        // ec_tell_frac's eighth bits
+
+SYM_BITS: u32 = 8;
+CODE_BITS: u32 = 32;
+SYM_MAX: u32 = 255;
+CODE_TOP: u32 = 1 << 31;
+CODE_BOT: u32 = 1 << 23;
+CODE_EXTRA: u32 = 7;                    // (32 - 2) % 8 + 1
+UINT_BITS: u32 = 8;
+WINDOW_SIZE: u32 = 32;
+
+// The bits `v` needs (0 for 0).
+ilog := proc(v: u32) -> u32 {
+    if v == 0 { return 0 }
+    return 32 - u32.from(std.math.clz(v));
+};
+
+Range := struct {
+    buf: *[]u8,
+    storage: u32,
+    end_offs: u32 = 0,
+    end_window: u32 = 0,
+    nend_bits: u32 = 0,
+    nbits_total: i32 = 0,
+    offs: u32 = 0,
+    rng: u32 = 0,
+    val: u32 = 0,
+    ext: u32 = 0,
+    rem: u32 = 0,
+    error: bool = false,
+};
+
+Range.start := proc(buf: *[]u8) -> Self {
+    r := Self{ .buf = buf, .storage = u32.truncate(buf.len) };
+    r.nbits_total = i32.from(CODE_BITS + 1 - ((CODE_BITS - CODE_EXTRA) / SYM_BITS) * SYM_BITS);
+    r.rng = 1 << CODE_EXTRA;
+    r.rem = r mut&.read_byte();
+    r.val = r.rng - 1 - (r.rem >> (SYM_BITS - CODE_EXTRA));
+    r mut&.normalize();
+    return r;
+};
+
+Range.read_byte := proc(this: *mut Self) -> u32 {
+    if this*.offs < this*.storage {
+        b := u32.from(this*.buf[usize.from(this*.offs)]*);
+        this*.offs += 1;
+        return b;
+    }
+    return 0;
+};
+
+Range.read_byte_from_end := proc(this: *mut Self) -> u32 {
+    if this*.end_offs < this*.storage {
+        this*.end_offs += 1;
+        return u32.from(this*.buf[usize.from(this*.storage - this*.end_offs)]*);
+    }
+    return 0;
+};
+
+Range.normalize := proc(this: *mut Self) {
+    while this*.rng <= CODE_BOT {
+        this*.nbits_total += i32.from(SYM_BITS);
+        this*.rng <<= SYM_BITS;
+        sym := this*.rem;
+        this*.rem = this.read_byte();
+        sym = (sym << SYM_BITS | this*.rem) >> (SYM_BITS - CODE_EXTRA);
+        this*.val = u32.wrapping.add(this*.val << SYM_BITS, SYM_MAX & ~sym) & (CODE_TOP - 1);
+    }
+};
+
+Range.decode := proc(this: *mut Self, ft: u32) -> u32 {
+    this*.ext = this*.rng / ft;
+    s := this*.val / this*.ext;
+    return ft - std.math.min(s + 1, ft);
+};
+
+Range.decode_bin := proc(this: *mut Self, bits: u32) -> u32 {
+    this*.ext = this*.rng >> bits;
+    s := this*.val / this*.ext;
+    return (u32.from(1) << bits) - std.math.min(s + 1, u32.from(1) << bits);
+};
+
+Range.update := proc(this: *mut Self, fl: u32, fh: u32, ft: u32) {
+    s := u32.wrapping.mul(this*.ext, ft - fh);
+    this*.val = u32.wrapping.sub(this*.val, s);
+    if fl > 0 {
+        this*.rng = u32.wrapping.mul(this*.ext, fh - fl);
+    } else {
+        this*.rng = u32.wrapping.sub(this*.rng, s);
+    }
+    this.normalize();
+};
+
+// A bit that is 1 with probability 1/2^logp.
+Range.bit_logp := proc(this: *mut Self, logp: u32) -> bool {
+    r := this*.rng;
+    d := this*.val;
+    s := r >> logp;
+    ret := d < s;
+    if !ret { this*.val = d - s }
+    this*.rng = s if ret else r - s;
+    this.normalize();
+    return ret;
+};
+
+// A symbol by an inverse CDF table (8-bit entries, `ftb` bits in all).
+Range.icdf := proc(this: *mut Self, icdf: *[]u8, ftb: u32) -> u32 {
+    s := this*.rng;
+    d := this*.val;
+    r := s >> ftb;
+    ret: usize = 0;
+    t: u32 = 0;
+    while true {
+        t = s;
+        s = u32.wrapping.mul(r, u32.from(icdf[ret]*));
+        if d >= s { break }
+        ret += 1;
+    }
+    this*.val = d - s;
+    this*.rng = t - s;
+    this.normalize();
+    return u32.truncate(ret);
+};
+
+// The same with 16-bit entries.
+Range.icdf16 := proc(this: *mut Self, icdf: *[]u16, ftb: u32) -> u32 {
+    s := this*.rng;
+    d := this*.val;
+    r := s >> ftb;
+    ret: usize = 0;
+    t: u32 = 0;
+    while true {
+        t = s;
+        s = u32.wrapping.mul(r, u32.from(icdf[ret]*));
+        if d >= s { break }
+        ret += 1;
+    }
+    this*.val = d - s;
+    this*.rng = t - s;
+    this.normalize();
+    return u32.truncate(ret);
+};
+
+// A whole number below `ft_in` (more than 1), its high bits by range coding
+// and the rest raw.
+Range.uint := proc(this: *mut Self, ft_in: u32) -> u32 {
+    ft := ft_in - 1;
+    ftb := ilog(ft);
+    if ftb > UINT_BITS {
+        ftb -= UINT_BITS;
+        f := (ft >> ftb) + 1;
+        s := this.decode(f);
+        this.update(s, s + 1, f);
+        t := s << ftb | this.bits(ftb);
+        if t <= ft { return t }
+        this*.error = true;
+        return ft;
+    }
+    s := this.decode(ft_in);
+    this.update(s, s + 1, ft_in);
+    return s;
+};
+
+// `n` raw bits (at most 25), read from the end of the packet.
+Range.bits := proc(this: *mut Self, n: u32) -> u32 {
+    window := this*.end_window;
+    available := this*.nend_bits;
+    if available < n {
+        while true {
+            window |= this.read_byte_from_end() << available;
+            available += SYM_BITS;
+            if available > WINDOW_SIZE - SYM_BITS { break }
+        }
+    }
+    ret := window & ((u32.from(1) << n) - 1);
+    window = window >> n if n < 32 else 0;
+    available -= n;
+    this*.end_window = window;
+    this*.nend_bits = available;
+    this*.nbits_total += i32.from(n);
+    return ret;
+};
+
+// The bits used so far (rounded up).
+Range.tell := proc(this: *Self) -> i32 {
+    return this*.nbits_total - i32.from(ilog(this*.rng));
+};
+
+// The same in eighth bits.
+Range.tell_frac := proc(this: *Self) -> u32 {
+    correction: [8]u32 = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
+    nbits := u32.bitcast(this*.nbits_total) << BITRES;
+    l := ilog(this*.rng);
+    r := this*.rng >> (l - 16);
+    b := (r >> 12) - 8;
+    if r > correction[usize.from(b)] { b += 1 }
+    l = (l << 3) + b;
+    return u32.wrapping.sub(nbits, l);
+};
+
+// ---------------------------------------------------------------- Laplace-distributed values
+
+LAPLACE_MINP: u32 = 1;
+LAPLACE_NMIN: u32 = 16;
+
+laplace_freq1 := proc(fs0: u32, decay: u32) -> u32 {
+    ft := 32768 - LAPLACE_MINP * (2 * LAPLACE_NMIN) - fs0;
+    return ft * (16384 - decay) >> 15;
+};
+
+Range.laplace := proc(this: *mut Self, fs_in: u32, decay: u32) -> i32 {
+    val: i32 = 0;
+    fs := fs_in;
+    fm := this.decode_bin(15);
+    fl: u32 = 0;
+    if fm >= fs {
+        val += 1;
+        fl = fs;
+        fs = laplace_freq1(fs, decay) + LAPLACE_MINP;
+        while fs > LAPLACE_MINP and fm >= fl + 2 * fs {
+            fs *= 2;
+            fl += fs;
+            fs = ((fs - 2 * LAPLACE_MINP) * decay) >> 15;
+            fs += LAPLACE_MINP;
+            val += 1;
+        }
+        if fs <= LAPLACE_MINP {
+            di := (fm - fl) >> 1;
+            val += i32.from(di);
+            fl += 2 * di * LAPLACE_MINP;
+        }
+        if fm < fl + fs {
+            val = -val;
+        } else {
+            fl += fs;
+        }
+    }
+    this.update(fl, std.math.min(fl + fs, 32768), 32768);
+    return val;
+};
+
+// ---------------------------------------------------------------- PVQ codewords
+
+pvq_u := proc(n: u32, k: u32) -> u32 {
+    row := usize.from(tables.PVQ_U_ROW[usize.from(std.math.min(n, k))]);
+    return tables.PVQ_U_DATA[row + usize.from(std.math.max(n, k))];
+};
+
+pvq_v := proc(n: u32, k: u32) -> u32 {
+    return pvq_u(n, k) + pvq_u(n, k + 1);
+};
+
+// The pulses of a band of `n` with `k` of them (signed, in `y`); their
+// energy.
+Range.pulses := proc(this: *mut Self, y: *mut []i32, n_in: u32, k_in: u32) -> f32 {
+    i := this.uint(pvq_v(n_in, k_in));
+    n := n_in;
+    k := k_in;
+    yy: f32 = 0.0;
+    at: usize = 0;
+    p: u32 = 0;
+    while n > 2 {
+        if k >= n {
+            row := usize.from(tables.PVQ_U_ROW[usize.from(n)]);
+            p = tables.PVQ_U_DATA[row + usize.from(k + 1)];
+            neg := i >= p;
+            if neg { i -= p }
+            k0 := k;
+            q := tables.PVQ_U_DATA[row + usize.from(n)];
+            if q > i {
+                k = n;
+                while true {
+                    k -= 1;
+                    p = pvq_row(k, n);
+                    if p <= i { break }
+                }
+            } else {
+                p = tables.PVQ_U_DATA[row + usize.from(k)];
+                while p > i {
+                    k -= 1;
+                    p = tables.PVQ_U_DATA[row + usize.from(k)];
+                }
+            }
+            i -= p;
+            v := i32.from(k0 - k);
+            if neg { v = -v }
+            y[at]* = v;
+            at += 1;
+            yy += f32.from(v) * f32.from(v);
+        } else {
+            p = pvq_row(k, n);
+            q := pvq_row(k + 1, n);
+            if p <= i and i < q {
+                i -= p;
+                y[at]* = 0;
+                at += 1;
+            } else {
+                neg := i >= q;
+                if neg { i -= q }
+                k0 := k;
+                while true {
+                    k -= 1;
+                    p = pvq_row(k, n);
+                    if p <= i { break }
+                }
+                i -= p;
+                v := i32.from(k0 - k);
+                if neg { v = -v }
+                y[at]* = v;
+                at += 1;
+                yy += f32.from(v) * f32.from(v);
+            }
+        }
+        n -= 1;
+    }
+    // n == 2
+    p = 2 * k + 1;
+    neg := i >= p;
+    if neg { i -= p }
+    k0 := k;
+    k = (i + 1) >> 1;
+    if k != 0 { i -= 2 * k - 1 }
+    v := i32.from(k0 - k);
+    if neg { v = -v }
+    y[at]* = v;
+    yy += f32.from(v) * f32.from(v);
+    // n == 1
+    v = i32.from(k);
+    if i != 0 { v = -v }
+    y[at + 1]* = v;
+    yy += f32.from(v) * f32.from(v);
+    return yy;
+};
+
+pvq_row := proc(row: u32, at: u32) -> u32 {
+    return tables.PVQ_U_DATA[usize.from(tables.PVQ_U_ROW[usize.from(row)]) + usize.from(at)];
+};

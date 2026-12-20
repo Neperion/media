@@ -1,0 +1,629 @@
+// Opus (RFC 6716) in Ogg (RFC 7845): a port of libopus's float decoder
+// (libopus: BSD licence, sound/LICENSE-libopus). Packets of one to 48
+// frames, each SILK (speech, sound.silk), CELT (sound.celt) or both at once
+// (hybrid), with libopus's redundant CELT frames and cross-fades where
+// modes change; streams of up to 255 channels (mapping families 0, 1, 2
+// and 255); the header's output gain; the pre-skip and the end trimmed
+// to the last page's granule position. Sound always comes out at 48 kHz,
+// sample for sample as libopus gives it.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+ogg := import("ogg.nox");
+rangec := import("opus_range.nox");
+celt := import("celt.nox");
+celt_tables := import("celt_tables.nox");
+silk := import("silk.nox");
+
+export {
+    decode,
+    looks_like,
+}
+
+Allocator := std.mem.Allocator;
+Sound := types.Sound;
+SoundError := types.SoundError;
+Range := rangec.Range;
+math := std.math;
+
+MODE_SILK: i32 = 1000;
+MODE_HYBRID: i32 = 1001;
+MODE_CELT: i32 = 1002;
+
+BW_NARROW: i32 = 1101;
+BW_MEDIUM: i32 = 1102;
+BW_WIDE: i32 = 1103;
+BW_SUPERWIDE: i32 = 1104;
+BW_FULL: i32 = 1105;
+
+F20: usize = 960;
+F10: usize = 480;
+F5: usize = 240;
+F2_5: usize = 120;
+MAX_FRAME: usize = 5760;                // 120 ms
+
+// ---------------------------------------------------------------- packets (opus.c)
+
+toc_mode := proc(toc: u8) -> i32 {
+    if toc & 0x80 != 0 { return MODE_CELT }
+    if toc & 0x60 == 0x60 { return MODE_HYBRID }
+    return MODE_SILK;
+};
+
+toc_bandwidth := proc(toc: u8) -> i32 {
+    if toc & 0x80 != 0 {
+        bw := BW_MEDIUM + i32.from((toc >> 5) & 3);
+        return BW_NARROW if bw == BW_MEDIUM else bw;
+    }
+    if toc & 0x60 == 0x60 {
+        return BW_FULL if toc & 0x10 != 0 else BW_SUPERWIDE;
+    }
+    return BW_NARROW + i32.from((toc >> 5) & 3);
+};
+
+toc_samples := proc(toc: u8) -> usize {
+    if toc & 0x80 != 0 {
+        return (usize.from(48000) << u32.from((toc >> 3) & 3)) / 400;
+    }
+    if toc & 0x60 == 0x60 {
+        return 960 if toc & 0x08 != 0 else 480;
+    }
+    sz := (toc >> 3) & 3;
+    if sz == 3 { return 2880 }
+    return (usize.from(48000) << u32.from(sz)) / 100;
+};
+
+// A packet's frames.
+Frames := struct {
+    toc: u8 = 0,
+    count: usize = 0,
+    sizes: [48]usize = [0].repeat(48),
+    offset: usize = 0,                  // of the first frame
+    packet_len: usize = 0,              // with padding (self-delimited packets)
+};
+
+// A frame length, 1 or 2 bytes; null if `data` ends first.
+parse_size := proc(data: *[]u8, at: usize, len: usize, size: *mut usize) -> ?usize {
+    if len < 1 { return null }
+    b0 := usize.from(data[at]*);
+    if b0 < 252 {
+        size* = b0;
+        return 1;
+    }
+    if len < 2 { return null }
+    size* = 4 * usize.from(data[at + 1]*) + b0;
+    return 2;
+};
+
+// opus_packet_parse_impl: false if the packet is malformed.
+parse_packet := proc(data: *[]u8, self_delimited: bool, out: *mut Frames) -> bool {
+    len := data.len;
+    if len == 0 { return false }
+    framesize := toc_samples(data[0]*);
+    toc := data[0]*;
+    at: usize = 1;
+    len -= 1;
+    last_size := len;
+    count: usize = 0;
+    cbr := false;
+    pad: usize = 0;
+    sizes := out*.sizes mut&;
+    switch toc & 3 {
+        0 do { count = 1 }
+        1 do {
+            count = 2;
+            cbr = true;
+            if !self_delimited {
+                if len & 1 != 0 { return false }
+                last_size = len / 2;
+                sizes[0]* = last_size;
+            }
+        }
+        2 do {
+            count = 2;
+            bytes := parse_size(data, at, len, sizes[0])? orelse return false;
+            len -= bytes;
+            if sizes[0]* > len { return false }
+            at += bytes;
+            last_size = len - sizes[0]*;
+        }
+        else {
+            if len < 1 { return false }
+            ch := data[at]*;
+            at += 1;
+            count = usize.from(ch & 0x3f);
+            if count == 0 or framesize * count > MAX_FRAME { return false }
+            len -= 1;
+            if ch & 0x40 != 0 {
+                while true {
+                    if len == 0 { return false }
+                    p := usize.from(data[at]*);
+                    at += 1;
+                    len -= 1;
+                    tmp := 254 if p == 255 else p;
+                    if tmp > len { return false }
+                    len -= tmp;
+                    pad += tmp;
+                    if p != 255 { break }
+                }
+            }
+            cbr = ch & 0x80 == 0;
+            if !cbr {
+                last_size = len;
+                for i: in 0..count - 1 {
+                    bytes := parse_size(data, at, len, sizes[i])? orelse return false;
+                    len -= bytes;
+                    if sizes[i]* > len { return false }
+                    at += bytes;
+                    if bytes + sizes[i]* > last_size { return false }
+                    last_size -= bytes + sizes[i]*;
+                }
+            } else if !self_delimited {
+                last_size = len / count;
+                if last_size * count != len { return false }
+                for i: in 0..count - 1 { sizes[i]* = last_size }
+            }
+        }
+    }
+    if self_delimited {
+        bytes := parse_size(data, at, len, sizes[count - 1])? orelse return false;
+        len -= bytes;
+        if sizes[count - 1]* > len { return false }
+        at += bytes;
+        if cbr {
+            if sizes[count - 1]* * count > len { return false }
+            for i: in 0..count - 1 { sizes[i]* = sizes[count - 1]* }
+        } else if bytes + sizes[count - 1]* > last_size {
+            return false;
+        }
+    } else {
+        if last_size > 1275 { return false }
+        sizes[count - 1]* = last_size;
+    }
+    out*.toc = toc;
+    out*.count = count;
+    out*.offset = at;
+    end := at;
+    for i: in 0..count { end += sizes[i]* }
+    out*.packet_len = end + pad;
+    return true;
+};
+
+// ---------------------------------------------------------------- one stream (opus_decoder.c)
+
+StreamDecoder := struct {
+    channels: usize,
+    celt: *mut celt.Decoder,
+    silk: *mut silk.Decoder,
+    decode_gain: i32 = 0,
+    stream_channels: i32 = 0,
+    bandwidth: i32 = 0,
+    mode: i32 = 0,
+    prev_mode: i32 = 0,
+    frame_size: usize = F2_5,
+    prev_redundancy: bool = false,
+    // scratch
+    pcm_silk: [5760]i16 = [0].repeat(5760),     // 60 ms, two channels
+    transition: [480]f32 = [0.0].repeat(480),
+    redundant: [480]f32 = [0.0].repeat(480),
+};
+
+StreamDecoder.new := proc(a: Allocator, channels: usize) -> ?*mut Self {
+    d := a.create(Self).ok orelse return null;
+    c := a.create(celt.Decoder).ok orelse return null;
+    k := a.create(silk.Decoder).ok orelse return null;
+    d* = Self{ .channels = channels, .celt = c, .silk = k, .stream_channels = i32.from(channels) };
+    c.init(i32.from(channels));
+    c.reset();
+    k.init(channels);
+    return d;
+};
+
+smooth_fade := proc(in1: *[]f32, in2: *[]f32, out: *mut []f32, overlap: usize, channels: usize) {
+    for c: in 0..channels {
+        for i: in 0..overlap {
+            w := celt_tables.WINDOW[i] * celt_tables.WINDOW[i];
+            k := i * channels + c;
+            out[k]* = w * in2[k]* + (1.0 - w) * in1[k]*;
+        }
+    }
+};
+
+// opus_decode_frame: one frame of `data` (null: none, concealed) into
+// `pcm`; the samples, or a negative libopus error.
+StreamDecoder.decode_frame := proc(this: *mut Self, data_in: ?*[]u8, pcm: *mut []f32, frame_size_in: usize) -> i32 {
+    ch := this*.channels;
+    frame_size := math.min(frame_size_in, MAX_FRAME);
+    data := data_in;
+    if data? => d: {
+        if d.len <= 1 {
+            data = null;
+            frame_size = math.min(frame_size, this*.frame_size);
+        }
+    }
+    audiosize: usize = 0;
+    mode: i32 = 0;
+    bandwidth: i32 = 0;
+    bytes: *[]u8 = ""&;
+    if data? => d: {
+        bytes = d;
+        audiosize = this*.frame_size;
+        mode = this*.mode;
+        bandwidth = this*.bandwidth;
+    } else {
+        audiosize = frame_size;
+        mode = MODE_CELT if this*.prev_redundancy else this*.prev_mode;
+        if mode == 0 {
+            for i: in 0..audiosize * ch { pcm[i]* = 0.0 }
+            return i32.from(audiosize);
+        }
+        if audiosize > F20 {
+            at: usize = 0;
+            while audiosize > 0 {
+                ret := this.decode_frame(null, pcm[at * ch..], math.min(audiosize, F20));
+                if ret < 0 { return ret }
+                at += usize.from(ret);
+                audiosize -= usize.from(ret);
+            }
+            return i32.from(frame_size);
+        } else if audiosize < F20 {
+            if audiosize > F10 {
+                audiosize = F10;
+            } else if mode != MODE_SILK and audiosize > F5 and audiosize < F10 {
+                audiosize = F5;
+            }
+        }
+    }
+    len := bytes.len;
+    ec := Range.start(bytes);
+    transition := false;
+    if data != null and this*.prev_mode > 0
+            and ((mode == MODE_CELT and this*.prev_mode != MODE_CELT and !this*.prev_redundancy)
+                or (mode != MODE_CELT and this*.prev_mode == MODE_CELT)) {
+        transition = true;
+    }
+    if transition and mode == MODE_CELT {
+        _ = this.decode_frame(null, this*.transition mut&[..], math.min(F5, audiosize));
+    }
+    if audiosize > frame_size { return -1 }
+    frame_size = audiosize;
+    if mode != MODE_CELT {
+        if this*.prev_mode == MODE_CELT { this*.silk.reset() }
+        payload_ms := math.max(10, 1000 * audiosize / 48000);
+        internal_rate: u32 = 16000;
+        if data != null {
+            this*.silk*.internal_channels = usize.from(this*.stream_channels);
+            if mode == MODE_SILK {
+                if bandwidth == BW_NARROW {
+                    internal_rate = 8000;
+                } else if bandwidth == BW_MEDIUM {
+                    internal_rate = 12000;
+                }
+            }
+            this*.silk*.internal_rate = internal_rate;
+        }
+        lost := data == null;
+        decoded: usize = 0;
+        while decoded < frame_size {
+            out := this*.pcm_silk mut&[decoded * ch..];
+            n := this*.silk.decode(payload_ms, lost, decoded == 0, ec mut&, out);
+            if n == 0 {
+                if !lost { return -3 }
+                n = frame_size;
+                for i: in 0..frame_size * ch { out[i]* = 0 }
+            }
+            decoded += n;
+        }
+    }
+    start_band: i32 = 0;
+    redundancy := false;
+    redundancy_bytes: usize = 0;
+    celt_to_silk := false;
+    if mode != MODE_CELT and data != null and ec&.tell() + 17 + (20 if mode == MODE_HYBRID else 0) <= i32.from(8 * len) {
+        redundancy = true;
+        if mode == MODE_HYBRID { redundancy = ec mut&.bit_logp(12) }
+        if redundancy {
+            celt_to_silk = ec mut&.bit_logp(1);
+            if mode == MODE_HYBRID {
+                redundancy_bytes = usize.from(ec mut&.uint(256)) + 2;
+            } else {
+                redundancy_bytes = len - math.min(len, usize.from(u32.bitcast(ec&.tell() + 7) >> 3));
+            }
+            if redundancy_bytes > len or i32.from((len - redundancy_bytes) * 8) < ec&.tell() {
+                len = 0;
+                redundancy_bytes = 0;
+                redundancy = false;
+            } else {
+                len -= redundancy_bytes;
+            }
+            ec.storage -= u32.truncate(redundancy_bytes);
+        }
+    }
+    if mode != MODE_CELT { start_band = 17 }
+    if redundancy { transition = false }
+    if transition and mode != MODE_CELT {
+        _ = this.decode_frame(null, this*.transition mut&[..], math.min(F5, audiosize));
+    }
+    cd := this*.celt;
+    if bandwidth != 0 {
+        end_band: i32 = 21;
+        if bandwidth == BW_NARROW {
+            end_band = 13;
+        } else if bandwidth == BW_MEDIUM or bandwidth == BW_WIDE {
+            end_band = 17;
+        } else if bandwidth == BW_SUPERWIDE {
+            end_band = 19;
+        }
+        cd*.end = end_band;
+    }
+    cd*.stream_channels = this*.stream_channels;
+    redundant_rng: u32 = 0;
+    if redundancy and celt_to_silk {
+        cd*.start = 0;
+        red := Range.start(bytes[len..len + redundancy_bytes]);
+        _ = cd.decode(red mut&, i32.from(redundancy_bytes), F5, this*.redundant mut&[..]);
+        redundant_rng = cd*.rng;
+    }
+    cd*.start = start_band;
+    celt_ret: i32 = 0;
+    if mode != MODE_SILK {
+        celt_frame_size := math.min(F20, frame_size);
+        if mode != this*.prev_mode and this*.prev_mode > 0 and !this*.prev_redundancy { cd.reset() }
+        celt_ret = cd.decode(ec mut&, i32.from(len) if data != null else 0, celt_frame_size, pcm);
+    } else {
+        for i: in 0..frame_size * ch { pcm[i]* = 0.0 }
+        if this*.prev_mode == MODE_HYBRID and !(redundancy and celt_to_silk and this*.prev_redundancy) {
+            cd*.start = 0;
+            silence: [2]u8 = [0xff, 0xff];
+            sil := Range.start(silence&[..]);
+            _ = cd.decode(sil mut&, 2, F2_5, pcm);
+        }
+    }
+    if mode != MODE_CELT {
+        for i: in 0..frame_size * ch {
+            pcm[i]* = pcm[i]* + (1.0 / 32768.0) * f32.from(this*.pcm_silk[i]);
+        }
+    }
+    if redundancy and !celt_to_silk {
+        cd.reset();
+        cd*.start = 0;
+        red := Range.start(bytes[len..len + redundancy_bytes]);
+        _ = cd.decode(red mut&, i32.from(redundancy_bytes), F5, this*.redundant mut&[..]);
+        redundant_rng = cd*.rng;
+        at := ch * (frame_size - F2_5);
+        smooth_fade(pcm[at..], this*.redundant&[ch * F2_5..], pcm[at..], F2_5, ch);
+    }
+    if redundancy and celt_to_silk and (this*.prev_mode != MODE_SILK or this*.prev_redundancy) {
+        for i: in 0..F2_5 * ch { pcm[i]* = this*.redundant[i] }
+        smooth_fade(this*.redundant&[ch * F2_5..], pcm[ch * F2_5..], pcm[ch * F2_5..], F2_5, ch);
+    }
+    if transition {
+        if audiosize >= F5 {
+            for i: in 0..ch * F2_5 { pcm[i]* = this*.transition[i] }
+            smooth_fade(this*.transition&[ch * F2_5..], pcm[ch * F2_5..], pcm[ch * F2_5..], F2_5, ch);
+        } else {
+            smooth_fade(this*.transition&[..], pcm, pcm, F2_5, ch);
+        }
+    }
+    if this*.decode_gain != 0 {
+        gain := f32.from(math.exp(0.6931471805599453094 * f64.from(6.48814081e-4 * f32.from(this*.decode_gain))));
+        for i: in 0..frame_size * ch { pcm[i]* = pcm[i]* * gain }
+    }
+    _ = redundant_rng;
+    this*.prev_mode = mode;
+    this*.prev_redundancy = redundancy and !celt_to_silk;
+    if celt_ret < 0 { return celt_ret }
+    return i32.from(audiosize);
+};
+
+// opus_decode_native without FEC: one packet (`self_delimited` inside a
+// multistream packet) into `pcm`; the samples and, in `used`, the bytes.
+StreamDecoder.decode_packet := proc(this: *mut Self, data: *[]u8, self_delimited: bool, pcm: *mut []f32, frame_size: usize,
+        used: *mut usize) -> i32 {
+    if data.len == 0 {
+        at: usize = 0;
+        while at < frame_size {
+            ret := this.decode_frame(null, pcm[at * this*.channels..], frame_size - at);
+            if ret < 0 { return ret }
+            at += usize.from(ret);
+        }
+        return i32.from(at);
+    }
+    frames := Frames{};
+    if !parse_packet(data, self_delimited, frames mut&) { return -4 }
+    toc := frames.toc;
+    packet_frame_size := toc_samples(toc);
+    if frames.count * packet_frame_size > frame_size { return -2 }
+    this*.mode = toc_mode(toc);
+    this*.bandwidth = toc_bandwidth(toc);
+    this*.frame_size = packet_frame_size;
+    this*.stream_channels = 2 if toc & 0x4 != 0 else 1;
+    used* = frames.packet_len;
+    at := frames.offset;
+    samples: usize = 0;
+    for i: in 0..frames.count {
+        size := frames.sizes[i];
+        ret := this.decode_frame(data[at..at + size], pcm[samples * this*.channels..], frame_size - samples);
+        if ret < 0 { return ret }
+        at += size;
+        samples += usize.from(ret);
+    }
+    return i32.from(samples);
+};
+
+// ---------------------------------------------------------------- Ogg Opus (RFC 7845)
+
+Head := struct {
+    channels: usize,
+    pre_skip: usize,
+    gain: i32,
+    streams: usize,
+    coupled: usize,
+    mapping: [255]u8,
+};
+
+looks_like := proc(bytes: *[]u8) -> bool {
+    return bytes.len >= 36 and bytes.starts_with("OggS"&) and bytes[28..36].eq("OpusHead"&);
+};
+
+read_head := proc(p: *[]u8) -> Result(SoundError, Head) {
+    if p.len < 19 or !p[0..8].eq("OpusHead"&) {
+        return .{ .corrupt = "an Ogg Opus stream without its OpusHead header"& };
+    }
+    if p[8]* >= 16 {
+        return .{ .unsupported = "an Ogg Opus header of a later version"& };
+    }
+    h := Head{ .channels = usize.from(p[9]*), .pre_skip = usize.from(p[10]*) | usize.from(p[11]*) << 8,
+        .gain = i32.from(i16.bitcast(u16.from(p[16]*) | u16.from(p[17]*) << 8)),
+        .streams = 1, .coupled = 0, .mapping = [0].repeat(255) };
+    family := p[18]*;
+    if h.channels == 0 {
+        return .{ .corrupt = "an Ogg Opus header with no channels"& };
+    }
+    if family == 0 {
+        if h.channels > 2 {
+            return .{ .corrupt = "an Ogg Opus header of more than 2 channels without a channel mapping"& };
+        }
+        h.coupled = h.channels - 1;
+        h.mapping[0] = 0;
+        h.mapping[1] = 1;
+        return h;
+    }
+    if family == 3 {
+        return .{ .unsupported = "Opus ambisonics with a demixing matrix (channel mapping family 3)"& };
+    }
+    if family == 1 and h.channels > 8 {
+        return .{ .corrupt = "an Ogg Opus header of more than 8 channels in mapping family 1"& };
+    }
+    if p.len < 21 + h.channels {
+        return .{ .corrupt = "an Ogg Opus header that ends in its channel mapping"& };
+    }
+    h.streams = usize.from(p[19]*);
+    h.coupled = usize.from(p[20]*);
+    if h.streams == 0 or h.coupled > h.streams or h.streams + h.coupled > 255 {
+        return .{ .corrupt = "an Ogg Opus header with impossible stream counts"& };
+    }
+    for c: in 0..h.channels {
+        m := p[21 + c]*;
+        if m != 255 and usize.from(m) >= h.streams + h.coupled {
+            return .{ .corrupt = "an Ogg Opus channel mapped to no stream"& };
+        }
+        h.mapping[c] = m;
+    }
+    return h;
+};
+
+Streams := struct {
+    head: Head,
+    decoders: *mut []*mut StreamDecoder,
+    buf: *mut []f32,                    // one stream's samples
+};
+
+// opus_multistream_decode_native: one packet into `pcm` (all channels).
+Streams.decode := proc(this: *mut Self, packet: *[]u8, pcm: *mut []f32) -> i32 {
+    h := this*.head&;
+    data := packet;
+    if data.len < 2 * h*.streams - 1 { return -4 }
+    frame_size := MAX_FRAME;
+    for s: in 0..h*.streams {
+        used: usize = 0;
+        d := this*.decoders[s]*;
+        ret := d.decode_packet(data, s != h*.streams - 1, this*.buf, frame_size, used mut&);
+        if ret <= 0 { return ret if ret < 0 else -4 }
+        if s != h*.streams - 1 {
+            if used > data.len { return -4 }
+            data = data[used..];
+        }
+        if s == 0 {
+            frame_size = usize.from(ret);
+        } else if usize.from(ret) != frame_size {
+            return -4;
+        }
+        sc := d*.channels;
+        for c: in 0..h*.channels {
+            m := usize.from(h*.mapping[c]);
+            which := sc;                // none
+            if m < 2 * h*.coupled {
+                if m / 2 == s { which = m & 1 }
+            } else if m != 255 and m - h*.coupled == s {
+                which = 0;
+            }
+            if which < sc {
+                for i: in 0..frame_size { pcm[i * h*.channels + c]* = this*.buf[i * sc + which]* }
+            }
+        }
+    }
+    for c: in 0..h*.channels {
+        if h*.mapping[c] == 255 {
+            for i: in 0..frame_size { pcm[i * h*.channels + c]* = 0.0 }
+        }
+    }
+    return i32.from(frame_size);
+};
+
+// The whole stream.
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    arena := std.heap.ArenaAllocator.new(a);
+    defer arena mut&.drop();
+    s := arena mut&.allocator();
+    stream := try ogg.packets(s, bytes);
+    if stream.packets.len < 2 {
+        return .truncated;
+    }
+    head := try read_head(stream.packets[0]*);
+    ch := head.channels;
+    st := Streams{ .head = head, .decoders = s.alloc(*mut StreamDecoder, head.streams).ok orelse return .out_of_memory,
+        .buf = s.alloc(f32, MAX_FRAME * 2).ok orelse return .out_of_memory };
+    for k: in 0..head.streams {
+        d := StreamDecoder.new(s, 2 if k < head.coupled else 1)? orelse return .out_of_memory;
+        d*.decode_gain = head.gain;
+        st.decoders[k]* = d;
+    }
+    // the stream's length, if its last page says it
+    want := usize.max;
+    if stream.last_granule >= 0 {
+        g := u64.bitcast(stream.last_granule);
+        if g > types.MAX_SAMPLES / u64.from(ch) { return .too_large }
+        want = usize.from(g) - math.min(usize.from(g), head.pre_skip);
+    }
+    pcm := s.alloc(f32, MAX_FRAME * ch).ok orelse return .out_of_memory;
+    out: std.List(f32) = .{ };
+    if want != usize.max {
+        out mut&.reserve(a, want * ch).ok orelse return .out_of_memory;
+    }
+    skip := head.pre_skip;
+    done: usize = 0;
+    for packet: in stream.packets[2..] {
+        n := st mut&.decode(packet*, pcm);
+        if n < 0 {
+            continue;                   // as libopus's players do: a broken packet is dropped
+        }
+        from: usize = 0;
+        un := usize.from(n);
+        if skip > 0 {
+            from = math.min(skip, un);
+            skip -= from;
+        }
+        cnt := math.min(un - from, want - done);
+        if u64.from(done + cnt) > types.MAX_SAMPLES / u64.from(ch) {
+            out mut&.drop(a);
+            return .too_large;
+        }
+        switch out mut&.extend(a, pcm[from * ch..(from + cnt) * ch]) {
+            .ok do { }
+            .err do {
+                out mut&.drop(a);
+                return .out_of_memory;
+            }
+        }
+        done += cnt;
+        if done >= want { break }
+    }
+    switch out mut&.to_owned_slice(a) {
+        .ok => samples: do { return Sound{ .rate = 48000, .channels = u32.truncate(ch), .samples = samples } }
+        .err do {
+            out mut&.drop(a);
+            return .out_of_memory;
+        }
+    }
+};

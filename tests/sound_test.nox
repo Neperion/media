@@ -1,8 +1,9 @@
 // media.sound: WAV and FLAC files made by ffmpeg (tests/sounds/), against
 // the samples Python's wave module reads from the WAVs (the .f32 files);
 // Ogg Vorbis files against what libvorbis decodes from them, MP3 and MP2
-// files (tests/make_mpeg_audio.py) against what ffmpeg decodes from them
-// (the .s16 files); a WAV written and read back.
+// files (tests/make_mpeg_audio.py) against what ffmpeg decodes from them,
+// Ogg Opus files (tests/make_opus.py) against what libopus decodes from
+// them (the .s16 files); a WAV written and read back.
 std := import("std.nox");
 using std.prelude;
 sound := import("../sound.nox");
@@ -85,6 +86,17 @@ main := proc() -> i32 {
         stem := name[0..name.len - 4];
         expect := f"{stem#s}.s16".allocate(a).ok orelse return 1;
         if !check(a, name, shorts(a, expect), 2.0 / 32767.0) { failed += 1 }
+    }
+    // Opus against libopus 1.5.2: the same samples, so within the 16-bit
+    // rounding of the references (CELT, SILK and hybrid; 2.5 to 60 ms
+    // frames; mono, stereo, 5.1; lost packets concealed; an output gain;
+    // modes switching every two packets)
+    for name: in ["opus_celt_st"&, "opus_celt_mono_2_5ms"&, "opus_celt_60ms"&, "opus_silk_nb"&, "opus_silk_mb_40ms"&,
+            "opus_silk_wb_st"&, "opus_hybrid_st"&, "opus_switch"&, "opus_surround51"&, "opus_lost"&, "opus_lost_celt"&,
+            "opus_gain"&] {
+        file := f"tests/sounds/{name*}.opus".allocate(a).ok orelse return 1;
+        expect := f"tests/sounds/{name*}.s16".allocate(a).ok orelse return 1;
+        if !check(a, file, shorts(a, expect), 0.5001 / 32767.0) { failed += 1 }
     }
     // an MP3 between an ID3v2 tag and an ID3v1 tag
     mp3_plain := read(a, "tests/sounds/mp3_joint128.mp3"&);
