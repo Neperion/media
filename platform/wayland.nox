@@ -32,6 +32,7 @@ p := import("wayland/protocol.nox");
 export {
     Window,
     available,
+    Argument,               // (for tests/wayland_test.nox, which feeds handlers events)
 }
 
 Event := types.Event;
@@ -120,8 +121,11 @@ KIND_PRIMARY_DEVICE: u8 = 21;
 KIND_PRIMARY_OFFER: u8 = 22;
 KIND_PRIMARY_SOURCE: u8 = 23;
 KIND_POPUP: u8 = 24;
+KIND_TOUCH: u8 = 25;
+KIND_TABLET_SEAT: u8 = 26;
+KIND_TABLET_TOOL: u8 = 27;
 
-static kinds: [25]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
+static kinds: [28]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
 static linked: bool = false;
 
 // Whether a Wayland compositor is there to talk to (WAYLAND_DISPLAY, or
@@ -131,6 +135,36 @@ available := proc() -> bool {
 };
 
 // ---- the window's state (on the heap: the compositor's objects point at it)
+
+// A finger on the touch screen, from its down to its up.
+Finger := struct {
+    id: i32 = 0,
+    used: bool = false,
+    at: [2]f32 = [0.0, 0.0],                // pixels
+};
+
+MAX_FINGERS := 10;
+MAX_TOOLS := 4;
+
+// A tablet's tool (a pen, its eraser end, an airbrush...): what its
+// events said since the last frame.
+Tool := struct {
+    proxy: ?*mut Proxy = null,
+    shape: ?*mut Proxy = null,              // its cursor-shape device
+    kind: u32 = 0x140,                      // tablet-v2's tool type (0x141: an eraser)
+    id: u32 = 0,                            // its hardware serial's low half
+    near: bool = false,                     // over the window
+    touching: bool = false,
+    at: [2]f32 = [0.0, 0.0],                // pixels
+    pressure: f32 = 0.0,
+    tilt: [2]f32 = [0.0, 0.0],
+    twist: f32 = 0.0,
+    buttons: u8 = 0,
+    // this frame's: bits 1 near, 2 away, 4 down, 8 up, 16 moved, 32 a button
+    pending: u8 = 0,
+    pressed: u8 = 0,                        // the barrel buttons pressed this frame (bits), released: below
+    released: u8 = 0,
+};
 
 Output := struct {
     proxy: ?*mut Proxy = null,
@@ -212,6 +246,7 @@ State := struct {
     subcompositor: ?*mut Proxy = null,
     alpha_manager: ?*mut Proxy = null,
     dialog_manager: ?*mut Proxy = null,     // xdg-dialog-v1 (modal dialogs)
+    tablet_manager: ?*mut Proxy = null,
     // the window
     surface: ?*mut Proxy = null,
     xdg_surface: ?*mut Proxy = null,
@@ -223,6 +258,11 @@ State := struct {
     // input
     keyboard: ?*mut Proxy = null,
     pointer: ?*mut Proxy = null,
+    touch: ?*mut Proxy = null,
+    fingers: [MAX_FINGERS]Finger = [Finger{ }].repeat(MAX_FINGERS),
+    touch_mouse: ?i32 = null,               // the finger acting as the mouse
+    tablet_seat: ?*mut Proxy = null,
+    tools: [MAX_TOOLS]Tool = [Tool{ }].repeat(MAX_TOOLS),
     shape_device: ?*mut Proxy = null,
     relative: ?*mut Proxy = null,
     locked: ?*mut Proxy = null,
@@ -575,6 +615,16 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
         9 do { if opcode == p.WL_SEAT_CAPABILITIES_EVENT { state.on_seat(args[0]*.u) } }
         10 do { state.route_pointer(opcode, args) }
         11 do { state.route_keyboard(opcode, args) }
+        25 do { state.on_touch(opcode, args) }
+        26 do {
+            // a tablet, a tool or a pad came: the tools' events are taken
+            if opcode == p.ZWP_TABLET_SEAT_V2_TOOL_ADDED_EVENT {
+                if args[0]*.o? => tool: { state.add_tool(tool) }
+            } else if args[0]*.o? => other: {
+                listen(state, other, KIND_IGNORED);
+            }
+        }
+        27 do { state.on_tool(proxy, opcode, args) }
         12 do {
             for b: in state*.buffers mut& {
                 if b*.proxy == proxy { b*.busy = false }
@@ -698,6 +748,8 @@ State.on_registry := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
         this*.icon_manager = bind(this, registry, name, p.xdg_toplevel_icon_manager_v1&, 1, KIND_IGNORED);
     } else if what.eq("xdg_wm_dialog_v1"&) {
         this*.dialog_manager = bind(this, registry, name, p.xdg_wm_dialog_v1&, 1, KIND_IGNORED);
+    } else if what.eq("zwp_tablet_manager_v2"&) {
+        this*.tablet_manager = bind(this, registry, name, p.zwp_tablet_manager_v2&, 1, KIND_IGNORED);
     } else if what.eq("zxdg_output_manager_v1"&) {
         this*.output_manager = bind(this, registry, name, p.zxdg_output_manager_v1&, at_most(offered, 3), KIND_IGNORED);
         for o: in this*.outputs mut& { this.describe_output(o) }
@@ -880,6 +932,16 @@ State.on_seat := proc(this: *mut Self, caps: u32) {
     }
     if caps & 2 != 0 and this*.keyboard == null {
         this*.keyboard = make(this, seat, p.WL_SEAT_GET_KEYBOARD, p.wl_keyboard&, KIND_KEYBOARD);
+    }
+    if caps & 4 != 0 and this*.touch == null {
+        this*.touch = make(this, seat, p.WL_SEAT_GET_TOUCH, p.wl_touch&, KIND_TOUCH);
+    }
+    if this*.tablet_manager? => manager: {
+        if this*.tablet_seat == null {
+            made := wl_proxy_marshal_flags(manager, p.ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT, p.zwp_tablet_seat_v2&, version_of(manager), 0, usize.from(0), seat);
+            if made? => t: { listen(this, t, KIND_TABLET_SEAT) }
+            this*.tablet_seat = made;
+        }
     }
     if this*.data_manager? => manager: {
         if this*.data_device == null {
@@ -1165,6 +1227,189 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             this*.wheel_discrete = true;
         }
         else { }
+    }
+};
+
+// ---- touch screens and tablets
+
+// A finger's events; the first finger down is also the mouse (its left
+// button held) until it lifts.
+State.on_touch := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    k := this*.scale;
+    switch opcode {
+        0 do {                          // down: serial, time, surface, id, x, y
+            this*.serial = args[0]*.u;
+            if args[2]*.o != this*.surface { return }
+            id := args[3]*.i;
+            at := [unfixed(args[4]*.i) * k, unfixed(args[5]*.i) * k];
+            for f: in this*.fingers mut& {
+                if !f*.used {
+                    f* = .{ .id = id, .used = true, .at = at };
+                    break;
+                }
+            }
+            this.push(.{ .finger = .{ .id = u32.bitcast(id), .phase = .down, .x = at[0], .y = at[1] } });
+            if this*.touch_mouse == null {
+                this*.touch_mouse = id;
+                this*.position = at;
+                this.push(.{ .motion = .{ .x = at[0], .y = at[1], .dx = 0.0, .dy = 0.0, .source = .finger } });
+                this.push(.{ .button = .{ .button = .left, .down = true, .x = at[0], .y = at[1], .source = .finger } });
+            }
+        }
+        1 do {                          // up: serial, time, id
+            this.lift(args[2]*.i, .up);
+        }
+        2 do {                          // motion: time, id, x, y
+            id := args[1]*.i;
+            at := [unfixed(args[2]*.i) * k, unfixed(args[3]*.i) * k];
+            for f: in this*.fingers mut& {
+                if f*.used and f*.id == id {
+                    f*.at = at;
+                    this.push(.{ .finger = .{ .id = u32.bitcast(id), .phase = .moved, .x = at[0], .y = at[1] } });
+                    if this*.touch_mouse == id {
+                        dx := at[0] - this*.position[0];
+                        dy := at[1] - this*.position[1];
+                        this*.position = at;
+                        this.push(.{ .motion = .{ .x = at[0], .y = at[1], .dx = dx, .dy = dy, .source = .finger } });
+                    }
+                }
+            }
+        }
+        4 do {                          // cancel: the compositor took every finger (a gesture)
+            for f: in this*.fingers& {
+                if f*.used { this.lift(f*.id, .cancelled) }
+            }
+        }
+        else { }
+    }
+};
+
+// A finger's end (lifted, or the touch taken from us).
+State.lift := proc(this: *mut Self, id: i32, phase: types.FingerPhase) {
+    for f: in this*.fingers mut& {
+        if f*.used and f*.id == id {
+            f*.used = false;
+            this.push(.{ .finger = .{ .id = u32.bitcast(id), .phase = phase, .x = f*.at[0], .y = f*.at[1], .pressure = 0.0 } });
+            if this*.touch_mouse == id {
+                this*.touch_mouse = null;
+                this.push(.{ .button = .{ .button = .left, .down = false, .x = f*.at[0], .y = f*.at[1], .source = .finger } });
+            }
+        }
+    }
+};
+
+State.add_tool := proc(this: *mut Self, proxy: *mut Proxy) {
+    listen(this, proxy, KIND_TABLET_TOOL);
+    for t: in this*.tools mut& {
+        if t*.proxy == null {
+            t* = .{ .proxy = proxy };
+            if this*.shape_manager? => m: {
+                t*.shape = wl_proxy_marshal_flags(m, p.WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2, p.wp_cursor_shape_device_v1&, version_of(m), 0, usize.from(0), proxy);
+            }
+            return;
+        }
+    }
+};
+
+State.tool_of := proc(this: *mut Self, proxy: *mut Proxy) -> ?*mut Tool {
+    for t: in this*.tools mut& {
+        if t*.proxy == proxy { return t }
+    }
+    return null;
+};
+
+// A tablet tool's events gather until its frame, which tells them.
+State.on_tool := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
+    t := this.tool_of(proxy)? orelse return;
+    k := this*.scale;
+    switch opcode {
+        0 do { t*.kind = args[0]*.u }                   // type
+        1 do { t*.id = args[1]*.u }                     // hardware serial: high, low
+        5 do {                                          // removed
+            if t*.shape? => d: { _ = wl_proxy_marshal_flags(d, p.WP_CURSOR_SHAPE_DEVICE_V1_DESTROY, null, version_of(d), DESTROY) }
+            _ = wl_proxy_marshal_flags(proxy, p.ZWP_TABLET_TOOL_V2_DESTROY, null, version_of(proxy), DESTROY);
+            t* = .{ };
+        }
+        6 do {                                          // proximity in: serial, tablet, surface
+            if args[2]*.o != this*.surface { return }
+            t*.near = true;
+            t*.pending |= 1;
+            if t*.shape? => d: { _ = wl_proxy_marshal_flags(d, p.WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, null, version_of(d), 0, args[0]*.u, SHAPES[0]) }
+        }
+        7 do { if t*.near { t*.pending |= 2 } }         // proximity out
+        8 do { t*.touching = true; t*.pending |= 4 }     // down
+        9 do { t*.touching = false; t*.pending |= 8 }    // up
+        10 do {                                         // motion: x, y
+            t*.at = [unfixed(args[0]*.i) * k, unfixed(args[1]*.i) * k];
+            t*.pending |= 16;
+        }
+        11 do { t*.pressure = f32.from(args[0]*.u) / 65535.0; t*.pending |= 16 }
+        13 do { t*.tilt = [unfixed(args[0]*.i), unfixed(args[1]*.i)]; t*.pending |= 16 }
+        14 do { t*.twist = unfixed(args[0]*.i); t*.pending |= 16 }
+        17 do {                                         // button: serial, button, state
+            bit: u8 = 0;
+            switch args[1]*.u {
+                0x14b do { bit = 1 }                    // BTN_STYLUS
+                0x14c do { bit = 2 }                    // BTN_STYLUS2
+                else { return }
+            }
+            if args[2]*.u != 0 {
+                t*.buttons |= bit;
+                t*.pressed |= bit;
+            } else {
+                t*.buttons &= ~bit;
+                t*.released |= bit;
+            }
+            t*.pending |= 32;
+        }
+        18 do { this.tool_frame(t) }
+        else { }
+    }
+};
+
+// A tool's frame: its events in the order they happen (near, a button,
+// the tip, moves, away), and the mouse it acts as.
+State.tool_frame := proc(this: *mut Self, t: *mut Tool) {
+    bits := t*.pending;
+    t*.pending = 0;
+    if !t*.near { return }
+    pen := types.PenEvent{ .phase = .moved, .x = t*.at[0], .y = t*.at[1], .pressure = t*.pressure, .tilt = t*.tilt, .twist = t*.twist,
+        .eraser = t*.kind == 0x141, .buttons = t*.buttons, .id = t*.id };
+    x := t*.at[0];
+    y := t*.at[1];
+    if bits & 1 != 0 { pen.phase = .near; this.push(.{ .pen = pen }) }
+    if bits & 32 != 0 {
+        pen.phase = .button;
+        this.push(.{ .pen = pen });
+        // the first barrel button: the right one
+        if t*.pressed & 1 != 0 { this.push(.{ .button = .{ .button = .right, .down = true, .x = x, .y = y, .source = .pen } }) }
+        if t*.released & 1 != 0 { this.push(.{ .button = .{ .button = .right, .down = false, .x = x, .y = y, .source = .pen } }) }
+        t*.pressed = 0;
+        t*.released = 0;
+    }
+    if bits & 16 != 0 {
+        pen.phase = .moved;
+        this.push(.{ .pen = pen });
+        dx := x - this*.position[0];
+        dy := y - this*.position[1];
+        this*.position = [x, y];
+        this.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy, .source = .pen } });
+    }
+    if bits & 4 != 0 {
+        pen.phase = .down;
+        this.push(.{ .pen = pen });
+        this.push(.{ .button = .{ .button = .left, .down = true, .x = x, .y = y, .source = .pen } });
+    }
+    if bits & 8 != 0 {
+        pen.phase = .up;
+        pen.pressure = 0.0;
+        this.push(.{ .pen = pen });
+        this.push(.{ .button = .{ .button = .left, .down = false, .x = x, .y = y, .source = .pen } });
+    }
+    if bits & 2 != 0 {
+        t*.near = false;
+        pen.phase = .away;
+        this.push(.{ .pen = pen });
     }
 };
 

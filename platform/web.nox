@@ -403,7 +403,7 @@ Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32)
 
 Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     n: usize = 0;
-    record: [6]f64 = [0.0].repeat(6);
+    record: [10]f64 = [0.0].repeat(10);
     this*.captured = media_window_captured(this*.id);     // Escape or a loss of focus ends it
     while n < events.len and media_next_event(this*.id, record mut&[0..].ptr) {
         if decode(record&)? => e: {
@@ -770,8 +770,8 @@ Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     return this.poll(events);
 };
 
-// An event as media.js writes it: its kind, then up to five numbers.
-decode := proc(r: *[6]f64) -> ?Event {
+// An event as media.js writes it: its kind, then up to nine numbers.
+decode := proc(r: *[10]f64) -> ?Event {
     switch u32.from(r*[0]) {
         1 do { return .quit }
         2 do {
@@ -787,8 +787,8 @@ decode := proc(r: *[6]f64) -> ?Event {
             return Event{ .key = .{ .key = Key.from(u16.from(r*[1])), .down = r*[2] != 0.0, .repeat = r*[3] != 0.0, .mods = mods } };
         }
         3 do { return Event{ .text = u32.from(r*[1]) } }
-        4 do { return Event{ .motion = .{ .x = f32.from(r*[1]), .y = f32.from(r*[2]), .dx = f32.from(r*[3]), .dy = f32.from(r*[4]) } } }
-        5 do { return Event{ .button = .{ .button = types.Button.from(u8.from(r*[1])), .down = r*[2] != 0.0, .x = f32.from(r*[3]), .y = f32.from(r*[4]), .clicks = u8.from(std.math.clamp(r*[5], 1.0, 255.0)) } } }
+        4 do { return Event{ .motion = .{ .x = f32.from(r*[1]), .y = f32.from(r*[2]), .dx = f32.from(r*[3]), .dy = f32.from(r*[4]), .source = source_of(r*[5]) } } }
+        5 do { return Event{ .button = .{ .button = types.Button.from(u8.from(r*[1])), .down = r*[2] != 0.0, .x = f32.from(r*[3]), .y = f32.from(r*[4]), .clicks = u8.from(std.math.clamp(r*[5], 1.0, 255.0)), .source = source_of(r*[6]) } } }
         6 do { return Event{ .wheel = .{ .dx = f32.from(r*[1]), .dy = f32.from(r*[2]) } } }
         7 do { return Event{ .resized = [u32.from(r*[1]), u32.from(r*[2])] } }
         8 do { return Event{ .focus = r*[1] != 0.0 } }
@@ -808,8 +808,28 @@ decode := proc(r: *[6]f64) -> ?Event {
         23 do { return .dismissed }
         26 do { return .woken }
         22 do { return Event{ .notification = .{ .id = u32.from(r*[1]), .action = .clicked if r*[2] == 0.0 else .closed } } }
+        24 do {
+            phases: [4]types.FingerPhase = [.down, .moved, .up, .cancelled];
+            return Event{ .finger = .{ .id = u32.from(r*[1]), .phase = phases[usize.from(std.math.clamp(r*[2], 0.0, 3.0))], .x = f32.from(r*[3]), .y = f32.from(r*[4]), .pressure = f32.from(r*[5]) } };
+        }
+        25 do {
+            phases: [6]types.PenPhase = [.near, .away, .down, .up, .moved, .button];
+            flags := u8.from(std.math.clamp(r*[8], 0.0, 7.0));
+            return Event{ .pen = .{
+                .phase = phases[usize.from(std.math.clamp(r*[1], 0.0, 5.0))],
+                .x = f32.from(r*[2]), .y = f32.from(r*[3]), .pressure = f32.from(r*[4]),
+                .tilt = [f32.from(r*[5]), f32.from(r*[6])], .twist = f32.from(r*[7]),
+                .eraser = flags & 1 != 0, .buttons = flags >> 1, .id = u32.from(std.math.max(r*[9], 0.0)),
+            } };
+        }
         else { return null }
     }
+};
+
+source_of := proc(v: f64) -> types.PointerSource {
+    if v == 1.0 { return .finger }
+    if v == 2.0 { return .pen }
+    return .mouse;
 };
 
 // ---- the frame loop: the page calls media_frame at each animation frame

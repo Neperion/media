@@ -60,6 +60,7 @@ jobs:
           nox run tests/wake_test.nox
           nox run tests/kms_test.nox
           nox run tests/mackeys_test.nox
+          nox run tests/xi2_test.nox
       - name: Cameras (a pretend /dev/video0)
         working-directory: media
         run: |
@@ -70,6 +71,7 @@ jobs:
         run: |
           cc -shared -fPIC -O2 tests/fake_drm.c -o /tmp/fake_drm.so -ldl
           FAKE_DRM_DUMP=/tmp/drm.txt MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- live
+          FAKE_DRM_TOUCH=1 MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- touch
       - name: Wayland (a headless Weston)
         working-directory: media
         run: |

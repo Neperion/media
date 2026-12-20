@@ -33,6 +33,7 @@ Rect := objc.Rect;
 Event := types.Event;
 Key := types.Key;
 Mods := types.Mods;
+PenEvent := types.PenEvent;
 MediaError := types.MediaError;
 WindowOptions := types.WindowOptions;
 WindowHandle := types.WindowHandle;
@@ -206,6 +207,11 @@ Shared := struct {
     hidden: bool = false,                   // the cursor hidden ([NSCursor hide] once)
     captured: bool = false,
     last: [2]f32 = [0.0, 0.0],              // the pointer, in pixels
+    // a pen (tablet events: proximity, and mouse events of the tablet-point subtype)
+    pen_near: bool = false,
+    pen_eraser: bool = false,
+    pen_id: u32 = 0,
+    pen_buttons: u8 = 0,
     flags: usize = 0,                       // the modifier keys as last seen
     drag_areas: types.DragAreas = .{ },
     file_list: types.FileList = .{ },
@@ -1572,9 +1578,70 @@ take := proc(e: Obj) -> bool {
         2, 4, 26 do { _ = press(w, e, false) }
         5, 6, 7, 27 do { motion(w, e) }
         22 do { wheel(w, e) }
+        TABLET_POINT do { pen_moved(w, e) }
+        TABLET_PROXIMITY do { proximity(w, e) }
         else { }
     }
     return true;
+};
+
+TABLET_POINT: usize = 23;                   // NSEventTypeTabletPoint
+TABLET_PROXIMITY: usize = 24;               // NSEventTypeTabletProximity
+SUBTYPE_TABLET_POINT: isize = 1;            // NSEventSubtypeTabletPoint: a mouse event from a pen
+SUBTYPE_TABLET_PROXIMITY: isize = 2;
+ERASER: usize = 3;                          // NSPointingDeviceTypeEraser
+
+// Whether a mouse event came from a pen.
+from_pen := proc(e: Obj) -> bool {
+    return (objc.get_i(e, "subtype\x00"&) & 0xffff) == SUBTYPE_TABLET_POINT;
+};
+
+// A pen came near or went away (the event, or a mouse event saying it).
+proximity := proc(s: *mut Shared, e: Obj) {
+    near := get_bool(e, "isEnteringProximity\x00"&);
+    s*.pen_eraser = get_u(e, "pointingDeviceType\x00"&) == ERASER;
+    s*.pen_id = u32.truncate(get_u(e, "deviceID\x00"&));
+    if near == s*.pen_near { return }
+    s*.pen_near = near;
+    if !near { s*.pen_buttons = 0 }
+    at := s*.last;
+    s.push(.{ .pen = .{ .phase = .near if near else .away, .x = at[0], .y = at[1], .eraser = s*.pen_eraser, .id = s*.pen_id } });
+};
+
+// The pen's state in a tablet point (or a pen's mouse event): `.moved`,
+// and `.down` / `.up` / `.button` when the tip or a barrel button changed.
+pen_moved := proc(s: *mut Shared, e: Obj) {
+    at := s*.last;
+    if !s*.captured { at = to_pixels(s, objc.get_point(e, "locationInWindow\x00"&)) }
+    if !s*.pen_near {
+        s*.pen_near = true;
+        s.push(.{ .pen = .{ .phase = .near, .x = at[0], .y = at[1], .eraser = s*.pen_eraser, .id = s*.pen_id } });
+    }
+    mask := get_u(e, "buttonMask\x00"&);       // pen tip 1, lower side 2, upper side 4
+    tilt := objc.get_point(e, "tilt\x00"&);     // -1 to 1, +y toward the user
+    pen := PenEvent{
+        .phase = .moved,
+        .x = at[0],
+        .y = at[1],
+        .pressure = std.math.clamp(objc.get_f(e, "pressure\x00"&), 0.0, 1.0),
+        .tilt = [f32.from(tilt.x) * 90.0, f32.from(tilt.y) * 90.0],
+        .twist = objc.get_f(e, "rotation\x00"&),
+        .eraser = s*.pen_eraser,
+        .buttons = u8.truncate((mask >> 1) & 3),
+        .id = s*.pen_id,
+    };
+    tip := mask & 1 != 0;
+    was_tip := s*.pen_buttons & 0x80 != 0;
+    if tip != was_tip {
+        pen.phase = .down if tip else .up;
+        s.push(.{ .pen = pen });
+    } else if pen.buttons != s*.pen_buttons & 3 {
+        pen.phase = .button;
+        s.push(.{ .pen = pen });
+    }
+    s*.pen_buttons = pen.buttons | (0x80 if tip else 0);
+    pen.phase = .moved;
+    s.push(.{ .pen = pen });
 };
 
 mods_of := proc(flags: usize) -> Mods {
@@ -1672,8 +1739,10 @@ press := proc(s: *mut Shared, e: Obj, down: bool) -> bool {
         return true;                            // the title bar or the frame
     }
     clicks := u8.from(std.math.clamp(objc.get_i(e, "clickCount\x00"&), 1, 255));
+    pen := from_pen(e);
+    if pen { pen_moved(s, e) }
     if number < BUTTONS.len {
-        s.push(.{ .button = .{ .button = BUTTONS[number], .down = down, .x = at[0], .y = at[1], .clicks = clicks if down else 1 } });
+        s.push(.{ .button = .{ .button = BUTTONS[number], .down = down, .x = at[0], .y = at[1], .clicks = clicks if down else 1, .source = .pen if pen else .mouse } });
     }
     if down and number == 0 and !s*.captured {
         if s*.drag_areas&.at(at[0], at[1])? => edges: {
@@ -1697,7 +1766,13 @@ motion := proc(s: *mut Shared, e: Obj) {
     at := s*.last;
     if !s*.captured { at = to_pixels(s, objc.get_point(e, "locationInWindow\x00"&)) }
     s*.last = at;
-    s.push(.{ .motion = .{ .x = at[0], .y = at[1], .dx = dx, .dy = dy } });
+    pen := false;
+    switch objc.get_i(e, "subtype\x00"&) & 0xffff {
+        SUBTYPE_TABLET_POINT do { pen = true; pen_moved(s, e) }
+        SUBTYPE_TABLET_PROXIMITY do { proximity(s, e) }
+        else { }
+    }
+    s.push(.{ .motion = .{ .x = at[0], .y = at[1], .dx = dx, .dy = dy, .source = .pen if pen else .mouse } });
 };
 
 wheel := proc(s: *mut Shared, e: Obj) {

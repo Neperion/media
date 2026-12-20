@@ -58,6 +58,16 @@ WndClassEx := struct.ordered {
 };
 
 Point := struct.ordered { x: i32, y: i32 };
+// POINTER_INFO, POINTER_TOUCH_INFO, POINTER_PEN_INFO (Windows 8)
+PointerInfo := struct.ordered {
+    kind: u32, id: u32, frame: u32, flags: u32,
+    device: ?Handle, target: ?Handle,
+    pixel: Point, himetric: Point, pixel_raw: Point, himetric_raw: Point,
+    time: u32, history: u32, data: i32, keys: u32,
+    counter: u64, change: u32,
+};
+PointerTouchInfo := struct.ordered { info: PointerInfo, flags: u32, mask: u32, contact: [4]i32, contact_raw: [4]i32, orientation: u32, pressure: u32 };
+PointerPenInfo := struct.ordered { info: PointerInfo, flags: u32, mask: u32, pressure: u32, rotation: u32, tilt_x: i32, tilt_y: i32 };
 Rect := struct.ordered { left: i32, top: i32, right: i32, bottom: i32 };
 FlashInfo := struct.ordered { size: u32, hwnd: Handle, flags: u32, count: u32, timeout: u32 };
 MinMaxInfo := struct.ordered { reserved: Point, max_size: Point, max_position: Point, min_track: Point, max_track: Point };
@@ -177,6 +187,10 @@ WM_DROPFILES: u32 = 0x0233;
 SOUND_TIMER: usize = 0x6d73;       // a quiet moment after devices change: then look
 extern "user32" GetDoubleClickTime: proc.callconv(.winapi)() -> u32;
 extern "user32" GetMessageTime: proc.callconv(.winapi)() -> i32;
+extern "user32" GetMessageExtraInfo: proc.callconv(.winapi)() -> isize;
+extern "user32" GetPointerType: proc.callconv(.winapi)(id: u32, kind: *mut u32) -> i32;
+extern "user32" GetPointerTouchInfo: proc.callconv(.winapi)(id: u32, info: *mut PointerTouchInfo) -> i32;
+extern "user32" GetPointerPenInfo: proc.callconv(.winapi)(id: u32, info: *mut PointerPenInfo) -> i32;
 SM_CXDOUBLECLK: i32 = 36;
 SM_CYDOUBLECLK: i32 = 37;
 extern "user32" WindowFromPoint: proc.callconv(.winapi)(point: u64) -> ?Handle;
@@ -303,6 +317,7 @@ State := struct {
     focused: bool = true,
     pointer: [2]f32 = [0.0, 0.0],
     pointer_known: bool = false,
+    pen_buttons: u8 = 0,            // a pen's barrel buttons, as last told
     held: [256]bool = [false].repeat(256),
     high_surrogate: u16 = 0,
     text_input: ?types.TextInput = .{ },     // null: the input method is off
@@ -1476,7 +1491,71 @@ button_event := proc(s: *mut State, button: u8, down: bool, lparam: isize) {
         box := [f32.from(GetSystemMetrics(SM_CXDOUBLECLK)) / 2.0, f32.from(GetSystemMetrics(SM_CYDOUBLECLK)) / 2.0];
         clicks = s*.clicks mut&.press(button, f64.from(GetMessageTime()) / 1000.0, x, y, f64.from(GetDoubleClickTime()) / 1000.0, box);
     }
-    s.push(.{ .button = .{ .button = types.Button.from(button), .down = down, .x = x, .y = y, .clicks = clicks } });
+    s.push(.{ .button = .{ .button = types.Button.from(button), .down = down, .x = x, .y = y, .clicks = clicks, .source = mouse_source() } });
+};
+
+// Who made the mouse message being handled: Windows marks the ones it
+// makes of a touch or a pen (MI_WP_SIGNATURE; 0x80: a touch).
+mouse_source := proc() -> types.PointerSource {
+    extra := usize.bitcast(GetMessageExtraInfo());
+    if extra & 0xffffff00 != 0xff515700 { return .mouse }
+    return .finger if extra & 0x80 != 0 else .pen;
+};
+
+WM_POINTERUPDATE: u32 = 0x0245;
+WM_POINTERDOWN: u32 = 0x0246;
+WM_POINTERUP: u32 = 0x0247;
+WM_POINTERENTER: u32 = 0x0249;
+WM_POINTERLEAVE: u32 = 0x024a;
+
+// A touch's or a pen's WM_POINTER message: its own event (Windows then
+// makes the mouse's messages of it, which `mouse_source` marks).
+pointer_event := proc(s: *mut State, msg: u32, wparam: usize) {
+    id := u32.truncate(wparam & 0xffff);
+    flags := u32.truncate(wparam >> 16 & 0xffff);
+    kind: u32 = 0;
+    if GetPointerType(id, kind mut&) == 0 { return }
+    if kind == 2 {                                      // PT_TOUCH
+        info: PointerTouchInfo = undefined;
+        if GetPointerTouchInfo(id, info mut&) == 0 { return }
+        p := info.info.pixel;
+        _ = ScreenToClient(s*.hwnd, p mut&);
+        phase: types.FingerPhase = .moved;
+        if msg == WM_POINTERDOWN { phase = .down }
+        if msg == WM_POINTERUP { phase = .cancelled if flags & 0x8000 != 0 else .up }     // POINTER_FLAG_CANCELED
+        if msg == WM_POINTERENTER or msg == WM_POINTERLEAVE { return }
+        pressure: f32 = 1.0;
+        if info.mask & 4 != 0 { pressure = f32.from(info.pressure) / 1024.0 }
+        if phase == .up or phase == .cancelled { pressure = 0.0 }
+        s.push(.{ .finger = .{ .id = id, .phase = phase, .x = f32.from(p.x), .y = f32.from(p.y), .pressure = pressure } });
+        return;
+    }
+    if kind != 3 { return }                             // PT_PEN
+    info: PointerPenInfo = undefined;
+    if GetPointerPenInfo(id, info mut&) == 0 { return }
+    p := info.info.pixel;
+    _ = ScreenToClient(s*.hwnd, p mut&);
+    buttons: u8 = 1 if info.flags & 1 != 0 else 0;      // PEN_FLAG_BARREL
+    pen := types.PenEvent{ .phase = .moved, .x = f32.from(p.x), .y = f32.from(p.y), .id = id, .buttons = buttons,
+        .eraser = info.flags & 6 != 0 };                // PEN_FLAG_INVERTED, PEN_FLAG_ERASER
+    if info.mask & 1 != 0 { pen.pressure = f32.from(info.pressure) / 1024.0 }
+    if info.mask & 2 != 0 { pen.twist = f32.from(info.rotation) }
+    if info.mask & 4 != 0 { pen.tilt[0] = f32.from(info.tilt_x) }
+    if info.mask & 8 != 0 { pen.tilt[1] = f32.from(info.tilt_y) }
+    switch msg {
+        WM_POINTERENTER do { pen.phase = .near }
+        WM_POINTERLEAVE do { pen.phase = .away }
+        WM_POINTERDOWN do { pen.phase = .down }
+        WM_POINTERUP do {
+            pen.phase = .up;
+            pen.pressure = 0.0;
+        }
+        else {
+            if buttons != s*.pen_buttons { pen.phase = .button }
+        }
+    }
+    s*.pen_buttons = buttons;
+    s.push(.{ .pen = pen });
 };
 
 window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize {
@@ -1733,7 +1812,7 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             dy := y - s*.pointer[1] if s*.pointer_known else 0.0;
             s*.pointer = [x, y];
             s*.pointer_known = true;
-            s.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy } });
+            s.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy, .source = mouse_source() } });
             return 0;
         }
         WM_INPUT do {
@@ -1751,6 +1830,10 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
                 }
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_POINTERUPDATE, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERENTER, WM_POINTERLEAVE do {
+            pointer_event(s, msg, wparam);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);     // (the mouse's messages, made of it)
         }
         WM_LBUTTONDOWN do { button_event(s, 1, true, lparam); return 0 }
         WM_LBUTTONUP do { button_event(s, 1, false, lparam); return 0 }

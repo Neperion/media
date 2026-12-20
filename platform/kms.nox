@@ -38,6 +38,7 @@ export {
 Event := types.Event;
 Key := types.Key;
 Mods := types.Mods;
+PenEvent := types.PenEvent;
 MediaError := types.MediaError;
 WindowOptions := types.WindowOptions;
 WindowHandle := types.WindowHandle;
@@ -148,12 +149,42 @@ MAX_MODES := 32;
 MAX_INPUTS := 16;
 QUEUE := 256;
 
-// A keyboard or mouse being read.
+// A keyboard, mouse, touch screen or pen tablet being read.
 Input := struct {
     fd: c.int = -1,
     number: u32 = 0,
     keyboard: bool = false,
     mouse: bool = false,
+    touch: bool = false,                // a touch screen (multi-touch, slots)
+    pen: bool = false,                  // a pen screen or tablet
+    range: [2][2]i32 = [[0, 1], [0, 1]],    // x, y: their axes' minimum and maximum
+    pressure: [2]i32 = [0, 1],
+    // touch: the slot being told, the fingers in each
+    slot: usize = 0,
+    fingers: [MAX_FINGERS]Finger = [Finger{ }].repeat(MAX_FINGERS),
+    // a pen: what the last reports said, and this one
+    at: [2]i32 = [0, 0],
+    level: i32 = 0,
+    tilt: [2]i32 = [0, 0],
+    near: bool = false,
+    was_near: bool = false,
+    eraser: bool = false,
+    tip: bool = false,
+    was_tip: bool = false,
+    buttons: u8 = 0,
+    was_buttons: u8 = 0,
+    pen_moved: bool = false,
+};
+
+MAX_FINGERS := 10;
+
+// A touch screen's slot.
+Finger := struct {
+    id: i32 = -1,                       // its tracking id (-1: no finger)
+    was: i32 = -1,                      // at the last report
+    at: [2]i32 = [0, 0],
+    level: i32 = 0,
+    moved: bool = false,
 };
 
 State := struct {
@@ -185,6 +216,7 @@ State := struct {
     meta: [2]bool = [false, false],
     caps: bool = false,
     clicks: types.Clicks = .{ },
+    touch_mouse: u32 = NO_FINGER,       // the finger acting as the mouse
     cursor: types.Cursor = .arrow,
     picture: [64 * 64]u32 = undefined,  // set_cursor_picture's
     picture_size: [2]u32 = [0, 0],
@@ -600,23 +632,56 @@ State.look_for_inputs := proc(this: *mut Self) {
         fd := open(evdev.path_of(number, path mut&), O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if fd < 0 { fd = open(evdev.path_of(number, path mut&), O_NONBLOCK | O_CLOEXEC) }
         if fd < 0 { continue }
-        (keyboard:, mouse:) = kind_of(fd);
-        if !keyboard and !mouse {
+        input := input_of(fd, number);
+        if !input.keyboard and !input.mouse and !input.touch and !input.pen {
             _ = close(fd);
             continue;
         }
-        this*.inputs[this*.input_count] = .{ .fd = fd, .number = number, .keyboard = keyboard, .mouse = mouse };
+        this*.inputs[this*.input_count] = input;
         this*.input_count += 1;
     }
 };
 
-// Whether the device is a keyboard, and whether a mouse.
-kind_of := proc(fd: c.int) -> (bool, bool) {
-    caps := evdev.read_caps(fd)? orelse return (false, false);
-    keyboard := caps&.key(30) and caps&.key(28);                    // KEY_A, KEY_ENTER
-    mouse := evdev.has(caps.kinds&[..], 2) and caps&.key(0x110);    // EV_REL, BTN_LEFT
-    return (keyboard, mouse);
+// What the device is: a keyboard, a mouse, a touch screen, a pen (a
+// device can be several), and its axes' ranges.
+input_of := proc(fd: c.int, number: u32) -> Input {
+    out := Input{ .fd = fd, .number = number };
+    caps := evdev.read_caps(fd)? orelse return out;
+    out.keyboard = caps&.key(30) and caps&.key(28);                 // KEY_A, KEY_ENTER
+    out.mouse = evdev.has(caps.kinds&[..], 2) and caps&.key(0x110); // EV_REL, BTN_LEFT
+    out.pen = caps&.key(BTN_TOOL_PEN) and caps&.abs(ABS_X) and caps&.abs(ABS_Y);
+    direct := evdev.has(caps.props&[..], 1);                         // INPUT_PROP_DIRECT: on the screen
+    out.touch = !out.pen and direct and caps&.abs(ABS_MT_POSITION_X) and caps&.abs(ABS_MT_POSITION_Y);
+    if out.touch {
+        out.range = [range_of(caps&, ABS_MT_POSITION_X), range_of(caps&, ABS_MT_POSITION_Y)];
+        out.pressure = range_of(caps&, ABS_MT_PRESSURE) if caps&.abs(ABS_MT_PRESSURE) else [0, 0];
+    }
+    if out.pen {
+        out.range = [range_of(caps&, ABS_X), range_of(caps&, ABS_Y)];
+        out.pressure = range_of(caps&, ABS_PRESSURE) if caps&.abs(ABS_PRESSURE) else [0, 0];
+    }
+    return out;
 };
+
+range_of := proc(caps: *evdev.Caps, axis: usize) -> [2]i32 {
+    return [caps*.info[axis].minimum, caps*.info[axis].maximum];
+};
+
+ABS_X: usize = 0x00;
+ABS_Y: usize = 0x01;
+ABS_PRESSURE: usize = 0x18;
+ABS_TILT_X: usize = 0x1a;
+ABS_TILT_Y: usize = 0x1b;
+ABS_MT_SLOT: usize = 0x2f;
+ABS_MT_POSITION_X: usize = 0x35;
+ABS_MT_POSITION_Y: usize = 0x36;
+ABS_MT_TRACKING_ID: usize = 0x39;
+ABS_MT_PRESSURE: usize = 0x3a;
+BTN_TOOL_PEN: usize = 0x140;
+BTN_TOOL_RUBBER: usize = 0x141;
+BTN_TOUCH: usize = 0x14a;
+BTN_STYLUS: usize = 0x14b;
+BTN_STYLUS2: usize = 0x14c;
 
 mods_of := proc(s: *State) -> Mods {
     return Mods{
@@ -653,11 +718,21 @@ State.read_input := proc(this: *mut Self, index: usize) -> bool {
             return e == 11 or e == 4;               // EAGAIN, EINTR: all read
         }
         if n == 0 { return false }
-        for e: in got&[0..usize.from(n) / 24] { this.input(e*) }
+        for e: in got&[0..usize.from(n) / 24] { this.input(index, e*) }
     }
 };
 
-State.input := proc(this: *mut Self, e: InputEvent) {
+State.input := proc(this: *mut Self, index: usize, e: InputEvent) {
+    d := this*.inputs mut&[index];
+    if d*.touch or d*.pen {
+        switch e.kind {
+            0 do { this.report_touch(index) }
+            1 do { pen_button(d, usize.from(e.code), e.value != 0) }
+            3 do { if d*.touch { touch_axis(d, usize.from(e.code), e.value) } else { pen_axis(d, usize.from(e.code), e.value) } }
+            else { }
+        }
+        if !d*.keyboard { return }
+    }
     switch e.kind {
         1 do { this.key_or_button(e.code, e.value) }
         2 do {
@@ -672,6 +747,147 @@ State.input := proc(this: *mut Self, e: InputEvent) {
         0 do { this.report() }                                         // SYN_REPORT: one moment's changes
         else { }
     }
+};
+
+touch_axis := proc(d: *mut Input, axis: usize, value: i32) {
+    if axis == ABS_MT_SLOT {
+        d*.slot = usize.from(std.math.clamp(value, 0, i32.from(MAX_FINGERS) - 1));
+        return;
+    }
+    f := d*.fingers mut&[d*.slot];
+    switch axis {
+        ABS_MT_TRACKING_ID do { f*.id = value }
+        ABS_MT_POSITION_X do { f*.at[0] = value; f*.moved = true }
+        ABS_MT_POSITION_Y do { f*.at[1] = value; f*.moved = true }
+        ABS_MT_PRESSURE do { f*.level = value }
+        else { }
+    }
+};
+
+pen_axis := proc(d: *mut Input, axis: usize, value: i32) {
+    switch axis {
+        ABS_X do { d*.at[0] = value; d*.pen_moved = true }
+        ABS_Y do { d*.at[1] = value; d*.pen_moved = true }
+        ABS_PRESSURE do { d*.level = value; d*.pen_moved = true }
+        ABS_TILT_X do { d*.tilt[0] = value; d*.pen_moved = true }
+        ABS_TILT_Y do { d*.tilt[1] = value; d*.pen_moved = true }
+        else { }
+    }
+};
+
+pen_button := proc(d: *mut Input, code: usize, down: bool) {
+    switch code {
+        BTN_TOOL_PEN do { d*.near = down; if down { d*.eraser = false } }
+        BTN_TOOL_RUBBER do { d*.near = down; if down { d*.eraser = true } }
+        BTN_TOUCH do { d*.tip = down }
+        BTN_STYLUS do { d*.buttons = (d*.buttons | 1) if down else (d*.buttons & ~u8.from(1)) }
+        BTN_STYLUS2 do { d*.buttons = (d*.buttons | 2) if down else (d*.buttons & ~u8.from(2)) }
+        else { }
+    }
+};
+
+// An axis' value in pixels of the screen (`size` wide).
+scaled := proc(value: i32, range: [2]i32, size: u32) -> f32 {
+    span := f32.from(range[1] - range[0]);
+    if span <= 0.0 { return 0.0 }
+    return std.math.clamp(f32.from(value - range[0]) / span, 0.0, 1.0) * (f32.from(size) - 1.0);
+};
+
+level_of := proc(value: i32, range: [2]i32) -> f32 {
+    span := f32.from(range[1] - range[0]);
+    if span <= 0.0 { return 1.0 }
+    return std.math.clamp(f32.from(value - range[0]) / span, 0.0, 1.0);
+};
+
+// A touch screen's or pen's report: its fingers' and the pen's events,
+// and the first finger or the pen as the mouse.
+State.report_touch := proc(this: *mut Self, index: usize) {
+    d := this*.inputs mut&[index];
+    if d*.pen {
+        this.report_pen(d);
+        return;
+    }
+    for f: in d*.fingers mut&[..], slot: in 0.. {
+        x := scaled(f*.at[0], d*.range[0], this*.width);
+        y := scaled(f*.at[1], d*.range[1], this*.height);
+        id := u32.truncate(index) << 8 | u32.truncate(slot);
+        pressure := level_of(f*.level, d*.pressure);
+        mouse := this*.touch_mouse == id;
+        if f*.id >= 0 and f*.was < 0 {
+            this.push(.{ .finger = .{ .id = id, .phase = .down, .x = x, .y = y, .pressure = pressure } });
+            if this*.touch_mouse == NO_FINGER {
+                this*.touch_mouse = id;
+                this*.pointer = [x, y];
+                this.push(.{ .motion = .{ .x = x, .y = y, .dx = 0.0, .dy = 0.0, .source = .finger } });
+                this.push(.{ .button = .{ .button = .left, .down = true, .x = x, .y = y, .source = .finger } });
+            }
+        } else if f*.id >= 0 and f*.moved {
+            this.push(.{ .finger = .{ .id = id, .phase = .moved, .x = x, .y = y, .pressure = pressure } });
+            if mouse {
+                dx := x - this*.pointer[0];
+                dy := y - this*.pointer[1];
+                this*.pointer = [x, y];
+                this.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy, .source = .finger } });
+            }
+        } else if f*.id < 0 and f*.was >= 0 {
+            this.push(.{ .finger = .{ .id = id, .phase = .up, .x = x, .y = y, .pressure = 0.0 } });
+            if mouse {
+                this*.touch_mouse = NO_FINGER;
+                this.push(.{ .button = .{ .button = .left, .down = false, .x = x, .y = y, .source = .finger } });
+            }
+        }
+        f*.was = f*.id;
+        f*.moved = false;
+    }
+};
+
+NO_FINGER: u32 = 0xffffffff;
+
+State.report_pen := proc(this: *mut Self, d: *mut Input) {
+    x := scaled(d*.at[0], d*.range[0], this*.width);
+    y := scaled(d*.at[1], d*.range[1], this*.height);
+    pen := PenEvent{
+        .phase = .moved,
+        .x = x,
+        .y = y,
+        .pressure = level_of(d*.level, d*.pressure) if d*.tip else 0.0,
+        .tilt = [std.math.clamp(f32.from(d*.tilt[0]), -90.0, 90.0), std.math.clamp(f32.from(d*.tilt[1]), -90.0, 90.0)],     // (degrees, as tablets' drivers give them)
+        .eraser = d*.eraser,
+        .buttons = d*.buttons,
+        .id = d*.number,
+    };
+    if d*.near and !d*.was_near {
+        pen.phase = .near;
+        this.push(.{ .pen = pen });
+    }
+    if d*.near and d*.pen_moved {
+        dx := x - this*.pointer[0];
+        dy := y - this*.pointer[1];
+        this*.pointer = [x, y];
+        pen.phase = .moved;
+        this.push(.{ .pen = pen });
+        this.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy, .source = .pen } });
+    }
+    if d*.tip != d*.was_tip {
+        pen.phase = .down if d*.tip else .up;
+        this.push(.{ .pen = pen });
+        this.push(.{ .button = .{ .button = .left, .down = d*.tip, .x = x, .y = y, .source = .pen } });
+    }
+    if d*.buttons != d*.was_buttons {
+        pen.phase = .button;
+        this.push(.{ .pen = pen });
+        if (d*.buttons ^ d*.was_buttons) & 1 != 0 {
+            this.push(.{ .button = .{ .button = .right, .down = d*.buttons & 1 != 0, .x = x, .y = y, .source = .pen } });
+        }
+    }
+    if !d*.near and d*.was_near {
+        pen.phase = .away;
+        this.push(.{ .pen = pen });
+    }
+    d*.was_near = d*.near;
+    d*.was_tip = d*.tip;
+    d*.was_buttons = d*.buttons;
+    d*.pen_moved = false;
 };
 
 // What the mouse did since the last report, as one event each.

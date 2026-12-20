@@ -1,0 +1,181 @@
+// XInput 2 bytes (platform/xi2.nox) as an X server sends them, made
+// here: a device list with a pen, its eraser, a mouse and a keyboard,
+// and the events of a pen and of a finger.
+//
+//     nox run tests/xi2_test.nox
+std := import("std.nox");
+using std.prelude;
+xi2 := import("../platform/xi2.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+Bytes := struct {
+    data: [1024]u8 = [0].repeat(1024),
+    len: usize = 0,
+};
+
+Bytes.u8 := proc(this: *mut Self, v: u8) {
+    this*.data[this*.len] = v;
+    this*.len += 1;
+};
+
+Bytes.u16 := proc(this: *mut Self, v: u16) {
+    this.u8(u8.truncate(v));
+    this.u8(u8.truncate(v >> 8));
+};
+
+Bytes.u32 := proc(this: *mut Self, v: u32) {
+    this.u16(u16.truncate(v));
+    this.u16(u16.truncate(v >> 16));
+};
+
+Bytes.fp3232 := proc(this: *mut Self, v: f64) {
+    whole := std.math.floor(v);
+    this.u32(u32.bitcast(i32.from(whole)));
+    this.u32(u32.from((v - whole) * 4294967296.0));
+};
+
+Bytes.zeros := proc(this: *mut Self, n: usize) {
+    for _ in 0..n { this.u8(0) }
+};
+
+PRESSURE: u32 = 300;
+TILT_X: u32 = 301;
+TILT_Y: u32 = 302;
+
+// A device: its info, then its valuators (number, label, min, max).
+device := proc(b: *mut Bytes, id: u16, use: u16, name: *str, valuators: *[][4]f64) {
+    b.u16(id);
+    b.u16(use);
+    b.u16(2);                       // attachment
+    b.u16(u16.from(valuators.len));
+    b.u16(u16.from(name.len));
+    b.u8(1);                        // enabled
+    b.u8(0);
+    for c: in name { b.u8(c*) }
+    b.zeros((4 - name.len % 4) % 4);
+    for v: in valuators {
+        b.u16(2);                   // ValuatorClass
+        b.u16(11);                  // 44 bytes
+        b.u16(id);
+        b.u16(u16.from(v*[0]));
+        b.u32(u32.from(v*[1]));
+        b.fp3232(v*[2]);
+        b.fp3232(v*[3]);
+        b.fp3232(0.0);              // value
+        b.u32(1000);                // resolution
+        b.u8(0);                    // absolute
+        b.zeros(3);
+    }
+};
+
+test_devices := proc() {
+    bytes: Bytes = .{ };
+    b := bytes mut&;
+    b.u8(1);
+    b.zeros(7);
+    b.u16(4);                       // num_infos
+    b.zeros(22);
+    pen_valuators := [[0.0, 0.0, 0.0, 32767.0], [1.0, 0.0, 0.0, 32767.0], [2.0, f64.from(PRESSURE), 0.0, 65535.0],
+        [3.0, f64.from(TILT_X), -64.0, 63.0], [4.0, f64.from(TILT_Y), -64.0, 63.0]];
+    device(b, 12, 3, "Wacom Intuos Pro M Pen stylus"&, pen_valuators&[0..]);
+    device(b, 13, 3, "Wacom Intuos Pro M Pen Eraser"&, pen_valuators&[0..]);
+    mouse_valuators := [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+    device(b, 8, 3, "Logitech Mouse"&, mouse_valuators&[0..]);
+    device(b, 9, 4, "AT keyboard"&, mouse_valuators&[0..0]);
+    pens: [xi2.MAX_PENS]xi2.Pen = undefined;
+    n := xi2.read_devices(b*.data&[0..b*.len], .{ .pressure = PRESSURE, .tilt_x = TILT_X, .tilt_y = TILT_Y }, pens mut&);
+    check(n == 2, f"two pens: {n}");
+    if n < 2 { return }
+    check(pens[0].id == 12 and !pens[0].eraser, "the stylus");
+    check(pens[1].id == 13 and pens[1].eraser, "the eraser, by its name");
+    check(pens[0].pressure.index == 2 and pens[0].pressure.max == 65535.0, f"pressure is valuator 2: {pens[0].pressure}");
+    check(pens[0].tilt_x.index == 3 and pens[0].tilt_x.min == -64.0, f"tilt x: {pens[0].tilt_x}");
+    check(pens[0].tilt_y.index == 4, "tilt y");
+    // cut short: no reading past the end
+    m := xi2.read_devices(b*.data&[0..100], .{ .pressure = PRESSURE }, pens mut&);
+    check(m == 0, f"a cut answer: {m}");
+};
+
+// A device event as libxcb hands it over (full_sequence at byte 32).
+event := proc(b: *mut Bytes, kind: u16, device: u16, detail: u32, window: u32, x: f32, y: f32, valuators: *[][2]f64) {
+    b.u8(35);
+    b.u8(131);                      // XInput's opcode
+    b.u16(7);
+    b.u32(0);                       // length (not read)
+    b.u16(kind);
+    b.u16(device);
+    b.u32(1234);                    // time
+    b.u32(detail);
+    b.u32(1);                       // root
+    b.u32(window);
+    b.u32(0);                       // child
+    b.u32(7);                       // full_sequence
+    b.u32(u32.bitcast(i32.from(x * 65536.0)));      // root x, y
+    b.u32(u32.bitcast(i32.from(y * 65536.0)));
+    b.u32(u32.bitcast(i32.from(x * 65536.0)));      // event x, y
+    b.u32(u32.bitcast(i32.from(y * 65536.0)));
+    b.u16(1);                       // buttons_len
+    b.u16(1);                       // valuators_len
+    b.u16(device);                  // sourceid
+    b.u16(0);
+    b.u32(0);                       // flags
+    b.zeros(16 + 4);                // mods, group
+    b.u32(0);                       // buttons
+    mask: u32 = 0;
+    for v: in valuators { mask |= u32.from(1) << u5.truncate(u32.from(v*[0])) }
+    b.u32(mask);
+    for bit: in 0..32 {
+        for v: in valuators {
+            if u32.from(v*[0]) == bit { b.fp3232(v*[1]) }
+        }
+    }
+};
+
+test_events := proc() {
+    bytes: Bytes = .{ };
+    b := bytes mut&;
+    values := [[0.0, 1000.0], [2.0, 49151.25], [3.0, -32.0]];
+    event(b, xi2.MOTION, 12, 0, 99, 123.5, 45.25, values&[0..]);
+    if xi2.read_event(b*.data&[0..b*.len])? => e: {
+        check(e.kind == xi2.MOTION and e.device == 12 and e.source == 12 and e.window == 99, f"the event's head: {e.kind} {e.device} {e.window}");
+        check(e.x == 123.5 and e.y == 45.25, f"where: {e.x}, {e.y}");
+        check(e.has == 1 | 4 | 8, f"the valuators it says: {e.has#x}");
+        check(e.values[2] == 49151.25 and e.values[3] == -32.0 and e.values[0] == 1000.0, f"their values: {e.values[0]} {e.values[2]} {e.values[3]}");
+    } else {
+        check(false, "a motion event read");
+    }
+    t: Bytes = .{ };
+    event(t mut&, xi2.TOUCH_BEGIN, 2, 17, 99, 10.0, 20.0, values&[0..0]);
+    if xi2.read_event(t.data&[0..t.len])? => e: {
+        check(e.kind == xi2.TOUCH_BEGIN and e.detail == 17 and e.x == 10.0 and e.has == 0, f"a touch: {e.detail} at {e.x}");
+    } else {
+        check(false, "a touch event read");
+    }
+    // a mask saying more values than the event has: no reading past it
+    if xi2.read_event(b*.data&[0..b*.len - 8])? => e: { check(e.has == 1 | 4, f"a cut event keeps what it had: {e.has#x}") }
+    check(xi2.read_event(b*.data&[0..40]) == null, "too short for an event");
+};
+
+test_select := proc() {
+    words: [7]u32 = undefined;
+    devices := [u16.from(1), 12];
+    masks := [u32.from(7) << 18, u32.from(7) << 4];
+    n := xi2.select_words(words mut&[0..], 99, devices&[0..], masks&[0..]);
+    check(n == 7 and words[1] == 99 and words[2] == 2 and words[3] == 1 | 1 << 16 and words[4] == 7 << 18 and words[5] == 12 | 1 << 16, "XISelectEvents' words");
+};
+
+main := proc() {
+    test_devices();
+    test_events();
+    test_select();
+    println(f"{failed} failed");
+    if failed > 0 { std.exit(1) }
+};

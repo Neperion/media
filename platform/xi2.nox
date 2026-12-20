@@ -1,0 +1,207 @@
+// X11's XInput 2.2 as media speaks it itself (no libxcb-xinput, as for RandR):
+// the bytes of XIQueryDevice's answer (which pointers are pens, and
+// which of their valuators say the pressure and the tilt) and of its
+// device events (XI_Motion, XI_ButtonPress/Release, XI_Touch*), read.
+//
+// The bytes are as libxcb hands them over: a generic event with
+// `full_sequence` put in at byte 32, so what the wire has from byte 32
+// on is 4 bytes later.
+std := import("std.nox");
+
+export {
+    MAX_PENS,
+    Range,
+    Pen,
+    Atoms,
+    DeviceEvent,
+    read_devices,
+    read_event,
+    select_words,
+    BUTTON_PRESS,
+    BUTTON_RELEASE,
+    MOTION,
+    HIERARCHY_CHANGED,
+    TOUCH_BEGIN,
+    TOUCH_UPDATE,
+    TOUCH_END,
+    ALL_DEVICES,
+    ALL_MASTER_DEVICES,
+}
+
+MAX_PENS := 8;
+MAX_VALUATORS := 32;
+
+BUTTON_PRESS: u16 = 4;
+BUTTON_RELEASE: u16 = 5;
+MOTION: u16 = 6;
+HIERARCHY_CHANGED: u16 = 11;
+TOUCH_BEGIN: u16 = 18;
+TOUCH_UPDATE: u16 = 19;
+TOUCH_END: u16 = 20;
+ALL_DEVICES: u16 = 0;
+ALL_MASTER_DEVICES: u16 = 1;
+
+SLAVE_POINTER: u16 = 3;
+VALUATOR_CLASS: u16 = 2;
+
+// A valuator: which one (-1: none) and the values it goes between.
+Range := struct {
+    index: i32 = -1,
+    min: f64 = 0.0,
+    max: f64 = 1.0,
+};
+
+// A pen's device (a tablet's stylus, or its eraser end).
+Pen := struct {
+    id: u16 = 0,
+    eraser: bool = false,
+    pressure: Range = .{ },
+    tilt_x: Range = .{ },
+    tilt_y: Range = .{ },
+};
+
+// The valuators' labels the X server names (interned by the caller).
+Atoms := struct {
+    pressure: u32 = 0,          // "Abs Pressure"
+    tilt_x: u32 = 0,            // "Abs Tilt X"
+    tilt_y: u32 = 0,            // "Abs Tilt Y"
+};
+
+// A device event's parts media uses.
+DeviceEvent := struct {
+    kind: u16 = 0,
+    device: u16 = 0,
+    source: u16 = 0,
+    detail: u32 = 0,            // a button's number, a touch's id
+    window: u32 = 0,
+    x: f32 = 0.0,               // from the window's top left, in pixels
+    y: f32 = 0.0,
+    has: u32 = 0,               // which of the first 32 valuators the event says (bits)
+    values: [MAX_VALUATORS]f64 = [0.0].repeat(MAX_VALUATORS),
+};
+
+u16_at := proc(b: *[]u8, at: usize) -> u16 {
+    return u16.from(b[at]*) | u16.from(b[at + 1]*) << 8;
+};
+
+u32_at := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8 | u32.from(b[at + 2]*) << 16 | u32.from(b[at + 3]*) << 24;
+};
+
+// FP16.16 and FP32.32, the protocol's fixed points.
+fp1616 := proc(b: *[]u8, at: usize) -> f32 {
+    return f32.from(i32.bitcast(u32_at(b, at))) / 65536.0;
+};
+
+fp3232 := proc(b: *[]u8, at: usize) -> f64 {
+    return f64.from(i32.bitcast(u32_at(b, at))) + f64.from(u32_at(b, at + 4)) / 4294967296.0;
+};
+
+// Whether `name` has "eraser" in it, in any case (how drivers name a
+// pen's eraser end: "Wacom Intuos Pro M Pen eraser").
+says_eraser := proc(name: *[]u8) -> bool {
+    word := "eraser";
+    if name.len < word.len { return false }
+    for start: in 0..name.len - word.len + 1 {
+        same := true;
+        for i: in 0..word.len {
+            c := name[start + i]*;
+            lower := c + 32 if c >= 'A' and c <= 'Z' else c;
+            if lower != word[i] {
+                same = false;
+                break;
+            }
+        }
+        if same { return true }
+    }
+    return false;
+};
+
+// XIQueryDevice's answer: the pens there are (slave pointers with a
+// pressure valuator), into `out`; how many.
+read_devices := proc(reply: *[]u8, atoms: Atoms, out: *mut [MAX_PENS]Pen) -> usize {
+    if reply.len < 32 { return 0 }
+    infos := usize.from(u16_at(reply, 8));
+    found: usize = 0;
+    at: usize = 32;
+    for _ in 0..infos {
+        if at + 12 > reply.len { break }
+        id := u16_at(reply, at);
+        use := u16_at(reply, at + 2);
+        classes := usize.from(u16_at(reply, at + 6));
+        name_len := usize.from(u16_at(reply, at + 8));
+        if at + 12 + name_len > reply.len { break }
+        name := reply[at + 12..at + 12 + name_len];
+        at += 12 + (name_len + 3) / 4 * 4;
+        pen := Pen{ .id = id, .eraser = says_eraser(name) };
+        for _ in 0..classes {
+            if at + 4 > reply.len { break }
+            kind := u16_at(reply, at);
+            words := usize.from(u16_at(reply, at + 2));
+            if words == 0 or at + words * 4 > reply.len { break }
+            if kind == VALUATOR_CLASS and words * 4 >= 44 {
+                number := i32.from(u16_at(reply, at + 6));
+                label := u32_at(reply, at + 8);
+                range := Range{ .index = number, .min = fp3232(reply, at + 12), .max = fp3232(reply, at + 20) };
+                if label != 0 and label == atoms.pressure { pen.pressure = range }
+                if label != 0 and label == atoms.tilt_x { pen.tilt_x = range }
+                if label != 0 and label == atoms.tilt_y { pen.tilt_y = range }
+            }
+            at += words * 4;
+        }
+        if use == SLAVE_POINTER and pen.pressure.index >= 0 and found < MAX_PENS {
+            out[found]* = pen;
+            found += 1;
+        }
+    }
+    return found;
+};
+
+// A device event as libxcb gives it (`bytes`: the whole of it), or null
+// when it's too short to be one.
+read_event := proc(bytes: *[]u8) -> ?DeviceEvent {
+    if bytes.len < 88 { return null }
+    e := DeviceEvent{
+        .kind = u16_at(bytes, 8),
+        .device = u16_at(bytes, 10),
+        .detail = u32_at(bytes, 16),
+        .window = u32_at(bytes, 24),
+        .x = fp1616(bytes, 44),
+        .y = fp1616(bytes, 48),
+        .source = u16_at(bytes, 56),
+    };
+    buttons := usize.from(u16_at(bytes, 52));
+    masks := usize.from(u16_at(bytes, 54));
+    at := 84 + buttons * 4;
+    if at + masks * 4 > bytes.len { return e }
+    values := at + masks * 4;
+    for word: in 0..masks {
+        bits := u32_at(bytes, at + word * 4);
+        for bit: in 0..32 {
+            if bits >> u5.truncate(bit) & 1 == 0 { continue }
+            if values + 8 > bytes.len { return e }
+            number := word * 32 + bit;
+            if number < MAX_VALUATORS {
+                e.values[number] = fp3232(bytes, values);
+                e.has |= u32.from(1) << u5.truncate(number);
+            }
+            values += 8;
+        }
+    }
+    return e;
+};
+
+// XISelectEvents' words after its header: `window`, then one mask a
+// device (`devices`, their masks of event kinds `masks`); how many.
+select_words := proc(out: *mut []u32, window: u32, devices: *[]u16, masks: *[]u32) -> usize {
+    n := std.math.min(devices.len, masks.len);
+    if out.len < 3 + 2 * n { return 0 }
+    out[0]* = 0;                            // (the header libxcb fills in)
+    out[1]* = window;
+    out[2]* = u32.from(n);                  // num_mask, then 2 bytes of pad
+    for i: in 0..n {
+        out[3 + 2 * i]* = u32.from(devices[i]*) | u32.from(1) << 16;     // deviceid, mask_len 1
+        out[4 + 2 * i]* = masks[i]*;
+    }
+    return 3 + 2 * n;
+};

@@ -3,12 +3,15 @@
 // /dev/dri/card0 answers the DRM ioctls media uses (one connector with
 // 640x480 and 800x600 modes, one encoder, one CRTC, dumb buffers in
 // memory, page flips answered with a flip event), and /dev/input/event5
-// is a keyboard and mouse that says A, a move and a left click. What the
-// screen shows after each flip or mode set: its first row's first two
-// pixels and the last one's last, written to $FAKE_DRM_DUMP.
+// is a keyboard and mouse that says A, a move and a left click. With
+// FAKE_DRM_TOUCH set, /dev/input/event6 is a touch screen (two fingers)
+// and /dev/input/event7 a pen tablet (near, tip, barrel button, away)
+// instead. What the screen shows after each flip or mode set: its first
+// row's first two pixels and the last one's last, written to $FAKE_DRM_DUMP.
 //
 //     cc -shared -fPIC -O2 tests/fake_drm.c -o /tmp/fake_drm.so -ldl
 //     LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- live
+//     FAKE_DRM_TOUCH=1 LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- touch
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -27,7 +30,9 @@
 #define BUFFERS 8
 
 static int card_read = -1, card_write = -1;
-static int input_read = -1, input_write = -1;
+// event5, event6, event7: keyboard-mouse, touch screen, pen
+enum { KEYS_MOUSE, TOUCH, PEN, INPUTS };
+static int input_read[INPUTS] = { -1, -1, -1 }, input_write[INPUTS] = { -1, -1, -1 };
 static struct drm_mode_modeinfo modes[2];
 static struct { void *memory; size_t size; uint32_t width, height, pitch, fb; } dumb[BUFFERS];
 static uint32_t shown_fb = 99, shown_w, shown_h;
@@ -63,7 +68,22 @@ static void dump(void) {
 }
 
 static int fake_card(const char *path) { return path && strcmp(path, "/dev/dri/card0") == 0; }
-static int fake_input(const char *path) { return path && strcmp(path, "/dev/input/event5") == 0; }
+// Which pretend input the path is (-1: none).
+static int fake_input(const char *path) {
+    if (!path) return -1;
+    int touch = getenv("FAKE_DRM_TOUCH") != NULL;
+    if (!touch && strcmp(path, "/dev/input/event5") == 0) return KEYS_MOUSE;
+    if (touch && strcmp(path, "/dev/input/event6") == 0) return TOUCH;
+    if (touch && strcmp(path, "/dev/input/event7") == 0) return PEN;
+    return -1;
+}
+
+static int input_of_fd(int fd) {
+    for (int i = 0; i < INPUTS; i++) {
+        if (fd >= 0 && fd == input_read[i]) return i;
+    }
+    return -1;
+}
 
 static void put(int fd, int type, int code, int value) {
     struct input_event e = { .type = type, .code = code, .value = value };
@@ -81,27 +101,51 @@ static int open_card(void) {
     return card_read;
 }
 
-static int open_input(void) {
-    if (input_read >= 0) { errno = EBUSY; return -1; }
+static void syn(int w) { put(w, EV_SYN, SYN_REPORT, 0); }
+
+static int open_input(int which) {
+    if (input_read[which] >= 0) { errno = EBUSY; return -1; }
     int fds[2];
     if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
-    input_read = fds[0];
-    input_write = fds[1];
-    // A, a move, a left click
-    put(input_write, EV_KEY, KEY_A, 1); put(input_write, EV_SYN, SYN_REPORT, 0);
-    put(input_write, EV_KEY, KEY_A, 0); put(input_write, EV_SYN, SYN_REPORT, 0);
-    put(input_write, EV_REL, REL_X, 10); put(input_write, EV_REL, REL_Y, 5); put(input_write, EV_SYN, SYN_REPORT, 0);
-    put(input_write, EV_KEY, BTN_LEFT, 1); put(input_write, EV_SYN, SYN_REPORT, 0);
-    put(input_write, EV_KEY, BTN_LEFT, 0); put(input_write, EV_SYN, SYN_REPORT, 0);
-    put(input_write, EV_REL, REL_WHEEL, -1); put(input_write, EV_SYN, SYN_REPORT, 0);
-    return input_read;
+    input_read[which] = fds[0];
+    int w = input_write[which] = fds[1];
+    if (which == KEYS_MOUSE) {
+        // A, a move, a left click
+        put(w, EV_KEY, KEY_A, 1); syn(w);
+        put(w, EV_KEY, KEY_A, 0); syn(w);
+        put(w, EV_REL, REL_X, 10); put(w, EV_REL, REL_Y, 5); syn(w);
+        put(w, EV_KEY, BTN_LEFT, 1); syn(w);
+        put(w, EV_KEY, BTN_LEFT, 0); syn(w);
+        put(w, EV_REL, REL_WHEEL, -1); syn(w);
+    } else if (which == TOUCH) {
+        // axes 0 to 1000: a finger in the middle, another bottom left, the
+        // first moves right, both lift
+        put(w, EV_ABS, ABS_MT_SLOT, 0); put(w, EV_ABS, ABS_MT_TRACKING_ID, 5);
+        put(w, EV_ABS, ABS_MT_POSITION_X, 500); put(w, EV_ABS, ABS_MT_POSITION_Y, 500); put(w, EV_ABS, ABS_MT_PRESSURE, 255);
+        put(w, EV_KEY, BTN_TOUCH, 1); syn(w);
+        put(w, EV_ABS, ABS_MT_SLOT, 1); put(w, EV_ABS, ABS_MT_TRACKING_ID, 6);
+        put(w, EV_ABS, ABS_MT_POSITION_X, 0); put(w, EV_ABS, ABS_MT_POSITION_Y, 1000); syn(w);
+        put(w, EV_ABS, ABS_MT_SLOT, 0); put(w, EV_ABS, ABS_MT_POSITION_X, 1000); syn(w);
+        put(w, EV_ABS, ABS_MT_TRACKING_ID, -1); syn(w);
+        put(w, EV_ABS, ABS_MT_SLOT, 1); put(w, EV_ABS, ABS_MT_TRACKING_ID, -1); put(w, EV_KEY, BTN_TOUCH, 0); syn(w);
+    } else {
+        // axes 0 to 2000, pressure to 1023: comes near in the middle, the
+        // tip down, the barrel button, both up, away
+        put(w, EV_KEY, BTN_TOOL_PEN, 1); put(w, EV_ABS, ABS_X, 1000); put(w, EV_ABS, ABS_Y, 1000);
+        put(w, EV_ABS, ABS_TILT_X, 30); put(w, EV_ABS, ABS_TILT_Y, -20); syn(w);
+        put(w, EV_KEY, BTN_TOUCH, 1); put(w, EV_ABS, ABS_PRESSURE, 1023); syn(w);
+        put(w, EV_KEY, BTN_STYLUS, 1); syn(w);
+        put(w, EV_KEY, BTN_STYLUS, 0); put(w, EV_KEY, BTN_TOUCH, 0); put(w, EV_ABS, ABS_PRESSURE, 0); syn(w);
+        put(w, EV_KEY, BTN_TOOL_PEN, 0); syn(w);
+    }
+    return input_read[which];
 }
 
 int open(const char *path, int flags, ...) {
     static int (*real)(const char *, int, ...);
     if (!real) real = dlsym(RTLD_NEXT, "open");
     if (fake_card(path)) return open_card();
-    if (fake_input(path)) return open_input();
+    if (fake_input(path) >= 0) return open_input(fake_input(path));
     va_list ap;
     va_start(ap, flags);
     int mode = va_arg(ap, int);
@@ -123,9 +167,10 @@ int close(int fd) {
     if (fd >= 0 && fd == card_read) {
         real(card_write);
         card_read = card_write = -1;
-    } else if (fd >= 0 && fd == input_read) {
-        real(input_write);
-        input_read = input_write = -1;
+    } else if (input_of_fd(fd) >= 0) {
+        int i = input_of_fd(fd);
+        real(input_write[i]);
+        input_read[i] = input_write[i] = -1;
     }
     return real(fd);
 }
@@ -134,11 +179,42 @@ static void set_bit(unsigned char *bits, size_t len, int n) {
     if ((size_t)n / 8 < len) bits[n / 8] |= 1 << (n % 8);
 }
 
-static int input_ioctl(unsigned long request, void *arg) {
+static int input_ioctl(int which, unsigned long request, void *arg) {
     size_t size = (request >> 16) & 0x3fff;
     if (((request >> 8) & 0xff) != 'E') { errno = ENOTTY; return -1; }
     unsigned nr = request & 0xff;
     memset(arg, 0, size);
+    if (which != KEYS_MOUSE) {
+        int pen = which == PEN;
+        if (nr == 0x20) {                   // the kinds
+            set_bit(arg, size, EV_KEY);
+            set_bit(arg, size, EV_ABS);
+        } else if (nr == 0x21) {            // keys: BTN_TOUCH, and the pen's tools and buttons
+            set_bit(arg, size, BTN_TOUCH);
+            if (pen) { set_bit(arg, size, BTN_TOOL_PEN); set_bit(arg, size, BTN_TOOL_RUBBER); set_bit(arg, size, BTN_STYLUS); set_bit(arg, size, BTN_STYLUS2); }
+        } else if (nr == 0x23) {            // axes
+            if (pen) {
+                set_bit(arg, size, ABS_X); set_bit(arg, size, ABS_Y); set_bit(arg, size, ABS_PRESSURE);
+                set_bit(arg, size, ABS_TILT_X); set_bit(arg, size, ABS_TILT_Y);
+            } else {
+                set_bit(arg, size, ABS_X); set_bit(arg, size, ABS_Y); set_bit(arg, size, ABS_MT_SLOT);
+                set_bit(arg, size, ABS_MT_POSITION_X); set_bit(arg, size, ABS_MT_POSITION_Y);
+                set_bit(arg, size, ABS_MT_TRACKING_ID); set_bit(arg, size, ABS_MT_PRESSURE);
+            }
+        } else if (nr == 0x09) {            // properties: on the screen (the touch screen)
+            if (!pen) set_bit(arg, size, INPUT_PROP_DIRECT);
+        } else if (nr >= 0x40 && nr < 0x80) {   // EVIOCGABS: the axis' range
+            struct input_absinfo *info = arg;
+            int axis = nr - 0x40;
+            info->minimum = 0;
+            info->maximum = pen ? (axis == ABS_PRESSURE ? 1023 : axis == ABS_TILT_X || axis == ABS_TILT_Y ? 64 : 2000)
+                                : (axis == ABS_MT_PRESSURE ? 255 : axis == ABS_MT_SLOT ? 9 : 1000);
+            if (axis == ABS_TILT_X || axis == ABS_TILT_Y) info->minimum = -64;
+        } else if (nr == 0x06) {
+            snprintf(arg, size, pen ? "Pretend pen" : "Pretend touch screen");
+        }
+        return 0;
+    }
     if (nr == 0x20) {                       // EVIOCGBIT(0): the kinds
         set_bit(arg, size, EV_KEY);
         set_bit(arg, size, EV_REL);
@@ -269,7 +345,7 @@ int ioctl(int fd, unsigned long request, ...) {
     void *arg = va_arg(ap, void *);
     va_end(ap);
     if (fd >= 0 && fd == card_read) return card_ioctl(request, arg);
-    if (fd >= 0 && fd == input_read) return input_ioctl(request, arg);
+    if (input_of_fd(fd) >= 0) return input_ioctl(input_of_fd(fd), request, arg);
     return real(fd, request, arg);
 }
 

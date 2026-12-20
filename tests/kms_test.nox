@@ -156,12 +156,98 @@ live := proc() {
     if shown(dump)? => s: { check(s[0] == 640, "the console's own picture back") }
 };
 
+finger_letter := proc(phase: types.FingerPhase) -> u8 {
+    switch phase {
+        .down do { return 'D' }
+        .moved do { return 'M' }
+        .up do { return 'U' }
+        .cancelled do { return 'C' }
+    }
+    return '?';
+};
+
+pen_letter := proc(phase: types.PenPhase) -> u8 {
+    switch phase {
+        .near do { return 'n' }
+        .away do { return 'a' }
+        .down do { return 'd' }
+        .up do { return 'u' }
+        .moved do { return 'm' }
+        .button do { return 'b' }
+    }
+    return '?';
+};
+
+// A touch screen and a pen (FAKE_DRM_TOUCH: event6 and event7): fingers
+// with their ids, the first as the mouse, the pen's phases, as the mouse
+// too.
+touch := proc() {
+    win: media.Window = undefined;
+    switch media.Window.open(.{ .title = "kms"&, .size = [640, 480] }) {
+        .ok => w: do { win = w }
+        .err => why: do {
+            check(false, f"opened: {why.describe()}");
+            return;
+        }
+    }
+    events: [64]types.Event = undefined;
+    fingers: [8]u8 = [0].repeat(8);
+    nf: usize = 0;
+    pens: [12]u8 = [0].repeat(12);
+    np: usize = 0;
+    finger_mouse: usize = 0;
+    pen_mouse: usize = 0;
+    for e: in win mut&.poll(events mut&[..]) {
+        switch e* {
+            .finger => f: do {
+                if nf < fingers.len {
+                    fingers[nf] = finger_letter(f.phase);
+                    if f.id & 1 == 1 { fingers[nf] += 32 }      // the second finger in lower case
+                    nf += 1;
+                }
+                if f.id == 256 and f.phase == .down {
+                    check(f.x == 319.5 and f.y == 239.5 and f.pressure == 1.0, f"the first finger: {f.x} {f.y} {f.pressure}");
+                }
+                if f.id == 257 and f.phase == .down {
+                    check(f.x == 0.0 and f.y == 479.0, f"the second finger: {f.x} {f.y}");
+                }
+                if f.id == 256 and f.phase == .moved { check(f.x == 639.0, f"moved to {f.x}") }
+            }
+            .pen => p: do {
+                if np < pens.len {
+                    pens[np] = pen_letter(p.phase);
+                    np += 1;
+                }
+                if p.phase == .down {
+                    check(p.x == 319.5 and p.pressure == 1.0 and p.tilt[0] == 30.0 and p.tilt[1] == -20.0, f"the tip: {p.x} {p.pressure} {p.tilt[0]} {p.tilt[1]}");
+                }
+            }
+            .button => b: do {
+                switch b.source {
+                    .finger do { finger_mouse += 1; check(b.button == .left, "a finger is the left button") }
+                    .pen do { pen_mouse += 1 }
+                    .mouse do { check(false, "a mouse button from the touch screen") }
+                }
+            }
+            else { }
+        }
+    }
+    check((*str).from_unchecked(fingers&[0..nf]).eq("DdMUu"&), f"fingers: {(*str).from_unchecked(fingers&[0..nf])}");
+    check((*str).from_unchecked(pens&[0..np]).eq("nmmdbmuba"&), f"pen: {(*str).from_unchecked(pens&[0..np])}");
+    check(finger_mouse == 2, f"the first finger pressed and let go: {finger_mouse}");
+    check(pen_mouse == 4, f"the tip and the barrel button pressed and let go: {pen_mouse}");
+    win mut&.close();
+};
+
 main := proc() {
     sizes();
     layout();
     args := std.process.args();
     if args.len > 1 and args[1]*.eq("live"&) {
         live();
+    }
+    if args.len > 1 and args[1]*.eq("touch"&) {
+        touch();
     }
     println(f"{failed} failed");
     if failed > 0 { std.exit(1) }
