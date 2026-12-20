@@ -11,6 +11,7 @@ std := import("std.nox");
 using std.prelude;
 wayland := import("../platform/wayland.nox");
 decor := import("../platform/decor.nox");
+types := import("../platform/types.nox");
 
 static failed: usize = 0;
 
@@ -141,6 +142,47 @@ test_window := proc() {
     win mut&.set_borderless(false);
     check(s*.framed, "and back");
     win mut&.present(pixels, 400, 300);
+    test_others(win mut&, pixels);
+};
+
+// Other windows on the same connection: a second one, a modal dialog and
+// a tooltip, each its own surface; their events go to them; the first
+// window forgets each one it closes.
+test_others := proc(win: *mut wayland.Window, pixels: *mut []u32) {
+    s := win*.s;
+    other: wayland.Window = undefined;
+    switch win.open_window(.{ .title = "second"&, .size = [200, 120] }) {
+        .ok => w: do { other = w }
+        .err => why: do { check(false, f"open_window: {why.describe()}"); return }
+    }
+    check(other.s*.root == s and s*.others[0] == other.s, "the second window is the first's");
+    check(other.s*.surface != s*.surface and other.s*.toplevel != null, "a toplevel of its own");
+    check(other&.size()[0] == 200 and other&.size()[1] == 120, f"its size: {other&.size()[0]} x {other&.size()[1]}");
+    check(s.owner_of(other.s*.surface) == other.s and s.owner_of(s*.surface) == s, "surfaces map to their windows");
+    other mut&.present(pixels[0..200 * 120], 200, 120);
+    dialog: wayland.Window = undefined;
+    switch win.open_window(.{ .title = "dialog"&, .size = [160, 90], .kind = .dialog, .modal = true }) {
+        .ok => w: do { dialog = w }
+        .err => why: do { check(false, f"a dialog: {why.describe()}"); return }
+    }
+    check(dialog.s*.modal and s.blocker() == dialog.s, "a modal dialog blocks its opener");
+    check(other.s.blocker() == null, "but not the other window");
+    tip: wayland.Window = undefined;
+    switch win.open_window(.{ .title = "tip"&, .size = [80, 24], .kind = .tooltip, .position = [10, 10] }) {
+        .ok => w: do { tip = w }
+        .err => why: do { check(false, f"a tooltip: {why.describe()}"); return }
+    }
+    check(tip.s*.popup != null and tip.s*.toplevel == null, "a tooltip is a popup");
+    check(tip&.size()[0] == 80 and tip&.size()[1] == 24, f"the tooltip's size: {tip&.size()[0]} x {tip&.size()[1]}");
+    tip mut&.present(pixels[0..80 * 24], 80, 24);
+    events: [16]types.Event = undefined;
+    _ = win.poll(events mut&[..]);
+    _ = tip mut&.poll(events mut&[..]);
+    tip mut&.close();
+    dialog mut&.close();
+    check(s.blocker() == null, "the dialog's close unblocks");
+    other mut&.close();
+    for o: in s*.others& { check(o* == null, "every other window forgotten") }
 };
 
 main := proc() {

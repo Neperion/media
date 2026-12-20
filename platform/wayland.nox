@@ -118,8 +118,9 @@ KIND_FRAME: u8 = 20;
 KIND_PRIMARY_DEVICE: u8 = 21;
 KIND_PRIMARY_OFFER: u8 = 22;
 KIND_PRIMARY_SOURCE: u8 = 23;
+KIND_POPUP: u8 = 24;
 
-static kinds: [24]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+static kinds: [25]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
 static linked: bool = false;
 
 // Whether a Wayland compositor is there to talk to (WAYLAND_DISPLAY, or
@@ -183,6 +184,7 @@ Drawn := struct {
 
 MAX_OUTPUTS := 8;
 MAX_OFFERS := 6;
+OTHERS := 15;                               // windows besides the first on one connection
 QUEUE := 256;
 
 State := struct {
@@ -208,6 +210,7 @@ State := struct {
     output_manager: ?*mut Proxy = null,
     subcompositor: ?*mut Proxy = null,
     alpha_manager: ?*mut Proxy = null,
+    dialog_manager: ?*mut Proxy = null,     // xdg-dialog-v1 (modal dialogs)
     // the window
     surface: ?*mut Proxy = null,
     xdg_surface: ?*mut Proxy = null,
@@ -334,6 +337,23 @@ State := struct {
     sound_watch: sndwatch.SoundWatch = .{ },
     token: ?*mut Proxy = null,
     frame: ?*mut Proxy = null,              // the last picture's frame callback, until the compositor says it's shown
+    // several windows: the first window's State has the connection, the
+    // seat's devices and the others; theirs share them
+    root: ?*mut State = null,               // the first window's (null: this is it)
+    opener: ?*mut State = null,
+    kind: types.WindowKind = .normal,
+    modal: bool = false,
+    popup: ?*mut Proxy = null,              // a popup menu's or a tooltip's xdg_popup
+    xdg_dialog: ?*mut Proxy = null,
+    buttons_down: u8 = 0,                   // the buttons whose press was told (a release without one isn't)
+    // the first window's alone
+    others: [OTHERS]?*mut State = [null].repeat(OTHERS),
+    menus: [OTHERS]?*mut State = [null].repeat(OTHERS),    // the popup menus open, the newest last
+    menu_count: usize = 0,
+    pointer_to: ?*mut State = null,         // the window the pointer is over
+    keyboard_to: ?*mut State = null,        // the window the keyboard is on
+    grab_serial: u32 = 0,                   // the last press's (a popup menu's grab needs one)
+    pushes: u32 = 0,                        // events pushed to any of the windows (a wait ends on one)
 };
 
 Window := struct {
@@ -378,6 +398,8 @@ text_of := proc(s: ?c.str) -> *[]u8 {
 
 State.push := proc(this: *mut Self, e: Event) {
     if this*.count == QUEUE { return }
+    hub := this.hub();
+    hub*.pushes = u32.wrapping.add(hub*.pushes, 1);
     this*.queue[(this*.first + this*.count) % QUEUE] = e;
     this*.count += 1;
 };
@@ -388,6 +410,136 @@ State.pop := proc(this: *mut Self) -> ?Event {
     this*.first = (this*.first + 1) % QUEUE;
     this*.count -= 1;
     return e;
+};
+
+// ---- several windows
+
+// The first window's State: the connection's, which keeps the others.
+State.hub := proc(this: *mut Self) -> *mut Self {
+    return this*.root? orelse this;
+};
+
+// Whether a surface is the window's own or a piece of its frame.
+State.owns := proc(this: *Self, surface: *mut Proxy) -> bool {
+    if this*.surface == surface { return true }
+    for piece: in this*.pieces& {
+        if piece*.surface == surface { return true }
+    }
+    return false;
+};
+
+// The window a surface is of (the first one when none is).
+State.owner_of := proc(this: *mut Self, surface: ?*mut Proxy) -> *mut Self {
+    hub := this.hub();
+    x := surface? orelse return hub;
+    for o: in hub*.others& {
+        if o*? => other: { if other.owns(x) { return other } }
+    }
+    return hub;
+};
+
+// The modal dialog open over this window, if one is.
+State.blocker := proc(this: *mut Self) -> ?*mut Self {
+    hub := this.hub();
+    for o: in hub*.others& {
+        if o*? => other: {
+            if other*.modal { if other*.opener? => op: { if op == this { return other } } }
+        }
+    }
+    return null;
+};
+
+// The newest popup menu open.
+State.top_menu := proc(this: *mut Self) -> ?*mut Self {
+    hub := this.hub();
+    if hub*.menu_count == 0 { return null }
+    return hub*.menus[hub*.menu_count - 1];
+};
+
+// Whether one of the program's windows has the keyboard (pads follow it).
+State.app_focused := proc(this: *mut Self) -> bool {
+    hub := this.hub();
+    if hub*.focused { return true }
+    for o: in hub*.others& {
+        if o*? => other: { if other*.focused { return true } }
+    }
+    return false;
+};
+
+// The pointer's events, to the window it is over. A press away from the
+// newest popup menu dismisses it (the compositor says so itself for a
+// press away from the program's windows); a window under a modal dialog
+// gets none, and a press on it brings the dialog forward.
+State.route_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    if opcode == 0 { this*.pointer_to = this.owner_of(args[1]*.o) }
+    to := this*.pointer_to? orelse return;
+    if opcode == 1 { this*.pointer_to = null }
+    blocker := to.blocker();
+    if opcode == 3 {                    // button: serial, time, button, state
+        down := args[3]*.u != 0;
+        code := args[2]*.u;
+        bit: u8 = 0;
+        if code >= 0x110 and code < 0x118 { bit = u8.from(1) << u3.truncate(code - 0x110) }
+        if down {
+            this*.grab_serial = args[0]*.u;
+            if this.top_menu()? => menu: { if menu != to { menu.push(.dismissed) } }
+            if blocker? => b: {
+                Window.flash(Window{ .s = b } mut&);
+                return;
+            }
+            to*.buttons_down |= bit;
+        } else {
+            if to*.buttons_down & bit == 0 { return }
+            to*.buttons_down &= ~bit;
+        }
+    } else if blocker != null and opcode != 0 and opcode != 1 and opcode != 5 {
+        return;
+    }
+    to.on_pointer(opcode, args);
+    if to != this { this*.serial = to*.serial }
+};
+
+// The keyboard's events, to the window it is on; the keymap, modifiers
+// and repeat rate are every window's.
+State.route_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    switch opcode {
+        1 do {                          // enter
+            to := this.owner_of(args[1]*.o);
+            this*.keyboard_to = to;
+            if to != this {
+                to*.keys = this*.keys;
+                to*.mod_mask = this*.mod_mask;
+                to*.group = this*.group;
+                to*.mods = this*.mods;
+            }
+            to.on_keyboard(opcode, args);
+        }
+        2 do {                          // leave
+            to := this*.keyboard_to? orelse return;
+            this*.keyboard_to = null;
+            to.on_keyboard(opcode, args);
+        }
+        3 do {                          // key: a window under a modal dialog gets no presses
+            to := this*.keyboard_to? orelse return;
+            down := args[3]*.u != 0;
+            if down {
+                this*.grab_serial = args[0]*.u;
+                if to.blocker() != null { return }
+            } else {
+                at := usize.from(Key.tag_of(keymap.from_evdev(args[2]*.u)));
+                if at < 256 and !to*.held[at] { return }
+            }
+            to.on_keyboard(opcode, args);
+            if to != this { this*.serial = to*.serial }
+        }
+        4, 5 do {                       // modifiers, repeat info
+            this.on_keyboard(opcode, args);
+            for o: in this*.others& {
+                if o*? => other: { other.on_keyboard(opcode, args) }
+            }
+        }
+        else { this.on_keyboard(opcode, args) }
+    }
 };
 
 // Every object's events come here: its kind (the byte `implementation`
@@ -419,8 +571,8 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
         7 do { state.on_output(proxy, opcode, args) }
         8 do { state.on_xdg_output(proxy, opcode, args) }
         9 do { if opcode == p.WL_SEAT_CAPABILITIES_EVENT { state.on_seat(args[0]*.u) } }
-        10 do { state.on_pointer(opcode, args) }
-        11 do { state.on_keyboard(opcode, args) }
+        10 do { state.route_pointer(opcode, args) }
+        11 do { state.route_keyboard(opcode, args) }
         12 do {
             for b: in state*.buffers mut& {
                 if b*.proxy == proxy { b*.busy = false }
@@ -457,6 +609,14 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
                 } }
                 destroy(state*.token, p.XDG_ACTIVATION_TOKEN_V1_DESTROY);
                 state*.token = null;
+            }
+        }
+        24 do {
+            // a popup's place and size, or its end (a press away from the program's windows)
+            if opcode == p.XDG_POPUP_CONFIGURE_EVENT {
+                state*.pending_size = [args[2]*.i, args[3]*.i];
+            } else if opcode == p.XDG_POPUP_POPUP_DONE_EVENT {
+                state.push(.dismissed);
             }
         }
         20 do {
@@ -534,6 +694,8 @@ State.on_registry := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
         this*.warper = bind(this, registry, name, p.wp_pointer_warp_v1&, 1, KIND_IGNORED);
     } else if what.eq("xdg_toplevel_icon_manager_v1"&) {
         this*.icon_manager = bind(this, registry, name, p.xdg_toplevel_icon_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("xdg_wm_dialog_v1"&) {
+        this*.dialog_manager = bind(this, registry, name, p.xdg_wm_dialog_v1&, 1, KIND_IGNORED);
     } else if what.eq("zxdg_output_manager_v1"&) {
         this*.output_manager = bind(this, registry, name, p.zxdg_output_manager_v1&, at_most(offered, 3), KIND_IGNORED);
         for o: in this*.outputs mut& { this.describe_output(o) }
@@ -1618,65 +1780,15 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     }
     state* = .{ .display = display };
     this := Self{ .s = state };
-    state*.scaled = options.scaled;
-    state*.resizable = options.resizable;
-    state*.min_size = options.min_size;
-    state*.max_size = options.max_size;
-    state*.borderless = options.borderless;
-    state*.transparent = options.transparent;
     state*.registry = wl_proxy_marshal_flags(display, p.WL_DISPLAY_GET_REGISTRY, p.wl_registry&, version_of(display), 0, usize.from(0));
     if state*.registry? => r: { listen(state, r, KIND_REGISTRY) }
     _ = wl_display_roundtrip(display);      // the globals
     _ = wl_display_roundtrip(display);      // what binding them said (the seat's capabilities, outputs)
     if state*.compositor == null or state*.wm_base == null or state*.shm == null { return this mut&.fail("the Wayland compositor has no xdg-shell"&) }
-    compositor := state*.compositor?;
-    state*.surface = make(state, compositor, p.WL_COMPOSITOR_CREATE_SURFACE, p.wl_surface&, KIND_SURFACE);
-    if state*.surface == null { return this mut&.fail("can't make a Wayland surface"&) }
-    surface := state*.surface?;
-    if state*.fractional_manager? => m: {
-        state*.fractional = wl_proxy_marshal_flags(m, p.WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE, p.wp_fractional_scale_v1&, version_of(m), 0, usize.from(0), surface);
-        if state*.fractional? => f: { listen(state, f, KIND_FRACTIONAL) }
-    }
-    if state*.viewporter? => v: {
-        state*.viewport = wl_proxy_marshal_flags(v, p.WP_VIEWPORTER_GET_VIEWPORT, p.wp_viewport&, version_of(v), 0, usize.from(0), surface);
-    }
-    wm := state*.wm_base?;
-    state*.xdg_surface = wl_proxy_marshal_flags(wm, p.XDG_WM_BASE_GET_XDG_SURFACE, p.xdg_surface&, version_of(wm), 0, usize.from(0), surface);
-    if state*.xdg_surface == null { return this mut&.fail("can't make an xdg surface"&) }
-    xs := state*.xdg_surface?;
-    listen(state, xs, KIND_XDG_SURFACE);
-    state*.toplevel = make(state, xs, p.XDG_SURFACE_GET_TOPLEVEL, p.xdg_toplevel&, KIND_TOPLEVEL);
-    if state*.toplevel == null { return this mut&.fail("can't make an xdg toplevel"&) }
-    top := state*.toplevel?;
-    state*.app = system.AppId.of(options.app_id);
-    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_APP_ID, null, version_of(top), 0, state*.app.bytes[&]);
-    this&.set_title(options.title);
-    // the desktop's decorations, where it draws them
-    if state*.decoration_manager? => m: {
-        state*.decoration = wl_proxy_marshal_flags(m, p.ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, p.zxdg_toplevel_decoration_v1&, version_of(m), 0, usize.from(0), top);
-        if state*.decoration? => d: {
-            listen(state, d, KIND_DECORATION);
-            mode: u32 = 1 if options.borderless else 2;
-            _ = wl_proxy_marshal_flags(d, p.ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, null, version_of(d), 0, mode);
-        }
-    }
-    // the size: logical units; an unscaled window's pixels are kept once the scale is known
-    state*.pixels_asked = options.size;
-    state*.logical = [std.math.max(options.size[0], 1), std.math.max(options.size[1], 1)];
-    state*.area = state*.logical;
-    state.set_limits();
-    if options.fullscreen { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_FULLSCREEN, null, version_of(top), 0, usize.from(0)) }
-    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0);
-    // until the first configure: then the window can be drawn
-    tries := 0;
-    while !state*.configured and tries < 50 {
-        if wl_display_roundtrip(display) < 0 { break }
-        tries += 1;
-    }
-    if !state*.configured { return this mut&.fail("the Wayland compositor didn't configure the window"&) }
-    _ = wl_display_roundtrip(display);      // the scale it has
-    state*.count = 0;                       // (what that said, the window starts with)
-    state*.screens_dirty = false;
+    plain := options;
+    plain.kind = .normal;                   // (the first window has no opener)
+    plain.modal = false;
+    if state.make_window(plain, null)? => why: { return this mut&.fail(why) }
     // gamepad mappings: Linux's lines, and SDL's variable's
     state*.pads.platform = "Linux"&;
     if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
@@ -1685,14 +1797,212 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     return this;
 };
 
+// Another window on this one's connection. It shares the compositor's
+// globals and the seat's pointer and keyboard (their events come to the
+// first window's State, which hands them to the window whose surface
+// they are on); pads, the input method, drops and the portal stay the
+// first window's, and its clipboard is every window's.
+Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
+    opener := this*.s;
+    hub := opener.hub();
+    slot: ?usize = null;
+    for o: in hub*.others&, i: in 0.. {
+        if o* == null {
+            slot = i;
+            break;
+        }
+    }
+    at := slot? orelse return .{ .window = "too many windows open on one connection"& };
+    a := std.heap.allocator;
+    state: *mut State = undefined;
+    if a.create(State).ok => made: { state = made } else { return .out_of_memory }
+    state* = .{ .display = hub*.display };
+    // the globals and the seat's devices (the first window's: never destroyed here)
+    state*.compositor = hub*.compositor;
+    state*.shm = hub*.shm;
+    state*.wm_base = hub*.wm_base;
+    state*.seat = hub*.seat;
+    state*.viewporter = hub*.viewporter;
+    state*.fractional_manager = hub*.fractional_manager;
+    state*.shape_manager = hub*.shape_manager;
+    state*.decoration_manager = hub*.decoration_manager;
+    state*.activation = hub*.activation;
+    state*.idle_manager = hub*.idle_manager;
+    state*.relative_manager = hub*.relative_manager;
+    state*.constraints = hub*.constraints;
+    state*.warper = hub*.warper;
+    state*.icon_manager = hub*.icon_manager;
+    state*.subcompositor = hub*.subcompositor;
+    state*.alpha_manager = hub*.alpha_manager;
+    state*.dialog_manager = hub*.dialog_manager;
+    state*.pointer = hub*.pointer;
+    state*.keyboard = hub*.keyboard;
+    state*.shape_device = hub*.shape_device;
+    state*.outputs = hub*.outputs;
+    for o: in state*.outputs mut& { o*.entered = false }
+    state*.keys = hub*.keys;
+    state*.mod_mask = hub*.mod_mask;
+    state*.group = hub*.group;
+    state*.mods = hub*.mods;
+    state*.repeat_rate = hub*.repeat_rate;
+    state*.repeat_delay = hub*.repeat_delay;
+    state*.text_on = null;                  // (the input method is the first window's)
+    state*.root = hub;
+    state*.opener = opener;
+    hub*.others[at] = state;
+    if state.make_window(options, opener)? => why: {
+        state.close_other();
+        return .{ .no_display = why };
+    }
+    if state*.kind == .popup_menu and hub*.menu_count < OTHERS {
+        hub*.menus[hub*.menu_count] = state;
+        hub*.menu_count += 1;
+    }
+    return Self{ .s = state };
+};
+
+// The window's surface and role, until the compositor configures it.
+// `opener`: the window another one is opened from (its kind is then
+// what `options` says).
+State.make_window := proc(this: *mut Self, options: WindowOptions, opener: ?*mut Self) -> ?*str {
+    state := this;
+    display := state*.display;
+    kind := options.kind;
+    floating := kind == .popup_menu or kind == .tooltip;
+    state*.kind = kind;
+    state*.modal = options.modal and kind == .dialog;
+    state*.scaled = options.scaled;
+    state*.resizable = options.resizable and !floating;
+    state*.min_size = options.min_size;
+    state*.max_size = options.max_size;
+    state*.borderless = options.borderless or floating;
+    state*.transparent = options.transparent;
+    compositor := state*.compositor? orelse return "the Wayland compositor has no wl_compositor"&;
+    state*.surface = make(state, compositor, p.WL_COMPOSITOR_CREATE_SURFACE, p.wl_surface&, KIND_SURFACE);
+    surface := state*.surface? orelse return "can't make a Wayland surface"&;
+    if state*.fractional_manager? => m: {
+        state*.fractional = wl_proxy_marshal_flags(m, p.WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE, p.wp_fractional_scale_v1&, version_of(m), 0, usize.from(0), surface);
+        if state*.fractional? => f: { listen(state, f, KIND_FRACTIONAL) }
+    }
+    if state*.viewporter? => v: {
+        state*.viewport = wl_proxy_marshal_flags(v, p.WP_VIEWPORTER_GET_VIEWPORT, p.wp_viewport&, version_of(v), 0, usize.from(0), surface);
+    }
+    wm := state*.wm_base? orelse return "the Wayland compositor has no xdg-shell"&;
+    state*.xdg_surface = wl_proxy_marshal_flags(wm, p.XDG_WM_BASE_GET_XDG_SURFACE, p.xdg_surface&, version_of(wm), 0, usize.from(0), surface);
+    xs := state*.xdg_surface? orelse return "can't make an xdg surface"&;
+    listen(state, xs, KIND_XDG_SURFACE);
+    // the size: logical units; an unscaled window's pixels are kept once
+    // the scale is known (another window starts at its opener's)
+    k: f32 = 1.0;
+    if opener? => o: { k = o*.scale }
+    state*.scale = k;
+    state*.pixels_asked = options.size;
+    if options.scaled {
+        state*.logical = [std.math.max(options.size[0], 1), std.math.max(options.size[1], 1)];
+        state*.area = [std.math.max(u32.from(f32.from(state*.logical[0]) * k + 0.5), 1), std.math.max(u32.from(f32.from(state*.logical[1]) * k + 0.5), 1)];
+    } else {
+        state*.area = [std.math.max(options.size[0], 1), std.math.max(options.size[1], 1)];
+        state*.logical = [std.math.max(u32.from(f32.from(state*.area[0]) / k + 0.5), 1), std.math.max(u32.from(f32.from(state*.area[1]) / k + 0.5), 1)];
+    }
+    state*.app = system.AppId.of(options.app_id);
+    if floating and opener != null {
+        // a popup: placed from its opener's drawable area (the window
+        // geometry starts at the title bar media draws)
+        o := opener?;
+        oxs := o*.xdg_surface? orelse return "the opener has no xdg surface"&;
+        positioner := wl_proxy_marshal_flags(wm, p.XDG_WM_BASE_CREATE_POSITIONER, p.xdg_positioner&, version_of(wm), 0, usize.from(0))? orelse return "can't make an xdg positioner"&;
+        where := options.position? orelse [0, 0];
+        bar: i32 = decor.BAR if o*.framed else 0;
+        ow := i32.from(o*.logical[0]);
+        oh := i32.from(o*.logical[1]);
+        ax := std.math.clamp(i32.from(f32.from(where[0]) / o*.scale), 0, std.math.max(ow - 1, 0));
+        ay := std.math.clamp(i32.from(f32.from(where[1]) / o*.scale), 0, std.math.max(oh - 1, 0)) + bar;
+        v := version_of(positioner);
+        _ = wl_proxy_marshal_flags(positioner, p.XDG_POSITIONER_SET_SIZE, null, v, 0, i32.from(state*.logical[0]), i32.from(state*.logical[1]));
+        _ = wl_proxy_marshal_flags(positioner, p.XDG_POSITIONER_SET_ANCHOR_RECT, null, v, 0, ax, ay, i32.from(1), i32.from(1));
+        _ = wl_proxy_marshal_flags(positioner, p.XDG_POSITIONER_SET_ANCHOR, null, v, 0, u32.from(5));          // top left of that point
+        _ = wl_proxy_marshal_flags(positioner, p.XDG_POSITIONER_SET_GRAVITY, null, v, 0, u32.from(8));         // down and right of it
+        _ = wl_proxy_marshal_flags(positioner, p.XDG_POSITIONER_SET_CONSTRAINT_ADJUSTMENT, null, v, 0, u32.from(15));     // slid or flipped onto the screen
+        state*.popup = wl_proxy_marshal_flags(xs, p.XDG_SURFACE_GET_POPUP, p.xdg_popup&, version_of(xs), 0, usize.from(0), oxs, positioner);
+        destroy(positioner, p.XDG_POSITIONER_DESTROY);
+        popup := state*.popup? orelse return "can't make an xdg popup"&;
+        listen(state, popup, KIND_POPUP);
+        if kind == .popup_menu {
+            // the menu has the keyboard and the pointer until it closes
+            if state*.seat? => seat: { _ = wl_proxy_marshal_flags(popup, p.XDG_POPUP_GRAB, null, version_of(popup), 0, seat, state.hub()*.grab_serial) }
+        } else {
+            // a tooltip takes no input: the pointer goes through it
+            region := wl_proxy_marshal_flags(compositor, p.WL_COMPOSITOR_CREATE_REGION, p.wl_region&, version_of(compositor), 0, usize.from(0));
+            if region? => r: {
+                _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_SET_INPUT_REGION, null, version_of(surface), 0, r);
+                destroy(r, p.WL_REGION_DESTROY);
+            }
+        }
+    } else {
+        state*.toplevel = make(state, xs, p.XDG_SURFACE_GET_TOPLEVEL, p.xdg_toplevel&, KIND_TOPLEVEL);
+        top := state*.toplevel? orelse return "can't make an xdg toplevel"&;
+        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_APP_ID, null, version_of(top), 0, state*.app.bytes[&]);
+        Window.set_title(Window{ .s = state }&, options.title);
+        if opener? => o: {
+            if kind == .dialog {
+                // over its opener (the compositor keeps it there, and may centre it)
+                if o.toplevel_of()? => parent: { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_PARENT, null, version_of(top), 0, parent) }
+                if state*.modal { if state*.dialog_manager? => m: {
+                    state*.xdg_dialog = wl_proxy_marshal_flags(m, p.XDG_WM_DIALOG_V1_GET_XDG_DIALOG, p.xdg_dialog_v1&, version_of(m), 0, usize.from(0), top);
+                    if state*.xdg_dialog? => d: { _ = wl_proxy_marshal_flags(d, p.XDG_DIALOG_V1_SET_MODAL, null, version_of(d), 0) }
+                } }
+            }
+        }
+        // the desktop's decorations, where it draws them
+        if state*.decoration_manager? => m: {
+            state*.decoration = wl_proxy_marshal_flags(m, p.ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, p.zxdg_toplevel_decoration_v1&, version_of(m), 0, usize.from(0), top);
+            if state*.decoration? => d: {
+                listen(state, d, KIND_DECORATION);
+                mode: u32 = 1 if options.borderless else 2;
+                _ = wl_proxy_marshal_flags(d, p.ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, null, version_of(d), 0, mode);
+            }
+        }
+        state.set_limits();
+        if options.fullscreen { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_FULLSCREEN, null, version_of(top), 0, usize.from(0)) }
+    }
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0);
+    // until the first configure: then the window can be drawn
+    tries := 0;
+    while !state*.configured and tries < 50 {
+        if wl_display_roundtrip(display) < 0 { break }
+        tries += 1;
+    }
+    if !state*.configured { return "the Wayland compositor didn't configure the window"& }
+    _ = wl_display_roundtrip(display);      // the scale it has
+    state*.count = 0;                       // (what that said, the window starts with)
+    state*.screens_dirty = false;
+    return null;
+};
+
+// The toplevel a window is, or is inside (a popup's opener's).
+State.toplevel_of := proc(this: *mut Self) -> ?*mut Proxy {
+    if this*.toplevel? => top: { return top }
+    o := this*.opener? orelse return null;
+    return o.toplevel_of();
+};
+
 // Closes what was opened, and says why.
 Window.fail := proc(this: *mut Self, why: *str) -> Result(MediaError, Self) {
     this.close();
     return .{ .no_display = why };
 };
 
+// Closes the window. The first window's close ends the connection, and
+// closes the others still open with it (close those first).
 Window.close := proc(this: *mut Self) {
     s := this*.s;
+    if s*.root != null {
+        s.close_other();
+        return;
+    }
+    for o: in s*.others& {
+        if o*? => other: { other.close_other() }
+    }
     a := std.heap.allocator;
     if s*.captured { s.capture(false) }
     s*.evdev mut&.close_all();
@@ -1723,6 +2033,55 @@ Window.close := proc(this: *mut Self) {
     destroy(s*.cursor_surface, p.WL_SURFACE_DESTROY);
     _ = wl_display_flush(s*.display);
     wl_display_disconnect(s*.display);
+    a.destroy(s);
+};
+
+// Another window's close: its own objects go, the shared ones stay, and
+// the first window forgets it.
+State.close_other := proc(this: *mut Self) {
+    s := this;
+    hub := s.hub();
+    a := std.heap.allocator;
+    if s*.captured { s.capture(false) }
+    s.stop_text();
+    s*.preedit mut&.drop(a);
+    s*.preedit_next mut&.drop(a);
+    s*.commit_next mut&.drop(a);
+    for b: in s*.buffers mut& { Self.drop_buffer(b) }
+    Self.drop_buffer(s*.cursor_buffer mut&);
+    s.drop_custom();
+    for piece: in s*.pieces mut& { Self.drop_piece(piece) }
+    s*.fonts mut&.drop(a);
+    if s*.frame? => f: { wl_proxy_destroy(f) }
+    destroy(s*.token, p.XDG_ACTIVATION_TOKEN_V1_DESTROY);
+    destroy(s*.inhibitor, p.ZWP_IDLE_INHIBITOR_V1_DESTROY);
+    destroy(s*.alpha, p.WP_ALPHA_MODIFIER_SURFACE_V1_DESTROY);
+    destroy(s*.decoration, p.ZXDG_TOPLEVEL_DECORATION_V1_DESTROY);
+    destroy(s*.viewport, p.WP_VIEWPORT_DESTROY);
+    destroy(s*.fractional, p.WP_FRACTIONAL_SCALE_V1_DESTROY);
+    destroy(s*.xdg_dialog, p.XDG_DIALOG_V1_DESTROY);
+    destroy(s*.popup, p.XDG_POPUP_DESTROY);
+    destroy(s*.toplevel, p.XDG_TOPLEVEL_DESTROY);
+    destroy(s*.xdg_surface, p.XDG_SURFACE_DESTROY);
+    destroy(s*.surface, p.WL_SURFACE_DESTROY);
+    destroy(s*.cursor_surface, p.WL_SURFACE_DESTROY);
+    _ = wl_display_flush(s*.display);
+    // forgotten by the first window
+    for o: in hub*.others mut& {
+        if o*? => other: { if other == s { o* = null } }
+    }
+    kept: usize = 0;
+    for i: in 0..hub*.menu_count {
+        if hub*.menus[i]? => m: {
+            if m != s {
+                hub*.menus[kept] = m;
+                kept += 1;
+            }
+        }
+    }
+    hub*.menu_count = kept;
+    if hub*.pointer_to? => t: { if t == s { hub*.pointer_to = null } }
+    if hub*.keyboard_to? => t: { if t == s { hub*.keyboard_to = null } }
     a.destroy(s);
 };
 
@@ -2229,29 +2588,41 @@ Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
 
 Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
     s := this*.s;
-    _ = s*.sound_watch mut&.start();
+    hub := s.hub();
+    first := s*.root == null;           // (pads, sound devices and the portal are the first window's)
+    if first { _ = s*.sound_watch mut&.start() }
     s.pump(0);
-    while wait and s*.count == 0 and s*.pads.queued == 0 {
+    typing := hub*.keyboard_to? orelse hub;     // the window whose held key repeats
+    typing.repeat_keys(clock.seconds());
+    // a wait ends when an event comes for any of the windows (the program
+    // then looks at each)
+    pushes := hub*.pushes;
+    while wait and s*.count == 0 and s*.pads.queued == 0 and hub*.pushes == pushes {
         if wl_display_get_error(s*.display) != 0 { break }
         // until the next repeat, else a second (new pads are looked for meanwhile)
         ms: i32 = 8 if s*.hid&.any() else 1000;
-        if s*.repeat_code != 0 {
-            left := i32.from((s*.repeat_at - clock.seconds()) * 1000.0) + 1;
+        typing = hub*.keyboard_to? orelse hub;
+        if typing*.repeat_code != 0 {
+            left := i32.from((typing*.repeat_at - clock.seconds()) * 1000.0) + 1;
             ms = std.math.clamp(left, 0, ms);
         }
         s.pump(ms);
-        s.repeat_keys(clock.seconds());
-        s*.hid mut&.update(s*.pads mut&, clock.seconds());
-        s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
+        typing = hub*.keyboard_to? orelse hub;
+        typing.repeat_keys(clock.seconds());
+        if first {
+            s*.hid mut&.update(s*.pads mut&, clock.seconds());
+            s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
+            if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
+            if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
+            while s*.portal mut&.take()? => e: { s.push(e) }
+        }
+    }
+    if first {
         if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
         if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
         while s*.portal mut&.take()? => e: { s.push(e) }
+        if s*.portal mut&.appearance_changed()? => look: { s.push(.{ .appearance = look }) }
     }
-    s.repeat_keys(clock.seconds());
-    if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
-    if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
-    while s*.portal mut&.take()? => e: { s.push(e) }
-    if s*.portal mut&.appearance_changed()? => look: { s.push(.{ .appearance = look }) }
     if s*.screens_dirty {
         s*.screens_dirty = false;
         if s*.configured { s.push(.screens_changed) }
@@ -2263,7 +2634,8 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         n += 1;
     }
     _ = wl_display_flush(s*.display);
-    s*.pads mut&.focus(s*.focused);
+    if !first { return events[0..n] }
+    s*.pads mut&.focus(s.app_focused());
     s*.hid mut&.update(s*.pads mut&, clock.seconds());
     s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
     n = s*.pads mut&.take(events, n);
@@ -2341,7 +2713,7 @@ offer_kinds := proc(source: *mut Proxy, code: u32, store: *types.ClipStore) {
 
 // Puts the same thing in several forms (MIME types) on the clipboard.
 Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
-    s := this*.s;
+    s := this*.s.hub();               // (the first window's clipboard)
     manager := s*.data_manager? orelse return .{ .window = "the compositor has no clipboard"& };
     device := s*.data_device? orelse return .{ .window = "no seat for the clipboard"& };
     if !s*.clip mut&.set(items) {
@@ -2363,7 +2735,7 @@ Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) ->
 // Another program's comes through a pipe: this waits for it, a second at
 // most.
 Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
-    s := this*.s;
+    s := this*.s.hub();               // (the first window's clipboard)
     if s*.source != null { return kept_text(a, s*.clip&) }
     s.pump(0);
     o := s.offer_of(s*.selection)? orelse return null;
@@ -2381,7 +2753,7 @@ kept_text := proc(a: std.mem.Allocator, store: *types.ClipStore) -> Result(Media
 
 // The kinds (MIME types) the clipboard holds now, into `out`: their count.
 Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
-    s := this*.s;
+    s := this*.s.hub();               // (the first window's clipboard)
     out.clear();
     if s*.source != null {
         for i: in 0..s*.clip.count { out.add(s*.clip&.kind(i)) }
@@ -2397,7 +2769,7 @@ Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> us
 // The clipboard's bytes as `kind`, allocated with `a`; null when it
 // doesn't hold that kind.
 Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
-    s := this*.s;
+    s := this*.s.hub();               // (the first window's clipboard)
     if s*.source != null {
         found := s*.clip&.find(kind)? orelse return null;
         copy := a.alloc(u8, found.len).ok orelse return .out_of_memory;
@@ -2418,7 +2790,7 @@ Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str)
 // Puts `text` in the primary selection (what a middle click pastes), on
 // compositors that have one (zwp_primary_selection).
 Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
-    s := this*.s;
+    s := this*.s.hub();               // (the first window's clipboard)
     manager := s*.primary_manager? orelse return .{ .window = "the compositor has no primary selection"& };
     device := s*.primary_device? orelse return .{ .window = "no seat for the primary selection"& };
     items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
@@ -2439,7 +2811,7 @@ Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
 
 // The primary selection's text (allocated with `a`), null if none.
 Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
-    s := this*.s;
+    s := this*.s.hub();               // (the first window's clipboard)
     if s*.primary_source != null { return kept_text(a, s*.chosen_text&) }
     s.pump(0);
     o := s.offer_of(s*.primary_offer)? orelse return null;

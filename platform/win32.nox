@@ -147,6 +147,8 @@ extern "user32" AdjustWindowRectEx: proc.callconv(.winapi)(rect: *mut Rect, styl
 extern "user32" GetClientRect: proc.callconv(.winapi)(hwnd: Handle, rect: *mut Rect) -> i32;
 extern "user32" GetWindowRect: proc.callconv(.winapi)(hwnd: Handle, rect: *mut Rect) -> i32;
 extern "user32" ScreenToClient: proc.callconv(.winapi)(hwnd: Handle, point: *mut Point) -> i32;
+extern "user32" GetActiveWindow: proc.callconv(.winapi)() -> ?Handle;
+extern "user32" EnableWindow: proc.callconv(.winapi)(hwnd: Handle, enable: i32) -> i32;
 extern "user32" ClientToScreen: proc.callconv(.winapi)(hwnd: Handle, point: *mut Point) -> i32;
 extern "user32" SetWindowPos: proc.callconv(.winapi)(hwnd: Handle, after: ?Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
 extern "user32" MonitorFromWindow: proc.callconv(.winapi)(hwnd: Handle, flags: u32) -> ?Handle;
@@ -269,6 +271,8 @@ COMPOSING := 512;           // bytes of composed text kept
 WS_OVERLAPPEDWINDOW: u32 = 0x00cf0000;
 WS_THICKFRAME: u32 = 0x00040000;
 WS_MAXIMIZEBOX: u32 = 0x00010000;
+WS_EX_TOOLWINDOW: u32 = 0x00000080;
+WS_EX_NOACTIVATE: u32 = 0x08000000;
 WS_POPUP: u32 = 0x80000000;
 WS_VISIBLE: u32 = 0x10000000;
 CW_USEDEFAULT: i32 = -2147483648;
@@ -341,6 +345,12 @@ State := struct {
     tray: wintray.TrayIcon = .{ },  // the tray icon and the notification showing
     taskbar_created: u32 = 0,       // the message Explorer sends when it (re)starts
     chosen_text: types.ClipStore = .{ },    // the "primary selection": Windows has none, kept here
+    // several windows (`open_window`): the first one has the pads
+    first: bool = true,
+    kind: types.WindowKind = .normal,
+    owner: ?*mut State = null,      // the opener, for windows other than `.normal`
+    modal: bool = false,
+    keys_to: ?*mut State = null,    // a popup menu open over this window: its keys go there
 };
 
 // Whether the window went to another monitor: `.screen_changed`.
@@ -416,6 +426,18 @@ style_for := proc(resizable: bool, borderless: bool) -> u32 {
 };
 
 Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    return create(options, null);
+};
+
+// Another window of the program (as `open` takes them): its events come to
+// its own `poll` and `wait`; the pads' come to the first window only.
+// Close it before the first. A `.dialog`, `.popup_menu` or `.tooltip` is
+// owned by this window (above it, minimized with it, no taskbar button).
+Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
+    return create(options, this*.state);
+};
+
+create := proc(options: WindowOptions, opener: ?*mut State) -> Result(MediaError, Window) {
     instance := GetModuleHandleW(null)? orelse return .{ .window = "no module handle"& };
     if !registered {
         // sizes in pixels, whatever the screen's scale (Windows 10 1703 and later)
@@ -441,20 +463,43 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     }
     width := std.math.max(options.size[0], 1);
     height := std.math.max(options.size[1], 1);
+    kind: types.WindowKind = options.kind if opener != null else .normal;
+    floating := kind == .popup_menu or kind == .tooltip;
     // a transparent window is a layered one: Windows draws no frame for it
     style := style_for(options.resizable and !options.transparent, options.borderless or options.transparent);
     ex_style := WS_EX_TOPMOST if options.on_top else 0;
+    if floating {
+        style = WS_POPUP;
+        ex_style |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+    } else if kind == .dialog {
+        style &= ~(WS_MAXIMIZEBOX | 0x00020000);        // no maximize or minimize box
+    }
     if options.transparent { ex_style |= u32.from(WS_EX_LAYERED) }
     frame := Rect{ .left = 0, .top = 0, .right = i32.from(width), .bottom = i32.from(height) };
     _ = AdjustWindowRectEx(frame mut&, style, 0, ex_style);
     x := CW_USEDEFAULT;
     y := CW_USEDEFAULT;
+    owner_hwnd: ?Handle = null;
     if options.position? => at: {
         x = at[0] + frame.left;         // the frame's corner, from the drawable area's
         y = at[1] + frame.top;
     }
+    if opener? => o: {
+        if kind != .normal {
+            owner_hwnd = o*.hwnd;
+            // from the owner's drawable area; a dialog centred over it
+            base := Point{ .x = 0, .y = 0 };
+            _ = ClientToScreen(o*.hwnd, base mut&);
+            at := options.position? orelse [0, 0];
+            if options.position == null and kind == .dialog {
+                at = [(i32.bitcast(o*.area[0]) - i32.bitcast(width)) / 2, (i32.bitcast(o*.area[1]) - i32.bitcast(height)) / 2];
+            }
+            x = base.x + at[0] + frame.left;
+            y = base.y + at[1] + frame.top;
+        }
+    }
     title: [256]u16 = undefined;
-    hwnd := CreateWindowExW(ex_style, CLASS_NAME[&], wide(options.title, title mut&), style, x, y, frame.right - frame.left, frame.bottom - frame.top, null, null, instance, null)? orelse return .{ .window = "can't create the window"& };
+    hwnd := CreateWindowExW(ex_style, CLASS_NAME[&], wide(options.title, title mut&), style, x, y, frame.right - frame.left, frame.bottom - frame.top, owner_hwnd, null, instance, null)? orelse return .{ .window = "can't create the window"& };
     dpi := GetDpiForWindow(hwnd);
     if options.scaled and dpi != 0 and dpi != 96 {
         // the size in normal pixels, at the scale of the monitor it is on
@@ -467,10 +512,18 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     state* = .{ .hwnd = hwnd, .instance = instance, .area = [width, height], .cursor = LoadCursorW(null, IDC_ARROW) };
     _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, isize.from(usize.from(state)));
     state*.scale = scale_of(dpi);
-    // gamepad mappings: Windows's lines, and SDL's variable's
-    state*.pads.platform = "Windows"&;
-    if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
-        _ = state*.pads mut&.add_mappings(lines);
+    state*.first = opener == null;
+    state*.kind = kind;
+    if kind != .normal { state*.owner = opener }
+    state*.modal = options.modal and kind == .dialog and opener != null;
+    if opener == null {
+        // gamepad mappings: Windows's lines, and SDL's variable's
+        state*.pads.platform = "Windows"&;
+        if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
+            _ = state*.pads mut&.add_mappings(lines);
+        }
+    } else {
+        state*.focused = false;
     }
     state*.scaled = options.scaled;
     state*.min_size = options.min_size;
@@ -495,8 +548,14 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     // the title bar dark when apps are
     state*.look = winsystem.appearance();
     winsystem.dark_title_bar(hwnd, state*.look.dark);
-    _ = ShowWindow(hwnd, 5);
-    this := Self{ .state = state };
+    if state*.modal {
+        if opener? => o: { _ = EnableWindow(o*.hwnd, 0) }     // its input is the dialog's
+    }
+    if kind == .popup_menu {
+        if opener? => o: { o*.keys_to = state }
+    }
+    _ = ShowWindow(hwnd, 4 if floating else 5);    // SW_SHOWNOACTIVATE: the owner keeps the focus
+    this := Window{ .state = state };
     if options.fullscreen {
         this&.fullscreen(true);
     }
@@ -524,6 +583,11 @@ Window.close := proc(this: *mut Self) {
     state*.chosen_text mut&.clear();
     state*.file_list mut&.drop(std.heap.allocator);
     _ = SetWindowLongPtrW(state*.hwnd, GWLP_USERDATA, 0);
+    if state*.owner? => o: {
+        // (before it goes, so Windows gives the owner the focus back)
+        if state*.modal { _ = EnableWindow(o*.hwnd, 1) }
+        if o*.keys_to == state { o*.keys_to = null }
+    }
     _ = DestroyWindow(state*.hwnd);
     std.heap.allocator.destroy(state);
     this* = undefined;
@@ -1244,10 +1308,12 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
             _ = TranslateMessage(msg&);
             _ = DispatchMessageW(msg&);
         }
-        s*.pads mut&.focus(s*.focused);
-        s*.xinput mut&.update(s*.pads mut&, seconds());
-        s*.hid mut&.update(s*.pads mut&, seconds());
-        s*.winjoy mut&.update(s*.pads mut&, seconds());
+        if s*.first {
+            s*.pads mut&.focus(s*.focused or GetActiveWindow() != null);
+            s*.xinput mut&.update(s*.pads mut&, seconds());
+            s*.hid mut&.update(s*.pads mut&, seconds());
+            s*.winjoy mut&.update(s*.pads mut&, seconds());
+        }
         if s*.drops? => t: {
             // what a drag over the window said (OLE calls it while messages are taken)
             dragged: [16]Event = undefined;
@@ -1404,6 +1470,19 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     s := (*mut State).from(usize.bitcast(at));
+    if s*.keys_to? => menu: {
+        // keys while a popup menu is open over this window: the menu's
+        if msg == WM_KEYDOWN or msg == WM_KEYUP or msg == WM_SYSKEYDOWN or msg == WM_SYSKEYUP or msg == WM_CHAR {
+            s = menu;
+        }
+        // a press on the window under it ends it, as elsewhere
+        if msg == WM_LBUTTONDOWN or msg == WM_RBUTTONDOWN or msg == WM_MBUTTONDOWN or msg == WM_XBUTTONDOWN {
+            menu.push(.dismissed);
+        }
+    }
+    if msg == 0x001c and wparam == 0 and s*.kind == .popup_menu {
+        s.push(.dismissed);             // WM_ACTIVATEAPP: another program came forward
+    }
     if msg == s*.taskbar_created and msg != 0 {
         s*.tray mut&.restore();
         return 0;

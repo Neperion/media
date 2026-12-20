@@ -31,6 +31,7 @@ SoundOptions := types.SoundOptions;
 
 extern "media" media_window_open: proc(title: [*]u8, title_len: u32, width: u32, height: u32, resizable: bool, scaled: bool) -> u32;
 extern "media" media_window_close: proc(id: u32);
+extern "media" media_window_float: proc(id: u32, parent: u32, kind: u32, x: i32, y: i32, placed: bool, modal: bool);
 extern "media" media_window_title: proc(id: u32, title: [*]u8, title_len: u32);
 extern "media" media_window_size: proc(id: u32, out: [*mut]u32);
 extern "media" media_window_capture: proc(id: u32, on: bool);
@@ -122,6 +123,21 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
         this&.fullscreen(true);
     }
     return this;
+};
+
+// Another canvas of the program's (as `open` takes them): its events come
+// to its own `poll`; the pads' and the page's come to the first window.
+// A `.dialog`, `.popup_menu` or `.tooltip` floats over the page from this
+// window's canvas (a popup may reach outside it).
+Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
+    if options.kind == .normal { return Self.open(options) }
+    o := options;
+    o.resizable = false;                // (a fixed size, not the parent's room)
+    w := try Self.open(o);
+    at := options.position? orelse [0, 0];
+    kind: u32 = 1 if options.kind == .dialog else 2 if options.kind == .popup_menu else 3;
+    media_window_float(w.id, this*.id, kind, at[0], at[1], options.position != null, options.modal and options.kind == .dialog);
+    return .{ .ok = w };
 };
 
 Window.close := proc(this: *mut Self) {
@@ -773,6 +789,7 @@ decode := proc(r: *[6]f64) -> ?Event {
         19 do { return .screens_changed }
         20 do { return Event{ .occluded = r*[1] != 0.0 } }
         21 do { return .clipboard_changed }
+        23 do { return .dismissed }
         22 do { return Event{ .notification = .{ .id = u32.from(r*[1]), .action = .clicked if r*[2] == 0.0 else .closed } } }
         else { return null }
     }

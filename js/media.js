@@ -41,7 +41,9 @@ const BUTTON = [1, 2, 3, 4, 5];
 
 const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
     DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20,
-    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22;
+    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23;
+// WindowKind's tags
+const DIALOG = 1, POPUP_MENU = 2, TOOLTIP = 3;
 
 // Gamepads, the Gamepad API's "standard" layout: its button i is
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
@@ -163,6 +165,7 @@ export class Media {
                     return self.openWindow(text(title, titleLen), width >>> 0, height >>> 0, Boolean(resizable), Boolean(scaled));
                 },
                 media_window_close(id) { self.closeWindow(id); },
+                media_window_float(id, parent, kind, x, y, placed, modal) { self.floatWindow(id, parent, kind, x, y, Boolean(placed), Boolean(modal)); },
                 media_window_title(id, title, titleLen) {
                     const w = self.windows[id];
                     if (w) w.title = document.title = text(title, titleLen);
@@ -640,9 +643,8 @@ export class Media {
             });
         }
         if (records.length === 0) return;
-        for (const w of this.windows) {
-            if (w && w.padRecords.length < 4096) w.padRecords.push(...records);
-        }
+        const first = this.windows.find((w) => w);         // the pads are the first window's
+        if (first && first.padRecords.length < 4096) first.padRecords.push(...records);
     }
 
     // `scaled`: width and height are CSS pixels (else canvas pixels); a
@@ -669,7 +671,10 @@ export class Media {
         const w = { id, canvas, title, events: [], padRecords: [], files: { names: [], datas: [], text: "" }, wantCapture: false, wantFullscreen: false, image: null, last: null, held: new Set(), scale: devicePixelRatio, normal: scaled ? [width, height] : null };
         this.windows.push(w);
         this.listen(w, resizable);
-        canvas.focus();
+        // focused once the program's call returns, so a tooltip made
+        // floating right after never takes the focus from its parent
+        w.focusOnOpen = true;
+        queueMicrotask(() => { if (w.focusOnOpen) canvas.focus(); });
         return id;
     }
 
@@ -724,9 +729,59 @@ export class Media {
         if (document.activeElement === c) t.focus({ preventScroll: true });
     }
 
+    // A window other than a normal one (`Window.open_window`): over the
+    // page at x, y from its parent's top left (canvas pixels; a dialog not
+    // `placed`: centred), above the rest. A popup menu takes the keyboard
+    // and says DISMISSED on a press outside the program's canvases or when
+    // the page loses the focus; a tooltip lets presses through; a modal
+    // dialog covers its parent so that presses there bring it the focus.
+    floatWindow(id, parentId, kind, x, y, placed, modal) {
+        const w = this.windows[id], p = this.windows[parentId];
+        if (!w || !p) return;
+        const c = w.canvas;
+        if (p.title) document.title = p.title;     // (the page's title stays the parent's)
+        const r = p.canvas.getBoundingClientRect();
+        const kx = r.width / Math.max(p.canvas.width, 1), ky = r.height / Math.max(p.canvas.height, 1);
+        const width = c.width * kx, height = c.height * ky;
+        let left = r.left + x * kx, top = r.top + y * ky;
+        if (kind === DIALOG && !placed) {
+            left = r.left + (r.width - width) / 2;
+            top = r.top + (r.height - height) / 2;
+        }
+        document.body.appendChild(c);
+        Object.assign(c.style, {
+            position: "fixed", left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px`, zIndex: String(1000 + id),
+            boxShadow: kind === TOOLTIP ? "0 2px 6px rgba(0, 0, 0, 0.35)" : "0 8px 28px rgba(0, 0, 0, 0.45)",
+            borderRadius: kind === DIALOG ? "8px" : "4px",
+        });
+        const cleanups = [];
+        if (kind === TOOLTIP) {
+            c.style.pointerEvents = "none";
+            c.tabIndex = -1;
+            w.focusOnOpen = false;
+        }
+        if (kind === POPUP_MENU) {
+            const ours = (t) => this.windows.some((o) => o && (o.canvas === t || o.input === t));
+            const press = (e) => { if (!ours(e.target) && w.events.length < 4096) w.events.push([DISMISSED]); };
+            const blur = () => { if (w.events.length < 4096) w.events.push([DISMISSED]); };
+            addEventListener("pointerdown", press, true);
+            addEventListener("blur", blur);
+            cleanups.push(() => removeEventListener("pointerdown", press, true), () => removeEventListener("blur", blur));
+        }
+        if (modal) {
+            const cover = document.createElement("div");
+            Object.assign(cover.style, { position: "fixed", left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px`, zIndex: String(999 + id) });
+            cover.addEventListener("pointerdown", (e) => { e.preventDefault(); c.focus({ preventScroll: true }); });
+            document.body.appendChild(cover);
+            cleanups.push(() => cover.remove());
+        }
+        w.unfloat = () => cleanups.forEach((f) => f());
+    }
+
     closeWindow(id) {
         const w = this.windows[id];
         if (!w) return;
+        w.unfloat?.();
         w.stop();
         w.canvas.remove();
         this.windows[id] = null;
@@ -1046,9 +1101,10 @@ export class Media {
         }
     }
 
-    // An event to every window.
+    // An event of the page's (not of one window): the first window's.
     tell(record) {
-        for (const w of this.windows) if (w && w.events.length < 4096) w.events.push(record);
+        const w = this.windows.find((w) => w);
+        if (w && w.events.length < 4096) w.events.push(record);
     }
 
     // How the page should look: [known, dark, accent (-1: none), high contrast].

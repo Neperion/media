@@ -1,0 +1,199 @@
+// Several windows from one program: a second window (N), a modal dialog
+// (D), a popup menu (right click) and a tooltip (rest the pointer on the
+// blue square). Each window has its own events and pictures; the pads'
+// and the system's events come to the first one.
+//
+//     nox run examples/windows.nox       (Escape or the close button quits)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+math := std.math;
+
+MENU_ITEMS: u32 = 4;
+ITEM_H: u32 = 28;
+BOX: [4]u32 = [24, 24, 64, 64];         // the square with a tooltip
+
+Pane := struct {
+    win: media.Window = undefined,
+    open: bool = false,
+    lit: ?u32 = null,                   // the menu item under the pointer
+    pixels: [400 * 300]u32 = undefined,
+};
+
+App := struct {
+    main: media.Window,
+    other: Pane = .{ },
+    dialog: Pane = .{ },
+    menu: Pane = .{ },
+    tip: Pane = .{ },
+    pointer: [2]f32 = [0.0, 0.0],
+    rest_since: f64 = 0.0,              // when the pointer stopped over the square
+    on_box: bool = false,
+    picked: u32 = 0,                    // the last menu item chosen + 1
+    running: bool = true,
+};
+
+static app: App = undefined;
+static pixels: [1280 * 800]u32 = undefined;
+
+fill := proc(px: *mut []u32, w: u32, x0: u32, y0: u32, bw: u32, bh: u32, colour: u32) {
+    for y: in y0..math.min(y0 + bh, u32.truncate(px.len) / math.max(w, 1)) {
+        for x: in x0..math.min(x0 + bw, w) { px[usize.from(y * w + x)]* = colour }
+    }
+};
+
+App.open_menu := proc(this: *mut Self, at: [2]f32) {
+    this.close(this*.menu mut&);
+    size := [180, ITEM_H * MENU_ITEMS];
+    options := media.WindowOptions{ .title = "Menu"&, .size = size, .kind = .popup_menu,
+        .position = [i32.from(at[0]), i32.from(at[1])] };
+    switch this*.main mut&.open_window(options) {
+        .ok => w: do { this*.menu = .{ .win = w, .open = true } }
+        .err => why: do { println(f"no menu: {why.describe()}") }
+    }
+};
+
+App.open_dialog := proc(this: *mut Self) {
+    if this*.dialog.open { return }
+    options := media.WindowOptions{ .title = "A modal dialog"&, .size = [320, 160], .kind = .dialog, .modal = true, .resizable = false };
+    switch this*.main mut&.open_window(options) {
+        .ok => w: do { this*.dialog = .{ .win = w, .open = true } }
+        .err => why: do { println(f"no dialog: {why.describe()}") }
+    }
+};
+
+App.open_other := proc(this: *mut Self) {
+    if this*.other.open { return }
+    switch this*.main mut&.open_window(.{ .title = "Another window"&, .size = [400, 300] }) {
+        .ok => w: do { this*.other = .{ .win = w, .open = true } }
+        .err => why: do { println(f"no window: {why.describe()}") }
+    }
+};
+
+App.close := proc(this: *mut Self, pane: *mut Pane) {
+    _ = this;
+    if pane*.open { pane*.win mut&.close() }
+    pane*.open = false;
+    pane*.lit = null;
+};
+
+// The events of a window other than the first: false when it closes.
+App.events_of := proc(this: *mut Self, pane: *mut Pane, name: *str) {
+    if !pane*.open { return }
+    w := pane*.win mut&;
+    events: [64]media.Event = undefined;
+    for e: in w.poll(events mut&[..]) {
+        println(f"{name}: {e*}");
+        switch e* {
+            .quit do { this.close(pane); return }
+            .dismissed do { this.close(pane); return }
+            .key => k: do {
+                if k.down and (k.key == .escape or k.key == .enter) { this.close(pane); return }
+            }
+            .motion => m: do {
+                if pane == this*.menu mut& { pane*.lit = u32.from(math.max(m.y, 0.0)) / ITEM_H }
+            }
+            .button => b: do {
+                if !b.down and pane == this*.menu mut& {
+                    this*.picked = u32.from(math.max(b.y, 0.0)) / ITEM_H + 1;
+                    println(f"menu item {this*.picked} chosen");
+                    this.close(pane);
+                    return;
+                }
+                if b.down and pane == this*.dialog mut& { this.close(pane); return }
+            }
+            else { }
+        }
+    }
+};
+
+App.draw := proc(this: *mut Self, pane: *mut Pane, colour: u32) {
+    if !pane*.open { return }
+    w := pane*.win mut&;
+    size := w.size();
+    pw := math.min(size[0], 400);
+    ph := math.min(size[1], 300);
+    px := pane*.pixels mut&[0..usize.from(pw * ph)];
+    fill(px, pw, 0, 0, pw, ph, colour);
+    if pane == this*.menu mut& {
+        for i: in 0..MENU_ITEMS {
+            shade: u32 = 0xff3b6ea8 if pane*.lit == i else 0xff2a2e36;
+            fill(px, pw, 2, i * ITEM_H + 2, pw - 4, ITEM_H - 4, shade);
+        }
+    }
+    if pane == this*.dialog mut& { fill(px, pw, pw - 100, ph - 48, 84, 32, 0xff3b6ea8) }
+    w.present(px, pw, ph);
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    events: [64]media.Event = undefined;
+    for e: in this*.main mut&.poll(events mut&[..]) {
+        println(f"main: {e*}");
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+                if k.down and !k.repeat and k.key == .n { this.open_other() }
+                if k.down and !k.repeat and k.key == .d { this.open_dialog() }
+            }
+            .button => b: do {
+                if b.down and b.button == .right { this.open_menu([b.x, b.y]) }
+                if b.down and b.button == .left { this.close(this*.menu mut&) }
+            }
+            .motion => m: do {
+                this*.pointer = [m.x, m.y];
+                inside := m.x >= f32.from(BOX[0]) and m.y >= f32.from(BOX[1]) and m.x < f32.from(BOX[0] + BOX[2]) and m.y < f32.from(BOX[1] + BOX[3]);
+                if inside and !this*.on_box { this*.rest_since = media.seconds() }
+                this*.on_box = inside;
+                if !inside { this.close(this*.tip mut&) }
+            }
+            else { }
+        }
+    }
+    this.events_of(this*.other mut&, "other"&);
+    this.events_of(this*.dialog mut&, "dialog"&);
+    this.events_of(this*.menu mut&, "menu"&);
+    this.events_of(this*.tip mut&, "tooltip"&);
+    if this*.on_box and !this*.tip.open and media.seconds() - this*.rest_since > 0.6 {
+        options := media.WindowOptions{ .title = "Tip"&, .size = [140, 28], .kind = .tooltip,
+            .position = [i32.from(this*.pointer[0]) + 12, i32.from(this*.pointer[1]) + 16] };
+        switch this*.main mut&.open_window(options) {
+            .ok => w: do { this*.tip = .{ .win = w, .open = true } }
+            .err do { }
+        }
+    }
+    size := this*.main&.size();
+    w := math.min(size[0], 1280);
+    h := math.min(size[1], 800);
+    px := pixels mut&[0..usize.from(w * h)];
+    fill(px, w, 0, 0, w, h, 0xff1d2026);
+    fill(px, w, BOX[0], BOX[1], BOX[2], BOX[3], 0xff3b6ea8);
+    if this*.picked > 0 { fill(px, w, 24, 120, this*.picked * 40, 16, 0xffd9a43b) }
+    this*.main mut&.present(px, w, h);
+    this.draw(this*.other mut&, 0xff2f6b4f);
+    this.draw(this*.dialog mut&, 0xff3a3f4a);
+    this.draw(this*.menu mut&, 0xff22252b);
+    this.draw(this*.tip mut&, 0xfff2e7c4);
+    return true;
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    this.close(this*.tip mut&);
+    this.close(this*.menu mut&);
+    this.close(this*.dialog mut&);
+    this.close(this*.other mut&);
+    this*.main mut&.close();
+    return false;
+};
+
+main := proc() -> i32 {
+    switch media.Window.open(.{ .title = "Windows and popups"&, .size = [640, 400] }) {
+        .ok => w: do { app = .{ .main = w } }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

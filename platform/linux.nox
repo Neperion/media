@@ -56,6 +56,20 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     return Self{ .b = .{ .x11 = w } };
 };
 
+// Another window beside this one, on the same connection (`Window.open_window`).
+Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
+    switch this*.b {
+        .x11 mut& => w: do {
+            x := try w.open_window(options);
+            return Self{ .b = .{ .x11 = x } };
+        }
+        .wayland mut& => w: do {
+            y := try w.open_window(options);
+            return Self{ .b = .{ .wayland = y } };
+        }
+    }
+};
+
 // Whether it is a Wayland window (else X11).
 Window.on_wayland := proc(this: *Self) -> bool {
     return this*.b == .wayland;

@@ -50,6 +50,7 @@ export {
     Force,
     Event,
     WindowOptions,
+    WindowKind,
     WindowHandle,
     SoundOptions,
     SoundDevice,
@@ -675,6 +676,10 @@ Event := union {
     tray_menu: u32,         // this item of the tray icon's menu was chosen (its `MenuItem.id`)
     notification: NotificationEvent, // a notification was clicked, one of its buttons pressed, or it went away
     clipboard_changed:,     // another program (or this one) put something new on the clipboard
+    // a popup menu (`WindowKind.popup_menu`): a press landed outside it
+    // (on the program's other windows too, which get the press as well),
+    // or the program lost the keyboard: close it
+    dismissed:,
 };
 
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):
@@ -836,7 +841,24 @@ WindowOptions := struct {
     // windows, and find its icon and progress, by it. null: the program
     // file's name. (Windows and pages don't use it.)
     app_id: ?*str = null,
+    // what the window is to the desktop (`Window.open_window` gives a
+    // window other than `.normal` its opener as parent)
+    kind: WindowKind = .normal,
+    // a dialog that takes the input of its parent while it is open: the
+    // parent gets no keys, buttons or pointer moves (a click on it brings
+    // the dialog forward), and the desktop keeps the dialog above it
+    modal: bool = false,
 };
+
+// A window's role: a normal window (with its own taskbar button), a
+// dialog over its parent (no taskbar button of its own; centred over the
+// parent when no `position` is given), or a popup menu or a tooltip:
+// placed at `position` from the parent's drawable area's top left (popups
+// may reach outside the parent), with no frame and no focus from the
+// desktop. A popup menu takes the keyboard and the pointer while it is
+// open (a press outside it says `.dismissed`; one on the program's other
+// windows still reaches them too); a tooltip takes nothing.
+WindowKind := union { normal:, dialog:, popup_menu:, tooltip: };
 
 // A key's name to show a person, into `out`: what it types on their
 // layout when it types something (`typed`: `Window.key_char`'s, capital
