@@ -1,0 +1,1560 @@
+// MPEG audio: MP3 (MPEG-1, MPEG-2 and MPEG-2.5 Layer III) and the older
+// Layer I and Layer II (.mp2), read whole. A port of minimp3 (lieff,
+// CC0: https://github.com/lieff/minimp3) without its SIMD paths, so the
+// samples are what minimp3 gives: frames found as minimp3 finds them (a
+// header counts once the next ones match), the bit reservoir, scalefactors,
+// Huffman-coded spectra, mid/side and intensity stereo, alias reduction,
+// the IMDCT and the polyphase synthesis. The LAME/Xing tag's encoder delay
+// and padding are cut, as minimp3_ex and ffmpeg cut them, so a file is as
+// long as what was encoded.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+tables := import("mp3_tables.nox");
+
+export {
+    decode,
+    looks_like,
+}
+
+Sound := types.Sound;
+SoundError := types.SoundError;
+Allocator := std.mem.Allocator;
+
+HDR_SIZE: usize = 4;
+MAX_FREE_FORMAT_FRAME_SIZE: usize = 2304;
+MAX_FRAME_SYNC_MATCHES: u32 = 10;
+MAX_BITRESERVOIR_BYTES: usize = 511;
+SHORT_BLOCK_TYPE: u32 = 2;
+STOP_BLOCK_TYPE: u32 = 3;
+MAX_SCFI: i32 = 44;             // (255 - 4 - 210 + 3) & ~3
+
+// ---------------------------------------------------------------- frame headers
+
+is_mono := proc(h: *[]u8) -> bool { return h[3]* & 0xc0 == 0xc0 };
+is_ms_stereo := proc(h: *[]u8) -> bool { return h[3]* & 0xe0 == 0x60 };
+is_free_format := proc(h: *[]u8) -> bool { return h[2]* & 0xf0 == 0 };
+is_crc := proc(h: *[]u8) -> bool { return h[1]* & 1 == 0 };
+has_padding := proc(h: *[]u8) -> bool { return h[2]* & 2 != 0 };
+is_mpeg1 := proc(h: *[]u8) -> bool { return h[1]* & 8 != 0 };
+is_not_mpeg25 := proc(h: *[]u8) -> bool { return h[1]* & 0x10 != 0 };
+has_i_stereo := proc(h: *[]u8) -> bool { return h[3]* & 0x10 != 0 };
+has_ms_stereo := proc(h: *[]u8) -> bool { return h[3]* & 0x20 != 0 };
+stereo_mode := proc(h: *[]u8) -> u32 { return u32.from(h[3]* >> 6) & 3 };
+stereo_mode_ext := proc(h: *[]u8) -> u32 { return u32.from(h[3]* >> 4) & 3 };
+layer_bits := proc(h: *[]u8) -> u32 { return u32.from(h[1]* >> 1) & 3 };
+bitrate_bits := proc(h: *[]u8) -> u32 { return u32.from(h[2]* >> 4) };
+rate_bits := proc(h: *[]u8) -> u32 { return u32.from(h[2]* >> 2) & 3 };
+// the sample rate's index among all 9 (MPEG-1 0..2, MPEG-2 3..5, 2.5 6..8)
+rate_index := proc(h: *[]u8) -> u32 {
+    return rate_bits(h) + ((u32.from(h[1]* >> 3) & 1) + (u32.from(h[1]* >> 4) & 1)) * 3;
+};
+is_frame_576 := proc(h: *[]u8) -> bool { return h[1]* & 14 == 2 };
+is_layer1 := proc(h: *[]u8) -> bool { return h[1]* & 6 == 6 };
+
+header_valid := proc(h: *[]u8) -> bool {
+    return h[0]* == 0xff and
+        (h[1]* & 0xf0 == 0xf0 or h[1]* & 0xfe == 0xe2) and
+        layer_bits(h) != 0 and
+        bitrate_bits(h) != 15 and
+        rate_bits(h) != 3;
+};
+
+// Whether `h2` is a header of the same stream as `h1`.
+header_compare := proc(h1: *[]u8, h2: *[]u8) -> bool {
+    return header_valid(h2) and
+        (h1[1]* ^ h2[1]*) & 0xfe == 0 and
+        (h1[2]* ^ h2[2]*) & 0x0c == 0 and
+        is_free_format(h1) == is_free_format(h2);
+};
+
+bitrate_kbps := proc(h: *[]u8) -> u32 {
+    row: u32 = 1 if is_mpeg1(h) else 0;
+    at := (row * 3 + layer_bits(h) - 1) * 15 + bitrate_bits(h);
+    return 2 * u32.from(tables.HALF_RATE[usize.from(at)]);
+};
+
+sample_rate_hz := proc(h: *[]u8) -> u32 {
+    hz: [3]u32 = [44100, 48000, 32000];
+    shift: u32 = 0;
+    if !is_mpeg1(h) { shift += 1 }
+    if !is_not_mpeg25(h) { shift += 1 }
+    return hz[usize.from(rate_bits(h))] >> shift;
+};
+
+// Samples a channel in one frame.
+frame_samples := proc(h: *[]u8) -> usize {
+    if is_layer1(h) { return 384 }
+    return 576 if is_frame_576(h) else 1152;
+};
+
+// The frame's length with its header and without its padding byte (free
+// format frames don't say: `free_format_size` is theirs).
+frame_bytes := proc(h: *[]u8, free_format_size: usize) -> usize {
+    n := frame_samples(h) * usize.from(bitrate_kbps(h)) * 125 / usize.from(sample_rate_hz(h));
+    if is_layer1(h) {
+        n -= n % 4;                     // slot aligned
+    }
+    return n if n != 0 else free_format_size;
+};
+
+padding := proc(h: *[]u8) -> usize {
+    if !has_padding(h) { return 0 }
+    return 4 if is_layer1(h) else 1;
+};
+
+// ---------------------------------------------------------------- reading bits
+
+Bits := struct {
+    buf: *[]u8,
+    pos: usize = 0,             // in bits
+    limit: usize,               // in bits
+};
+
+Bits.start := proc(data: *[]u8) -> Self {
+    return Self{ .buf = data, .limit = data.len * 8 };
+};
+
+// `n` bits, the first one highest (0 once past the end).
+Bits.get := proc(this: *mut Self, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    s := u32.truncate(this*.pos & 7);
+    p := this*.pos >> 3;
+    this*.pos += usize.from(n);
+    if this*.pos > this*.limit {
+        return 0;
+    }
+    shl := i32.from(n + s) - 8;
+    next := u32.from(this*.buf[p]*) & (255 >> s);
+    p += 1;
+    cache: u32 = 0;
+    while shl > 0 {
+        cache |= next << u32.from(shl);
+        next = u32.from(this*.buf[p]*);
+        p += 1;
+        shl -= 8;
+    }
+    return cache | (next >> u32.from(-shl));
+};
+
+// ---------------------------------------------------------------- the decoder's state
+
+GrInfo := struct {
+    sfbtab: *[]u8,              // the scalefactor bands' widths, 0 after the last
+    part_23_length: u32,
+    big_values: u32,
+    scalefac_compress: u32,
+    global_gain: u32,
+    block_type: u32,
+    mixed_block_flag: u32,
+    n_long_sfb: u32,
+    n_short_sfb: u32,
+    table_select: [3]u32,
+    region_count: [3]u32,
+    subblock_gain: [3]u32,
+    preflag: u32,
+    scalefac_scale: u32,
+    count1_table: u32,
+    scfsi: u32,
+};
+
+// What lasts from frame to frame.
+Decoder := struct {
+    mdct_overlap: [2 * 9 * 32]f32,
+    qmf_state: [15 * 2 * 32]f32,
+    reserv: usize,
+    free_format_bytes: usize,
+    header: [4]u8,
+    reserv_buf: [511]u8,
+};
+
+Decoder.clear := proc(this: *mut Self) {
+    for x: in this*.mdct_overlap mut& { x* = 0.0 }
+    for x: in this*.qmf_state mut& { x* = 0.0 }
+    this*.reserv = 0;
+    this*.free_format_bytes = 0;
+    for x: in this*.header mut& { x* = 0 }
+};
+
+// What one frame needs.
+Scratch := struct {
+    bs: Bits,
+    maindata: [511 + 2304]u8,
+    gr_info: [4]GrInfo,
+    grbuf: [2 * 576]f32,
+    scf: [40]f32,
+    syn: [33 * 64]f32,
+    ist_pos: [2 * 39]u8,
+    sci: ScaleInfo,
+};
+
+// ---------------------------------------------------------------- Layers I and II
+
+ScaleInfo := struct {
+    scf: [3 * 64]f32,
+    total_bands: usize,
+    stereo_bands: usize,
+    bitalloc: [64]u8,
+    scfcod: [64]u8,
+};
+
+// (offset in BITALLOC_CODES, code bits, bands) for each run of bands
+ALLOC_L1: [3]u8 = [76, 4, 32];
+ALLOC_L2M2: [9]u8 = [60, 4, 4, 44, 3, 7, 44, 2, 19];
+ALLOC_L2M1: [12]u8 = [0, 4, 3, 16, 4, 8, 32, 3, 12, 40, 2, 7];
+ALLOC_L2M1_LOW: [6]u8 = [44, 4, 2, 44, 3, 10];
+
+subband_alloc := proc(h: *[]u8, sci: *mut ScaleInfo) -> *[]u8 {
+    mode := stereo_mode(h);
+    stereo_bands: usize = 32;
+    if mode == 3 {
+        stereo_bands = 0;
+    } else if mode == 1 {
+        stereo_bands = usize.from(stereo_mode_ext(h) << 2) + 4;
+    }
+    alloc := ALLOC_L1&[0..];
+    nbands: usize = 32;
+    if is_layer1(h) {
+        // as set
+    } else if !is_mpeg1(h) {
+        alloc = ALLOC_L2M2&[0..];
+        nbands = 30;
+    } else {
+        rate := rate_bits(h);
+        kbps := bitrate_kbps(h) >> (1 if mode != 3 else 0);
+        if kbps == 0 {
+            kbps = 192;                 // free format
+        }
+        alloc = ALLOC_L2M1&[0..];
+        nbands = 27;
+        if kbps < 56 {
+            alloc = ALLOC_L2M1_LOW&[0..];
+            nbands = 12 if rate == 2 else 8;
+        } else if kbps >= 96 and rate != 1 {
+            nbands = 30;
+        }
+    }
+    sci*.total_bands = nbands;
+    sci*.stereo_bands = std.math.min(stereo_bands, nbands);
+    return alloc;
+};
+
+l12_read_scalefactors := proc(bs: *mut Bits, sci: *mut ScaleInfo, bands: usize) {
+    at: usize = 0;
+    for i: in 0..bands {
+        s: f32 = 0.0;
+        ba := usize.from(sci*.bitalloc[i]);
+        mask: u32 = 0;
+        if ba != 0 {
+            mask = 4 + ((u32.from(19) >> u32.from(sci*.scfcod[i])) & 3);
+        }
+        m: u32 = 4;
+        while m != 0 {
+            if mask & m != 0 {
+                b := bs.get(6);
+                s = tables.L12_DEQUANT[ba * 3 + usize.from(b % 3) - 6] * f32.from((u32.from(1) << 21) >> (b / 3));
+            }
+            sci*.scf[at] = s;
+            at += 1;
+            m >>= 1;
+        }
+    }
+};
+
+l12_read_scale_info := proc(h: *[]u8, bs: *mut Bits, sci: *mut ScaleInfo) {
+    alloc := subband_alloc(h, sci);
+    k: usize = 0;
+    ba_bits: u32 = 0;
+    codes: usize = 0;
+    run: usize = 0;
+    for i: in 0..sci*.total_bands {
+        if i == k {
+            k += usize.from(alloc[run * 3 + 2]*);
+            ba_bits = u32.from(alloc[run * 3 + 1]*);
+            codes = usize.from(alloc[run * 3]*);
+            run += 1;
+        }
+        ba := tables.BITALLOC_CODES[codes + usize.from(bs.get(ba_bits))];
+        sci*.bitalloc[2 * i] = ba;
+        if i < sci*.stereo_bands {
+            ba = tables.BITALLOC_CODES[codes + usize.from(bs.get(ba_bits))];
+        }
+        sci*.bitalloc[2 * i + 1] = ba if sci*.stereo_bands != 0 else 0;
+    }
+    for i: in 0..2 * sci*.total_bands {
+        cod: u8 = 6;
+        if sci*.bitalloc[i] != 0 {
+            cod = 2 if is_layer1(h) else u8.truncate(bs.get(2));
+        }
+        sci*.scfcod[i] = cod;
+    }
+    l12_read_scalefactors(bs, sci, sci*.total_bands * 2);
+    for i: in sci*.stereo_bands..sci*.total_bands {
+        sci*.bitalloc[2 * i + 1] = 0;
+    }
+};
+
+// One granule's samples (4 groups of `group_size` a band, both channels)
+// into `grbuf` from `at`; how many a band that was.
+l12_dequantize_granule := proc(grbuf: *mut []f32, at: usize, bs: *mut Bits, sci: *ScaleInfo, group_size: usize) -> usize {
+    for j: in 0..4 {
+        dst := at + group_size * j;
+        right := false;                 // the bands go left, right, left, ...
+        for i: in 0..2 * sci*.total_bands {
+            ba := u32.from(sci*.bitalloc[i]);
+            if ba != 0 {
+                if ba < 17 {
+                    half := (i32.from(1) << i32.from(ba - 1)) - 1;
+                    for k: in 0..group_size {
+                        grbuf[dst + k]* = f32.from(i32.from(bs.get(ba)) - half);
+                    }
+                } else {
+                    m := (u32.from(2) << (ba - 17)) + 1;        // 3, 5, 9
+                    code := bs.get(m + 2 - (m >> 3));           // 5, 7, 10 bits
+                    for k: in 0..group_size {
+                        grbuf[dst + k]* = f32.from(i32.from(code % m) - i32.from(m / 2));
+                        code /= m;
+                    }
+                }
+            }
+            if right { dst -= 558 } else { dst += 576 }
+            right = !right;
+        }
+    }
+    return group_size * 4;
+};
+
+l12_apply_scf_384 := proc(sci: *ScaleInfo, scf_at: usize, dst: *mut []f32) {
+    stereo := sci*.stereo_bands * 18;
+    n := (sci*.total_bands - sci*.stereo_bands) * 18;
+    for k: in 0..n {
+        dst[576 + stereo + k]* = dst[stereo + k]*;
+    }
+    for i: in 0..sci*.total_bands {
+        l := sci*.scf[scf_at + i * 6];
+        r := sci*.scf[scf_at + i * 6 + 3];
+        for k: in 0..12 {
+            dst[i * 18 + k]* *= l;
+            dst[i * 18 + k + 576]* *= r;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- Layer III side info and scalefactors
+
+// The granules' side info into `gr`; where the main data begins (bytes
+// back into the reservoir), or -1 for a broken frame.
+read_side_info := proc(bs: *mut Bits, gr: *mut [4]GrInfo, h: *[]u8) -> i32 {
+    scfsi: u32 = 0;
+    main_data_begin: i32 = 0;
+    part_23_sum: usize = 0;
+    gr_count: u32 = 1 if is_mono(h) else 2;
+    sr_idx := rate_index(h);
+    if sr_idx != 0 { sr_idx -= 1 }
+    sr := usize.from(sr_idx);
+    if is_mpeg1(h) {
+        gr_count *= 2;
+        main_data_begin = i32.from(bs.get(9));
+        scfsi = bs.get(7 + gr_count);
+    } else {
+        main_data_begin = i32.from(bs.get(8 + gr_count) >> gr_count);
+    }
+    g: usize = 0;
+    while true {
+        x := gr[g];
+        if is_mono(h) {
+            scfsi <<= 4;
+        }
+        x*.part_23_length = bs.get(12);
+        part_23_sum += usize.from(x*.part_23_length);
+        x*.big_values = bs.get(9);
+        if x*.big_values > 288 {
+            return -1;
+        }
+        x*.global_gain = bs.get(8);
+        x*.scalefac_compress = bs.get(4 if is_mpeg1(h) else 9);
+        x*.sfbtab = tables.SCF_LONG&[sr * 23..];
+        x*.n_long_sfb = 22;
+        x*.n_short_sfb = 0;
+        selects: u32 = 0;
+        if bs.get(1) == 1 {
+            x*.block_type = bs.get(2);
+            if x*.block_type == 0 {
+                return -1;
+            }
+            x*.mixed_block_flag = bs.get(1);
+            x*.region_count[0] = 7;
+            x*.region_count[1] = 255;
+            if x*.block_type == SHORT_BLOCK_TYPE {
+                scfsi &= 0x0f0f;
+                if x*.mixed_block_flag == 0 {
+                    x*.region_count[0] = 8;
+                    x*.sfbtab = tables.SCF_SHORT&[sr * 40..];
+                    x*.n_long_sfb = 0;
+                    x*.n_short_sfb = 39;
+                } else {
+                    x*.sfbtab = tables.SCF_MIXED&[sr * 40..];
+                    x*.n_long_sfb = 8 if is_mpeg1(h) else 6;
+                    x*.n_short_sfb = 30;
+                }
+            }
+            selects = bs.get(10) << 5;
+            x*.subblock_gain[0] = bs.get(3);
+            x*.subblock_gain[1] = bs.get(3);
+            x*.subblock_gain[2] = bs.get(3);
+        } else {
+            x*.block_type = 0;
+            x*.mixed_block_flag = 0;
+            selects = bs.get(15);
+            x*.region_count[0] = bs.get(4);
+            x*.region_count[1] = bs.get(3);
+            x*.region_count[2] = 255;
+        }
+        x*.table_select[0] = selects >> 10;
+        x*.table_select[1] = (selects >> 5) & 31;
+        x*.table_select[2] = selects & 31;
+        if is_mpeg1(h) {
+            x*.preflag = bs.get(1);
+        } else {
+            x*.preflag = 1 if x*.scalefac_compress >= 500 else 0;
+        }
+        x*.scalefac_scale = bs.get(1);
+        x*.count1_table = bs.get(1);
+        x*.scfsi = (scfsi >> 12) & 15;
+        scfsi <<= 4;
+        g += 1;
+        gr_count -= 1;
+        if gr_count == 0 { break }
+    }
+    if part_23_sum + bs*.pos > bs*.limit + usize.from(main_data_begin) * 8 {
+        return -1;
+    }
+    return main_data_begin;
+};
+
+// `ist_pos` keeps the last granule's scalefactors (MPEG-1 may reuse them)
+// and the intensity positions (an MPEG-2 scalefactor at its top is "none").
+read_scalefactors := proc(scf: *mut [40]u32, ist_pos: *mut []u8, scf_size: *[4]u32, scf_count: *[]u8, bs: *mut Bits, scfsi_in: i32) {
+    scfsi := scfsi_in;
+    at: usize = 0;
+    i: usize = 0;
+    while i < 4 and scf_count[i]* != 0 {
+        cnt := usize.from(scf_count[i]*);
+        if scfsi & 8 != 0 {
+            for k: in 0..cnt { scf[at + k]* = u32.from(ist_pos[at + k]*) }
+        } else {
+            bits := scf_size[i]*;
+            if bits == 0 {
+                for k: in 0..cnt {
+                    scf[at + k]* = 0;
+                    ist_pos[at + k]* = 0;
+                }
+            } else {
+                max_scf: i32 = -1;
+                if scfsi < 0 {
+                    max_scf = (i32.from(1) << i32.from(bits)) - 1;
+                }
+                for k: in 0..cnt {
+                    s := i32.from(bs.get(bits));
+                    ist_pos[at + k]* = 255 if s == max_scf else u8.truncate(u32.from(s));
+                    scf[at + k]* = u32.from(s);
+                }
+            }
+        }
+        at += cnt;
+        i += 1;
+        scfsi *= 2;
+    }
+    scf[at]* = 0;
+    scf[at + 1]* = 0;
+    scf[at + 2]* = 0;
+};
+
+// y * 2^(-exp_q2 / 4), in steps as minimp3 takes them.
+ldexp_q2 := proc(y_in: f32, exp_q2_in: i32) -> f32 {
+    y := y_in;
+    exp_q2 := exp_q2_in;
+    while true {
+        e := std.math.min(30 * 4, exp_q2);
+        y *= tables.EXP_FRAC[usize.from(e & 3)] * f32.from((u32.from(1) << 30) >> u32.from(e >> 2));
+        exp_q2 -= e;
+        if exp_q2 <= 0 { break }
+    }
+    return y;
+};
+
+decode_scalefactors := proc(h: *[]u8, ist_pos: *mut []u8, bs: *mut Bits, gr: *GrInfo, scf: *mut [40]f32, ch: usize) {
+    row: usize = 0;
+    if gr*.n_short_sfb != 0 { row += 1 }
+    if gr*.n_long_sfb == 0 { row += 1 }
+    partition := row * 28;
+    scf_size: [4]u32 = [0, 0, 0, 0];
+    iscf: [40]u32 = [0].repeat(40);
+    scf_shift := gr*.scalefac_scale + 1;
+    scfsi := i32.from(gr*.scfsi);
+    if is_mpeg1(h) {
+        part := u32.from(tables.SCFC_DECODE[usize.from(gr*.scalefac_compress)]);
+        scf_size[0] = part >> 2;
+        scf_size[1] = part >> 2;
+        scf_size[2] = part & 3;
+        scf_size[3] = part & 3;
+    } else {
+        ist: u32 = 1 if has_i_stereo(h) and ch != 0 else 0;
+        sfc := i32.from(gr*.scalefac_compress >> ist);
+        k := usize.from(ist) * 12;
+        while sfc >= 0 {
+            modprod: i32 = 1;
+            for i: in 0..4 by -1 {
+                m := i32.from(tables.SCF_MOD[k + i]);
+                scf_size[i] = u32.from(sfc / modprod % m);
+                modprod *= m;
+            }
+            sfc -= modprod;
+            k += 4;
+        }
+        partition += k;
+        scfsi = -16;
+    }
+    read_scalefactors(iscf mut&, ist_pos, scf_size&, tables.SCF_PARTITIONS&[partition..], bs, scfsi);
+    n_long := usize.from(gr*.n_long_sfb);
+    if gr*.n_short_sfb != 0 {
+        sh := 3 - scf_shift;
+        for i: in 0..usize.from(gr*.n_short_sfb) by 3 {
+            iscf[n_long + i] += gr*.subblock_gain[0] << sh;
+            iscf[n_long + i + 1] += gr*.subblock_gain[1] << sh;
+            iscf[n_long + i + 2] += gr*.subblock_gain[2] << sh;
+        }
+    } else if gr*.preflag != 0 {
+        for i: in 0..10 {
+            iscf[11 + i] += u32.from(tables.PREAMP[i]);
+        }
+    }
+    gain_exp := i32.from(gr*.global_gain) - 4 - 210 - (2 if is_ms_stereo(h) else 0);
+    gain := ldexp_q2(f32.from(i32.from(1) << (MAX_SCFI / 4)), MAX_SCFI - gain_exp);
+    for i: in 0..n_long + usize.from(gr*.n_short_sfb) {
+        scf[i]* = ldexp_q2(gain, i32.from(iscf[i] << scf_shift));
+    }
+};
+
+// x^(4/3).
+pow_43 := proc(x_in: i32) -> f32 {
+    x := x_in;
+    if x < 129 {
+        return tables.POW43[usize.from(16 + x)];
+    }
+    mult: i32 = 256;
+    if x < 1024 {
+        mult = 16;
+        x <<= 3;
+    }
+    sign := 2 * x & 64;
+    frac := f32.from((x & 63) - sign) / f32.from(x - (x & 63) + sign);
+    return tables.POW43[usize.from(16 + ((x + sign) >> 6))] * (1.0 + frac * ((4.0 / 3.0) + frac * (2.0 / 9.0))) * f32.from(mult);
+};
+
+// ---------------------------------------------------------------- Huffman-coded spectra
+
+// The bits ahead, 32 at a time, as minimp3's Huffman decoder reads them.
+Cache := struct {
+    buf: *[]u8,
+    at: usize,                  // the next byte to load
+    end: usize,                 // bytes past this read as zeros
+    cache: u32 = 0,
+    sh: i32,
+};
+
+Cache.peek := proc(this: *Self, n: u32) -> u32 {
+    return this*.cache >> (32 - n);
+};
+
+Cache.flush := proc(this: *mut Self, n: u32) {
+    this*.cache <<= n;
+    this*.sh += i32.from(n);
+};
+
+Cache.check := proc(this: *mut Self) {
+    while this*.sh >= 0 and this*.at < this*.end {
+        this*.cache |= u32.from(this*.buf[this*.at]*) << u32.from(this*.sh);
+        this*.at += 1;
+        this*.sh -= 8;
+    }
+};
+
+Cache.pos := proc(this: *Self) -> i64 {
+    return i64.from(this*.at) * 8 - 24 + i64.from(this*.sh);
+};
+
+Cache.negative := proc(this: *Self) -> bool {
+    return this*.cache & 0x8000_0000 != 0;
+};
+
+huffman := proc(dst: *mut []f32, bs: *mut Bits, gr: *GrInfo, scf: *[40]f32, limit_bits: usize) {
+    limit := i64.from(limit_bits);
+    one: f32 = 0.0;
+    ireg: usize = 0;
+    big_val_cnt := i32.from(gr*.big_values);
+    sfb := gr*.sfbtab;
+    sfb_at: usize = 0;
+    scf_at: usize = 0;
+    d: usize = 0;
+    c := Cache{
+        .buf = bs*.buf,
+        .at = bs*.pos / 8,
+        .end = bs*.limit / 8,
+        .sh = i32.from(u32.truncate(bs*.pos & 7)) - 8,
+    };
+    for k: in 0..4 {
+        b: u32 = 0;
+        if c.at + k < c.end { b = u32.from(c.buf[c.at + k]*) }
+        c.cache = c.cache << 8 | b;
+    }
+    c.cache <<= u32.truncate(bs*.pos & 7);
+    c.at += 4;
+    np: i32 = 0;
+    while big_val_cnt > 0 and c&.pos() <= limit {
+        table := usize.from(gr*.table_select[ireg]);
+        sfb_cnt := i32.from(gr*.region_count[ireg]);
+        ireg += 1;
+        book := usize.from(tables.HUFFMAN_AT[table]);
+        linbits := u32.from(tables.LINBITS[table]);
+        while true {
+            np = i32.from(sfb[sfb_at]*) / 2;
+            sfb_at += 1;
+            pairs := std.math.min(big_val_cnt, np);
+            one = scf[scf_at]*;
+            scf_at += 1;
+            while pairs > 0 and d + 2 <= 576 {
+                w: u32 = 5;
+                leaf := i32.from(tables.HUFFMAN[book + usize.from(c&.peek(w))]);
+                if c&.pos() > limit { break }
+                while leaf < 0 {
+                    c mut&.flush(w);
+                    w = u32.from(leaf & 7);
+                    leaf = i32.from(tables.HUFFMAN[usize.from(i64.from(book) + i64.from(c&.peek(w)) - i64.from(leaf >> 3))]);
+                }
+                c mut&.flush(u32.from(leaf >> 8));
+                for _ in 0..2 {
+                    lsb := leaf & 15;
+                    if lsb == 15 and linbits != 0 {
+                        lsb += i32.from(c&.peek(linbits));
+                        c mut&.flush(linbits);
+                        c mut&.check();
+                        dst[d]* = one * pow_43(lsb) * (-1.0 if c&.negative() else 1.0);
+                    } else {
+                        dst[d]* = tables.POW43[usize.from(16 + lsb) - 16 * usize.from(c.cache >> 31)] * one;
+                    }
+                    c mut&.flush(1 if lsb != 0 else 0);
+                    d += 1;
+                    leaf >>= 4;
+                }
+                c mut&.check();
+                pairs -= 1;
+            }
+            big_val_cnt -= np;
+            if big_val_cnt <= 0 or np == 0 { break }
+            sfb_cnt -= 1;
+            if sfb_cnt < 0 { break }
+        }
+    }
+    // the count1 region: values -1, 0 and 1 by fours
+    np = 1 - big_val_cnt;
+    book1 := tables.COUNT1_B&[0..] if gr*.count1_table != 0 else tables.COUNT1_A&[0..];
+    while d + 4 <= 576 {
+        leaf := u32.from(book1[usize.from(c&.peek(4))]*);
+        if leaf & 8 == 0 {
+            leaf = u32.from(book1[usize.from((leaf >> 3) + (c.cache << 4 >> (32 - (leaf & 3))))]*);
+        }
+        c mut&.flush(leaf & 7);
+        if c&.pos() > limit { break }
+        np -= 1;
+        if np == 0 {
+            np = i32.from(sfb[sfb_at]*) / 2;
+            sfb_at += 1;
+            if np == 0 { break }
+            one = scf[scf_at]*;
+            scf_at += 1;
+        }
+        if leaf & 128 != 0 { dst[d]* = -one if c&.negative() else one; c mut&.flush(1) }
+        if leaf & 64 != 0 { dst[d + 1]* = -one if c&.negative() else one; c mut&.flush(1) }
+        np -= 1;
+        if np == 0 {
+            np = i32.from(sfb[sfb_at]*) / 2;
+            sfb_at += 1;
+            if np == 0 { break }
+            one = scf[scf_at]*;
+            scf_at += 1;
+        }
+        if leaf & 32 != 0 { dst[d + 2]* = -one if c&.negative() else one; c mut&.flush(1) }
+        if leaf & 16 != 0 { dst[d + 3]* = -one if c&.negative() else one; c mut&.flush(1) }
+        c mut&.check();
+        d += 4;
+    }
+    bs*.pos = limit_bits;
+};
+
+// ---------------------------------------------------------------- stereo
+
+// `g` holds both channels: left at 0, right at 576.
+midside_stereo := proc(g: *mut []f32, at: usize, n: usize) {
+    for i: in at..at + n {
+        a := g[i]*;
+        b := g[i + 576]*;
+        g[i]* = a + b;
+        g[i + 576]* = a - b;
+    }
+};
+
+intensity_stereo_band := proc(g: *mut []f32, at: usize, n: usize, kl: f32, kr: f32) {
+    for i: in at..at + n {
+        g[i + 576]* = g[i]* * kr;
+        g[i]* = g[i]* * kl;
+    }
+};
+
+// The last band (of each of the 3 windows) where the right channel isn't 0.
+stereo_top_band := proc(g: *[]f32, sfb: *[]u8, nbands: usize, max_band: *mut [3]i32) {
+    max_band[0]* = -1;
+    max_band[1]* = -1;
+    max_band[2]* = -1;
+    right: usize = 576;
+    for i: in 0..nbands {
+        width := usize.from(sfb[i]*);
+        for k: in 0..width by 2 {
+            if g[right + k]* != 0.0 or g[right + k + 1]* != 0.0 {
+                max_band[i % 3]* = i32.from(i);
+                break;
+            }
+        }
+        right += width;
+    }
+};
+
+stereo_process := proc(g: *mut []f32, ist_pos: *[]u8, sfb: *[]u8, h: *[]u8, max_band: *[3]i32, mpeg2_sh: u32) {
+    mpeg1 := is_mpeg1(h);
+    max_pos: u32 = 7 if mpeg1 else 64;
+    at: usize = 0;
+    i: usize = 0;
+    while sfb[i]* != 0 {
+        width := usize.from(sfb[i]*);
+        ipos := u32.from(ist_pos[i]*);
+        if i32.from(i) > max_band[i % 3]* and ipos < max_pos {
+            s: f32 = 1.41421356 if has_ms_stereo(h) else 1.0;
+            kl: f32 = 1.0;
+            kr: f32 = 1.0;
+            if mpeg1 {
+                kl = tables.PAN[usize.from(2 * ipos)];
+                kr = tables.PAN[usize.from(2 * ipos + 1)];
+            } else {
+                kr = ldexp_q2(1.0, i32.from((ipos + 1) >> 1 << mpeg2_sh));
+                if ipos & 1 != 0 {
+                    kl = kr;
+                    kr = 1.0;
+                }
+            }
+            intensity_stereo_band(g, at, width, kl * s, kr * s);
+        } else if has_ms_stereo(h) {
+            midside_stereo(g, at, width);
+        }
+        at += width;
+        i += 1;
+    }
+};
+
+intensity_stereo := proc(g: *mut []f32, ist_pos: *mut []u8, gr: *[4]GrInfo, at: usize, h: *[]u8) {
+    x := gr[at];
+    max_band: [3]i32 = [-1, -1, -1];
+    n_sfb := usize.from(x*.n_long_sfb + x*.n_short_sfb);
+    max_blocks: usize = 3 if x*.n_short_sfb != 0 else 1;
+    stereo_top_band(g, x*.sfbtab, n_sfb, max_band mut&);
+    if x*.n_long_sfb != 0 {
+        m := std.math.max(std.math.max(max_band[0], max_band[1]), max_band[2]);
+        max_band = [m, m, m];
+    }
+    for i: in 0..max_blocks {
+        default_pos: u8 = 3 if is_mpeg1(h) else 0;
+        itop := n_sfb - max_blocks + i;
+        prev := i32.from(itop) - i32.from(max_blocks);
+        ist_pos[itop]* = default_pos if max_band[i] >= prev else ist_pos[usize.from(prev)]*;
+    }
+    stereo_process(g, ist_pos, x*.sfbtab, h, max_band&, gr[at + 1]*.scalefac_compress & 1);
+};
+
+// ---------------------------------------------------------------- reordering, alias reduction, IMDCT
+
+// The short blocks' values from window order (each band's 3 windows one
+// after the other) to frequency order (their values side by side).
+// (The bands of 8 kHz mixed blocks add up to more than a granule; minimp3
+// reads and writes past it there, this stops at its end.)
+reorder := proc(g: *mut []f32, at: usize, scratch: *mut []f32, sfb: *[]u8) {
+    src := at;
+    dst: usize = 0;
+    j: usize = 0;
+    while sfb[j]* != 0 and dst + 3 <= scratch.len {
+        len := usize.from(sfb[j]*);
+        for _ in 0..len {
+            if dst + 3 > scratch.len { break }
+            scratch[dst]* = g[src]* if src < g.len else 0.0;
+            scratch[dst + 1]* = g[src + len]* if src + len < g.len else 0.0;
+            scratch[dst + 2]* = g[src + 2 * len]* if src + 2 * len < g.len else 0.0;
+            dst += 3;
+            src += 1;
+        }
+        j += 3;
+        src += 2 * len;
+    }
+    for k: in 0..std.math.min(dst, g.len - at) {
+        g[at + k]* = scratch[k]*;
+    }
+};
+
+antialias := proc(g: *mut []f32, nbands: i32) {
+    base: usize = 0;
+    for _ in 0..std.math.max(nbands, 0) {
+        for i: in 0..8 {
+            u := g[base + 18 + i]*;
+            d := g[base + 17 - i]*;
+            g[base + 18 + i]* = u * tables.ANTIALIAS[i] - d * tables.ANTIALIAS[8 + i];
+            g[base + 17 - i]* = u * tables.ANTIALIAS[8 + i] + d * tables.ANTIALIAS[i];
+        }
+        base += 18;
+    }
+};
+
+dct3_9 := proc(y: *mut [9]f32) {
+    s0 := y[0]*;
+    s2 := y[2]*;
+    s4 := y[4]*;
+    s6 := y[6]*;
+    s8 := y[8]*;
+    t0 := s0 + s6 * 0.5;
+    s0 -= s6;
+    t4 := (s4 + s2) * 0.93969262;
+    t2 := (s8 + s2) * 0.76604444;
+    s6 = (s4 - s8) * 0.17364818;
+    s4 += s8 - s2;
+
+    s2 = s0 - s4 * 0.5;
+    y[4]* = s4 + s0;
+    s8 = t0 - t2 + s6;
+    s0 = t0 - t4 + t2;
+    s4 = t0 + t4 - s6;
+
+    s1 := y[1]*;
+    s3 := y[3]*;
+    s5 := y[5]*;
+    s7 := y[7]*;
+
+    s3 *= 0.86602540;
+    t0 = (s5 + s1) * 0.98480775;
+    t4 = (s5 - s7) * 0.34202014;
+    t2 = (s1 + s7) * 0.64278761;
+    s1 = (s1 - s5 - s7) * 0.86602540;
+
+    s5 = t0 - s3 - t2;
+    s7 = t4 - s3 - t0;
+    s3 = t4 + s3 - t2;
+
+    y[0]* = s4 - s7;
+    y[1]* = s2 + s1;
+    y[2]* = s0 - s3;
+    y[3]* = s8 + s5;
+    y[5]* = s8 - s5;
+    y[6]* = s0 + s3;
+    y[7]* = s2 - s1;
+    y[8]* = s4 + s7;
+};
+
+imdct36 := proc(g: *mut []f32, g_at: usize, overlap: *mut []f32, o_at: usize, window: *[]f32, nbands: usize) {
+    tw := tables.TWIDDLE9&;
+    for j: in 0..nbands {
+        b := g_at + 18 * j;
+        o := o_at + 9 * j;
+        co: [9]f32 = [0.0].repeat(9);
+        si: [9]f32 = [0.0].repeat(9);
+        co[0] = -g[b]*;
+        si[0] = g[b + 17]*;
+        for i: in 0..4 {
+            si[8 - 2 * i] = g[b + 4 * i + 1]* - g[b + 4 * i + 2]*;
+            co[1 + 2 * i] = g[b + 4 * i + 1]* + g[b + 4 * i + 2]*;
+            si[7 - 2 * i] = g[b + 4 * i + 4]* - g[b + 4 * i + 3]*;
+            co[2 + 2 * i] = -(g[b + 4 * i + 3]* + g[b + 4 * i + 4]*);
+        }
+        dct3_9(co mut&);
+        dct3_9(si mut&);
+        si[1] = -si[1];
+        si[3] = -si[3];
+        si[5] = -si[5];
+        si[7] = -si[7];
+        for i: in 0..9 {
+            ovl := overlap[o + i]*;
+            sum := co[i] * tw[9 + i]* + si[i] * tw[i]*;
+            overlap[o + i]* = co[i] * tw[i]* - si[i] * tw[9 + i]*;
+            g[b + i]* = ovl * window[i]* - sum * window[9 + i]*;
+            g[b + 17 - i]* = ovl * window[9 + i]* + sum * window[i]*;
+        }
+    }
+};
+
+idct3 := proc(x0: f32, x1: f32, x2: f32, dst: *mut [3]f32) {
+    m1 := x1 * 0.86602540;
+    a1 := x0 - x2 * 0.5;
+    dst[1]* = x0 + x2;
+    dst[0]* = a1 + m1;
+    dst[2]* = a1 - m1;
+};
+
+// One short window: `x` from `x_at` in steps of 3, out to `dst` from
+// `d_at`, overlapping with `overlap` from `o_at`.
+imdct12 := proc(x: *[18]f32, x_at: usize, dst: *mut []f32, d_at: usize, overlap: *mut []f32, o_at: usize) {
+    tw := tables.TWIDDLE3&;
+    co: [3]f32 = [0.0, 0.0, 0.0];
+    si: [3]f32 = [0.0, 0.0, 0.0];
+    idct3(-x[x_at]*, x[x_at + 6]* + x[x_at + 3]*, x[x_at + 12]* + x[x_at + 9]*, co mut&);
+    idct3(x[x_at + 15]*, x[x_at + 12]* - x[x_at + 9]*, x[x_at + 6]* - x[x_at + 3]*, si mut&);
+    si[1] = -si[1];
+    for i: in 0..3 {
+        ovl := overlap[o_at + i]*;
+        sum := co[i] * tw[3 + i]* + si[i] * tw[i]*;
+        overlap[o_at + i]* = co[i] * tw[i]* - si[i] * tw[3 + i]*;
+        dst[d_at + i]* = ovl * tw[2 - i]* - sum * tw[5 - i]*;
+        dst[d_at + 5 - i]* = ovl * tw[5 - i]* + sum * tw[2 - i]*;
+    }
+};
+
+imdct_short := proc(g: *mut []f32, g_at: usize, overlap: *mut []f32, o_at: usize, nbands: usize) {
+    for j: in 0..nbands {
+        b := g_at + 18 * j;
+        o := o_at + 9 * j;
+        tmp: [18]f32 = [0.0].repeat(18);
+        for k: in 0..18 { tmp[k] = g[b + k]* }
+        for k: in 0..6 { g[b + k]* = overlap[o + k]* }
+        imdct12(tmp&, 0, g, b + 6, overlap, o + 6);
+        imdct12(tmp&, 1, g, b + 12, overlap, o + 6);
+        imdct12(tmp&, 2, overlap, o, overlap, o + 6);
+    }
+};
+
+change_sign := proc(g: *mut []f32) {
+    base: usize = 18;
+    for _ in 0..16 {
+        for i: in 1..18 by 2 {
+            g[base + i]* = -g[base + i]*;
+        }
+        base += 36;
+    }
+};
+
+imdct_gr := proc(g: *mut []f32, overlap: *mut []f32, block_type: u32, n_long_bands: usize) {
+    if n_long_bands != 0 {
+        imdct36(g, 0, overlap, 0, tables.MDCT_WINDOW&[0..18], n_long_bands);
+    }
+    if block_type == SHORT_BLOCK_TYPE {
+        imdct_short(g, 18 * n_long_bands, overlap, 9 * n_long_bands, 32 - n_long_bands);
+    } else {
+        w: usize = 18 if block_type == STOP_BLOCK_TYPE else 0;
+        imdct36(g, 18 * n_long_bands, overlap, 9 * n_long_bands, tables.MDCT_WINDOW&[w..w + 18], 32 - n_long_bands);
+    }
+};
+
+// ---------------------------------------------------------------- the bit reservoir
+
+save_reservoir := proc(d: *mut Decoder, s: *mut Scratch) {
+    pos := i64.from((s*.bs.pos + 7) / 8);
+    remains := i64.from(s*.bs.limit / 8) - pos;
+    if remains > i64.from(MAX_BITRESERVOIR_BYTES) {
+        pos += remains - i64.from(MAX_BITRESERVOIR_BYTES);
+        remains = i64.from(MAX_BITRESERVOIR_BYTES);
+    }
+    if remains > 0 {
+        from := usize.from(pos);
+        for k: in 0..usize.from(remains) {
+            d*.reserv_buf[k] = s*.maindata[from + k];
+        }
+        d*.reserv = usize.from(remains);
+    } else {
+        d*.reserv = 0;
+    }
+};
+
+// The main data (the reservoir's end, then this frame's) into `s.bs`;
+// whether the reservoir held all that the frame asks of it.
+restore_reservoir := proc(d: *mut Decoder, bs: *mut Bits, s: *mut Scratch, main_data_begin: usize) -> bool {
+    frame_bytes := (bs*.limit - bs*.pos) / 8;
+    have := std.math.min(d*.reserv, main_data_begin);
+    if have + frame_bytes > s*.maindata.len {
+        return false;
+    }
+    from := d*.reserv - have;
+    for k: in 0..have {
+        s*.maindata[k] = d*.reserv_buf[from + k];
+    }
+    start := bs*.pos / 8;
+    for k: in 0..frame_bytes {
+        s*.maindata[have + k] = bs*.buf[start + k]*;
+    }
+    s*.bs = Bits.start(s*.maindata&[0..have + frame_bytes]);
+    return d*.reserv >= main_data_begin;
+};
+
+l3_decode := proc(d: *mut Decoder, s: *mut Scratch, gr_at: usize, nch: usize) {
+    h := d*.header&[0..];
+    for ch: in 0..nch {
+        gr := s*.gr_info[gr_at + ch]&;
+        limit := s*.bs.pos + usize.from(gr*.part_23_length);
+        decode_scalefactors(h, s*.ist_pos mut&[ch * 39..ch * 39 + 39], s*.bs mut&, gr, s*.scf mut&, ch);
+        huffman(s*.grbuf mut&[ch * 576..ch * 576 + 576], s*.bs mut&, gr, s*.scf&, limit);
+    }
+    if has_i_stereo(h) {
+        intensity_stereo(s*.grbuf mut&[0..], s*.ist_pos mut&[39..78], s*.gr_info&, gr_at, h);
+    } else if is_ms_stereo(h) {
+        midside_stereo(s*.grbuf mut&[0..], 0, 576);
+    }
+    for ch: in 0..nch {
+        gr := s*.gr_info[gr_at + ch]&;
+        g := s*.grbuf mut&[ch * 576..ch * 576 + 576];
+        aa_bands: i32 = 31;
+        n_long_bands: usize = 0;
+        if gr*.mixed_block_flag != 0 {
+            n_long_bands = 4 if rate_index(h) == 2 else 2;
+        }
+        if gr*.n_short_sfb != 0 {
+            aa_bands = i32.from(n_long_bands) - 1;
+            reorder(g, n_long_bands * 18, s*.syn mut&[0..], gr*.sfbtab[usize.from(gr*.n_long_sfb)..]);
+        }
+        antialias(g, aa_bands);
+        imdct_gr(g, d*.mdct_overlap mut&[ch * 288..ch * 288 + 288], gr*.block_type, n_long_bands);
+        change_sign(g);
+    }
+};
+
+// ---------------------------------------------------------------- synthesis
+
+dct_ii := proc(g: *mut []f32, n: usize) {
+    sec := tables.SECANTS&;
+    for k: in 0..n {
+        t: [32]f32 = [0.0].repeat(32);      // [4][8]
+        for i: in 0..8 {
+            x0 := g[k + i * 18]*;
+            x1 := g[k + (15 - i) * 18]*;
+            x2 := g[k + (16 + i) * 18]*;
+            x3 := g[k + (31 - i) * 18]*;
+            t0 := x0 + x3;
+            t1 := x1 + x2;
+            t2 := (x1 - x2) * sec[3 * i]*;
+            t3 := (x0 - x3) * sec[3 * i + 1]*;
+            t[i] = t0 + t1;
+            t[8 + i] = (t0 - t1) * sec[3 * i + 2]*;
+            t[16 + i] = t3 + t2;
+            t[24 + i] = (t3 - t2) * sec[3 * i + 2]*;
+        }
+        for r: in 0..4 {
+            x := r * 8;
+            x0 := t[x];
+            x1 := t[x + 1];
+            x2 := t[x + 2];
+            x3 := t[x + 3];
+            x4 := t[x + 4];
+            x5 := t[x + 5];
+            x6 := t[x + 6];
+            x7 := t[x + 7];
+            xt := x0 - x7; x0 += x7;
+            x7 = x1 - x6; x1 += x6;
+            x6 = x2 - x5; x2 += x5;
+            x5 = x3 - x4; x3 += x4;
+            x4 = x0 - x3; x0 += x3;
+            x3 = x1 - x2; x1 += x2;
+            t[x] = x0 + x1;
+            t[x + 4] = (x0 - x1) * 0.70710677;
+            x5 = x5 + x6;
+            x6 = (x6 + x7) * 0.70710677;
+            x7 = x7 + xt;
+            x3 = (x3 + x4) * 0.70710677;
+            x5 -= x7 * 0.198912367;     // rotate by pi/8
+            x7 += x5 * 0.382683432;
+            x5 -= x7 * 0.198912367;
+            x0 = xt - x6; xt += x6;
+            t[x + 1] = (xt + x7) * 0.50979561;
+            t[x + 2] = (x4 + x3) * 0.54119611;
+            t[x + 3] = (x0 - x5) * 0.60134488;
+            t[x + 5] = (x0 + x5) * 0.89997619;
+            t[x + 6] = (x4 - x3) * 1.30656302;
+            t[x + 7] = (xt - x7) * 2.56291556;
+        }
+        y := k;
+        for i: in 0..7 {
+            g[y]* = t[i];
+            g[y + 18]* = t[16 + i] + t[24 + i] + t[24 + i + 1];
+            g[y + 36]* = t[8 + i] + t[8 + i + 1];
+            g[y + 54]* = t[16 + i + 1] + t[24 + i] + t[24 + i + 1];
+            y += 4 * 18;
+        }
+        g[y]* = t[7];
+        g[y + 18]* = t[16 + 7] + t[24 + 7];
+        g[y + 36]* = t[8 + 7];
+        g[y + 54]* = t[24 + 7];
+    }
+};
+
+SCALE: f32 = 1.0 / 32768.0;
+
+synth_pair := proc(pcm: *mut []f32, p: usize, nch: usize, z: *[]f32, at: usize) {
+    a := (z[at + 14 * 64]* - z[at]*) * 29.0;
+    a += (z[at + 1 * 64]* + z[at + 13 * 64]*) * 213.0;
+    a += (z[at + 12 * 64]* - z[at + 2 * 64]*) * 459.0;
+    a += (z[at + 3 * 64]* + z[at + 11 * 64]*) * 2037.0;
+    a += (z[at + 10 * 64]* - z[at + 4 * 64]*) * 5153.0;
+    a += (z[at + 5 * 64]* + z[at + 9 * 64]*) * 6574.0;
+    a += (z[at + 8 * 64]* - z[at + 6 * 64]*) * 37489.0;
+    a += z[at + 7 * 64]* * 75038.0;
+    pcm[p]* = a * SCALE;
+
+    z2 := at + 2;
+    a = z[z2 + 14 * 64]* * 104.0;
+    a += z[z2 + 12 * 64]* * 1567.0;
+    a += z[z2 + 10 * 64]* * 9727.0;
+    a += z[z2 + 8 * 64]* * 64019.0;
+    a += z[z2 + 6 * 64]* * -9975.0;
+    a += z[z2 + 4 * 64]* * -45.0;
+    a += z[z2 + 2 * 64]* * 146.0;
+    a += z[z2]* * -5.0;
+    pcm[p + 16 * nch]* = a * SCALE;
+};
+
+// 64 samples a channel from two of the granule's 18 time slots
+// (`x` from `x_at`, both channels), the window over `lins` from `l_at`.
+synth := proc(x: *[]f32, x_at: usize, pcm: *mut []f32, p: usize, nch: usize, lins: *mut []f32, l_at: usize) {
+    xl := x_at;
+    xr := x_at + 576 * (nch - 1);
+    dl := p;
+    dr := p + (nch - 1);
+    z := l_at + 15 * 64;             // zlin
+    win := tables.WINDOW&;
+    lins[z + 4 * 15]* = x[xl + 18 * 16]*;
+    lins[z + 4 * 15 + 1]* = x[xr + 18 * 16]*;
+    lins[z + 4 * 15 + 2]* = x[xl]*;
+    lins[z + 4 * 15 + 3]* = x[xr]*;
+    lins[z + 4 * 31]* = x[xl + 1 + 18 * 16]*;
+    lins[z + 4 * 31 + 1]* = x[xr + 1 + 18 * 16]*;
+    lins[z + 4 * 31 + 2]* = x[xl + 1]*;
+    lins[z + 4 * 31 + 3]* = x[xr + 1]*;
+    synth_pair(pcm, dr, nch, lins, l_at + 4 * 15 + 1);
+    synth_pair(pcm, dr + 32 * nch, nch, lins, l_at + 4 * 15 + 64 + 1);
+    synth_pair(pcm, dl, nch, lins, l_at + 4 * 15);
+    synth_pair(pcm, dl + 32 * nch, nch, lins, l_at + 4 * 15 + 64);
+    w: usize = 0;
+    for i: in 0..15 by -1 {
+        lins[z + 4 * i]* = x[xl + 18 * (31 - i)]*;
+        lins[z + 4 * i + 1]* = x[xr + 18 * (31 - i)]*;
+        lins[z + 4 * i + 2]* = x[xl + 1 + 18 * (31 - i)]*;
+        lins[z + 4 * i + 3]* = x[xr + 1 + 18 * (31 - i)]*;
+        lins[z + 4 * (i + 16)]* = x[xl + 1 + 18 * (1 + i)]*;
+        lins[z + 4 * (i + 16) + 1]* = x[xr + 1 + 18 * (1 + i)]*;
+        lins[z + 4 * i + 2 - 64]* = x[xl + 18 * (1 + i)]*;
+        lins[z + 4 * i + 3 - 64]* = x[xr + 18 * (1 + i)]*;
+        a: [4]f32 = [0.0, 0.0, 0.0, 0.0];
+        b: [4]f32 = [0.0, 0.0, 0.0, 0.0];
+        for k: in 0..8 {
+            w0 := win[w]*;
+            w1 := win[w + 1]*;
+            w += 2;
+            vz := z + 4 * i - k * 64;
+            vy := z + 4 * i - (15 - k) * 64;
+            for j: in 0..4 {
+                zv := lins[vz + j]*;
+                yv := lins[vy + j]*;
+                if k == 0 {
+                    b[j] = zv * w1 + yv * w0;
+                    a[j] = zv * w0 - yv * w1;
+                } else if k % 2 == 0 {
+                    b[j] += zv * w1 + yv * w0;
+                    a[j] += zv * w0 - yv * w1;
+                } else {
+                    b[j] += zv * w1 + yv * w0;
+                    a[j] += yv * w1 - zv * w0;
+                }
+            }
+        }
+        pcm[dr + (15 - i) * nch]* = a[1] * SCALE;
+        pcm[dr + (17 + i) * nch]* = b[1] * SCALE;
+        pcm[dl + (15 - i) * nch]* = a[0] * SCALE;
+        pcm[dl + (17 + i) * nch]* = b[0] * SCALE;
+        pcm[dr + (47 - i) * nch]* = a[3] * SCALE;
+        pcm[dr + (49 + i) * nch]* = b[3] * SCALE;
+        pcm[dl + (47 - i) * nch]* = a[2] * SCALE;
+        pcm[dl + (49 + i) * nch]* = b[2] * SCALE;
+    }
+};
+
+synth_granule := proc(qmf_state: *mut [960]f32, g: *mut []f32, nbands: usize, nch: usize, pcm: *mut []f32, p: usize, lins: *mut []f32) {
+    for i: in 0..nch {
+        dct_ii(g[576 * i..], nbands);
+    }
+    for k: in 0..15 * 64 { lins[k]* = qmf_state[k]* }
+    for k: in 15 * 64..15 * 64 + 64 * nbands { lins[k]* = 0.0 }
+    for i: in 0..nbands by 2 {
+        synth(g, i, pcm, p + 32 * nch * i, nch, lins, i * 64);
+    }
+    if nch == 1 {
+        for i: in 0..15 * 64 by 2 {
+            qmf_state[i]* = lins[nbands * 64 + i]*;
+        }
+    } else {
+        for k: in 0..15 * 64 {
+            qmf_state[k]* = lins[nbands * 64 + k]*;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- finding frames
+
+is_null_or_tag := proc(h: *[]u8, bytes_left: usize) -> bool {
+    if h[0]* == 0 and h[1]* == 0 and h[2]* == 0 and h[3]* == 0 {
+        return true;
+    }
+    return bytes_left == 128 and h[0..3].eq("TAG"&);
+};
+
+// Whether the headers after `h` (up to 10) are of its stream.
+match_frame := proc(h: *[]u8, frame_len: usize) -> bool {
+    i: usize = 0;
+    for matched: in 0..MAX_FRAME_SYNC_MATCHES {
+        i += frame_bytes(h[i..], frame_len) + padding(h[i..]);
+        // the end, or zeros or an ID3v1 tag: fine once one header matched
+        if i + HDR_SIZE > h.len or is_null_or_tag(h[i..], h.len - i) {
+            return matched > 0;
+        }
+        if !header_compare(h, h[i..]) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// The first frame in `mp3`: its offset (mp3.len if none) and its length
+// with padding in `found` (0 if none).
+find_frame := proc(mp3: *[]u8, free_format_bytes: *mut usize, found: *mut usize) -> usize {
+    i: usize = 0;
+    while i + HDR_SIZE < mp3.len {
+        h := mp3[i..];
+        if header_valid(h) {
+            fb := frame_bytes(h, free_format_bytes*);
+            with_padding := fb + padding(h);
+            // free format: the header has no length; two more headers tell it
+            k := HDR_SIZE;
+            while fb == 0 and k < MAX_FREE_FORMAT_FRAME_SIZE and i + 2 * k + HDR_SIZE < mp3.len {
+                if header_compare(h, h[k..]) {
+                    this_fb := k - padding(h);
+                    next_fb := this_fb + padding(h[k..]);
+                    if i + k + next_fb + HDR_SIZE <= mp3.len and header_compare(h, h[k + next_fb..]) {
+                        with_padding = k;
+                        fb = this_fb;
+                        free_format_bytes* = this_fb;
+                    }
+                }
+                k += 1;
+            }
+            if (fb != 0 and i + with_padding <= mp3.len and match_frame(h, fb)) or (i == 0 and with_padding == mp3.len) {
+                found* = with_padding;
+                return i;
+            }
+            free_format_bytes* = 0;
+        }
+        i += 1;
+    }
+    found* = 0;
+    return mp3.len;
+};
+
+FrameInfo := struct {
+    frame_bytes: usize = 0,     // what was used (or can be skipped), even when no samples came
+    channels: usize = 0,
+    hz: u32 = 0,
+    layer: u32 = 0,
+};
+
+// Decodes the next frame of `mp3` into `pcm` (interleaved); the samples a
+// channel (0 at the end, or for a frame that only fills the reservoir).
+Decoder.decode_frame := proc(this: *mut Self, s: *mut Scratch, mp3: *[]u8, pcm: *mut []f32, info: *mut FrameInfo) -> usize {
+    i: usize = 0;
+    frame_size: usize = 0;
+    success := true;
+    for x: in s*.ist_pos mut& { x* = 0 }
+    if mp3.len > 4 and this*.header[0] == 0xff and header_compare(this*.header&[0..], mp3) {
+        frame_size = frame_bytes(mp3, this*.free_format_bytes) + padding(mp3);
+        if frame_size != mp3.len and (frame_size + HDR_SIZE > mp3.len or !header_compare(mp3, mp3[frame_size..])) {
+            frame_size = 0;
+        }
+    }
+    if frame_size == 0 {
+        this.clear();
+        i = find_frame(mp3, this*.free_format_bytes mut&, frame_size mut&);
+        if frame_size == 0 or i + frame_size > mp3.len {
+            info*.frame_bytes = i;
+            return 0;
+        }
+    }
+    h := mp3[i..i + HDR_SIZE];
+    for k: in 0..4 { this*.header[k] = h[k]* }
+    info*.frame_bytes = i + frame_size;
+    info*.channels = 1 if is_mono(h) else 2;
+    info*.hz = sample_rate_hz(h);
+    info*.layer = 4 - layer_bits(h);
+    if frame_size < HDR_SIZE + 2 {
+        this*.header[0] = 0;
+        return 0;
+    }
+    bs := Bits.start(mp3[i + HDR_SIZE..i + frame_size]);
+    if is_crc(h) {
+        _ = bs mut&.get(16);
+    }
+    nch := info*.channels;
+    if info*.layer == 3 {
+        main_data_begin := read_side_info(bs mut&, s*.gr_info mut&, h);
+        if main_data_begin < 0 or bs.pos > bs.limit {
+            this*.header[0] = 0;
+            return 0;
+        }
+        success = restore_reservoir(this, bs mut&, s, usize.from(main_data_begin));
+        if success {
+            p: usize = 0;
+            granules: usize = 2 if is_mpeg1(h) else 1;
+            for igr: in 0..granules {
+                for x: in s*.grbuf mut& { x* = 0.0 }
+                l3_decode(this, s, igr * nch, nch);
+                synth_granule(this*.qmf_state mut&, s*.grbuf mut&[0..], 18, nch, pcm, p, s*.syn mut&[0..]);
+                p += 576 * nch;
+            }
+        }
+        save_reservoir(this, s);
+    } else {
+        sci := s*.sci mut&;
+        l12_read_scale_info(h, bs mut&, sci);
+        for x: in s*.grbuf mut& { x* = 0.0 }
+        at: usize = 0;
+        p: usize = 0;
+        group: usize = 1 if info*.layer == 1 else 3;
+        for igr: in 0..3 {
+            at += l12_dequantize_granule(s*.grbuf mut&[0..], at, bs mut&, sci, group);
+            if at == 12 {
+                at = 0;
+                l12_apply_scf_384(sci, igr, s*.grbuf mut&[0..]);
+                synth_granule(this*.qmf_state mut&, s*.grbuf mut&[0..], 12, nch, pcm, p, s*.syn mut&[0..]);
+                for x: in s*.grbuf mut& { x* = 0.0 }
+                p += 384 * nch;
+            }
+            if bs.pos > bs.limit {
+                this*.header[0] = 0;
+                return 0;
+            }
+        }
+    }
+    if !success { return 0 }
+    return frame_samples(this*.header&[0..]);
+};
+
+// ---------------------------------------------------------------- whole files
+
+VbrTag := struct {
+    frames: u32 = 0,
+    delay: i32 = 0,
+    padding: i32 = 0,
+};
+
+// The Xing/Info tag in the first frame (a frame of no sound that some
+// encoders write): 1 with the frame count (and LAME's delay and padding),
+// -1 for a tag without a frame count, 0 for no tag.
+check_vbr_tag := proc(frame: *[]u8, gr: *mut [4]GrInfo, tag: *mut VbrTag) -> i32 {
+    if frame.len < HDR_SIZE + 8 {
+        return 0;
+    }
+    bs := Bits.start(frame[HDR_SIZE..]);
+    if is_crc(frame) {
+        _ = bs mut&.get(16);
+    }
+    if read_side_info(bs mut&, gr, frame) < 0 {
+        return 0;
+    }
+    at := HDR_SIZE + bs.pos / 8;
+    if at > frame.len or frame.len - at < 8 {
+        return 0;
+    }
+    t := frame[at..];
+    if !t[0..4].eq("Xing"&) and !t[0..4].eq("Info"&) {
+        return 0;
+    }
+    flags := t[7]*;
+    if flags & 1 == 0 {
+        return -1;
+    }
+    at += 8;
+    if frame.len - at < 4 {
+        return 0;
+    }
+    t = frame[at..];
+    tag*.frames = u32.from(t[0]*) << 24 | u32.from(t[1]*) << 16 | u32.from(t[2]*) << 8 | u32.from(t[3]*);
+    at += 4;
+    if flags & 2 != 0 {                 // bytes
+        if frame.len - at < 4 { return 0 }
+        at += 4;
+    }
+    if flags & 4 != 0 {                 // table of contents
+        if frame.len - at < 100 { return 0 }
+        at += 100;
+    }
+    if flags & 8 != 0 {                 // quality
+        if frame.len - at < 4 { return 0 }
+        at += 4;
+    }
+    tag*.delay = 0;
+    tag*.padding = 0;
+    if frame.len - at < 1 {
+        return 0;
+    }
+    if frame[at]* != 0 {
+        // the LAME extension (also written by others): its encoder delay and padding
+        if frame.len - at <= 35 {
+            return 0;
+        }
+        at += 21;
+        t = frame[at..];
+        tag*.delay = (i32.from(t[0]*) << 4 | i32.from(t[1]*) >> 4) + (528 + 1);
+        tag*.padding = ((i32.from(t[1]*) & 0xf) << 8 | i32.from(t[2]*)) - (528 + 1);
+    }
+    return 1;
+};
+
+// The bytes without the ID3v1 and APEv2 tags at the end.
+without_end_tags := proc(bytes: *[]u8) -> *[]u8 {
+    n := bytes.len;
+    if n >= 128 and bytes[n - 128..n - 125].eq("TAG"&) {
+        n -= 128;
+    }
+    if n >= 32 and bytes[n - 32..n - 24].eq("APETAGEX"&) {
+        t := bytes[n - 32..n];
+        size := u32.from(t[15]*) << 24 | u32.from(t[14]*) << 16 | u32.from(t[13]*) << 8 | u32.from(t[12]*);
+        flags := u32.from(t[23]*) << 24 | u32.from(t[22]*) << 16 | u32.from(t[21]*) << 8 | u32.from(t[20]*);
+        n -= 32;
+        if size >= 32 {
+            extra := usize.from(size - 32) + (32 if flags & 0x8000_0000 != 0 else 0);
+            if n >= extra {
+                n -= extra;
+            }
+        }
+    }
+    return bytes[0..n];
+};
+
+// Whether `bytes` starts with MPEG audio frames (after any ID3v2 tag).
+looks_like := proc(bytes: *[]u8) -> bool {
+    data := types.after_id3(bytes);
+    tagged := data.len != bytes.len;
+    data = data[0..std.math.min(data.len, 64 * 1024)];
+    free_format: usize = 0;
+    found: usize = 0;
+    at := find_frame(data, free_format mut&, found mut&);
+    if found == 0 {
+        return false;
+    }
+    return at == 0 or (tagged and at < 4096);
+};
+
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    data := without_end_tags(types.after_id3(bytes));
+    d := a.create(Decoder).ok orelse return .out_of_memory;
+    defer a.destroy(d);
+    s := a.create(Scratch).ok orelse return .out_of_memory;
+    defer a.destroy(s);
+    pcm := a.alloc(f32, 1152 * 2).ok orelse return .out_of_memory;
+    defer a.free(pcm);
+    d.clear();
+
+    // the first frame: the stream's rate and channels, and a Xing/Info tag
+    free_format: usize = 0;
+    first_size: usize = 0;
+    first := find_frame(data, free_format mut&, first_size mut&);
+    if first_size == 0 {
+        return .{ .corrupt = "no MPEG audio frames found"& };
+    }
+    data = data[first..];
+    h := data[0..HDR_SIZE];
+    channels: usize = 1 if is_mono(h) else 2;
+    hz := sample_rate_hz(h);
+    layer := 4 - layer_bits(h);
+    to_skip: usize = 0;
+    expect: u64 = 0;                    // samples in all (0: not known)
+    if layer == 3 {
+        tag := VbrTag{ };
+        found := check_vbr_tag(data[0..first_size], s*.gr_info mut&, tag mut&);
+        if found > 0 {
+            to_skip = usize.from(std.math.max(tag.delay, 0)) * channels;
+            expect = u64.from(frame_samples(h) * channels) * u64.from(tag.frames);
+            expect -= std.math.min(expect, u64.from(to_skip));
+            pad := u64.from(std.math.max(tag.padding, 0)) * u64.from(channels);
+            if pad > 0 and expect >= pad {
+                expect -= pad;
+            }
+            if expect == 0 {
+                return .{ .corrupt = "the MP3's tag says it has no samples"& };
+            }
+        }
+        if found != 0 {
+            data = data[first_size..];  // the tag's frame has no sound
+        }
+    }
+    if expect > types.MAX_SAMPLES {
+        return .too_large;
+    }
+
+    out: std.List(f32) = .{ };
+    if expect > 0 {
+        out mut&.reserve(a, usize.from(expect) + 1152 * 2).ok orelse return .out_of_memory;
+    }
+    info := FrameInfo{ };
+    while true {
+        n := d.decode_frame(s, data, pcm, info mut&);
+        if n != 0 {
+            if info.hz != hz or info.layer != layer {
+                break;                  // another stream follows: keep the first
+            }
+            if info.channels != channels {
+                // (streams may go from stereo to mono and back: the first
+                // frame's channels are kept, mono frames doubled, stereo ones mixed)
+                if channels == 2 {
+                    for k: in 0..n by -1 {
+                        pcm[2 * k]* = pcm[k]*;
+                        pcm[2 * k + 1]* = pcm[k]*;
+                    }
+                } else {
+                    for k: in 0..n {
+                        pcm[k]* = (pcm[2 * k]* + pcm[2 * k + 1]*) * 0.5;
+                    }
+                }
+            }
+            count := n * channels;
+            skip := std.math.min(count, to_skip);
+            to_skip -= skip;
+            if u64.from(out&.len() + count - skip) > types.MAX_SAMPLES {
+                out mut&.drop(a);
+                return .too_large;
+            }
+            switch out mut&.extend(a, pcm[skip..count]) {
+                .ok do { }
+                .err do {
+                    out mut&.drop(a);
+                    return .out_of_memory;
+                }
+            }
+        }
+        if info.frame_bytes == 0 { break }
+        data = data[info.frame_bytes..];
+    }
+    if expect > 0 and u64.from(out&.len()) > expect {
+        out mut&.truncate(usize.from(expect));
+    }
+    if out&.len() == 0 {
+        out mut&.drop(a);
+        return .{ .corrupt = "the MPEG audio frames hold no samples"& };
+    }
+    samples := out mut&.to_owned_slice(a).ok orelse return .out_of_memory;
+    return Sound{ .rate = hz, .channels = u32.truncate(channels), .samples = samples };
+};

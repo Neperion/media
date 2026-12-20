@@ -1,5 +1,5 @@
-// media.sound: sound files read and written, in Nox: WAV, FLAC and Ogg
-// Vorbis (read), WAV (write). Usable without the rest of the media
+// media.sound: sound files read and written, in Nox: WAV, FLAC, Ogg
+// Vorbis and MPEG audio (MP3, MP2; read), WAV (write). Usable without the rest of the media
 // library.
 //
 //     sound := import("media/sound.nox");
@@ -12,6 +12,7 @@ types := import("sound/types.nox");
 wav_codec := import("sound/wav.nox");
 flac_codec := import("sound/flac.nox");
 vorbis_codec := import("sound/vorbis.nox");
+mp3_codec := import("sound/mp3.nox");
 mixer := import("sound/mixer.nox");
 
 export {
@@ -23,6 +24,7 @@ export {
     wav,
     flac,
     vorbis,
+    mp3,
     Mixer,
     Play,
     VoiceId,
@@ -34,6 +36,7 @@ Format := types.Format;
 wav := wav_codec;
 flac := flac_codec;
 vorbis := vorbis_codec;
+mp3 := mp3_codec;
 Mixer := mixer.Mixer;
 Play := mixer.Play;
 VoiceId := mixer.VoiceId;
@@ -48,6 +51,9 @@ format_of := proc(bytes: *[]u8) -> ?Format {
     if bytes.starts_with("OggS"&) {
         return .ogg;
     }
+    if mp3.looks_like(bytes) {
+        return .mpeg;
+    }
     return null;
 };
 
@@ -57,5 +63,6 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Sound) 
         .wav do { return wav.decode(a, bytes) }
         .flac do { return flac.decode(a, bytes) }
         .ogg do { return vorbis.decode(a, bytes) }
+        .mpeg do { return mp3.decode(a, bytes) }
     }
 };

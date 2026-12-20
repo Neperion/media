@@ -21,7 +21,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 | Library | What | State |
 |---|---|---|
 | `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
-| `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it): read; WAV (16-bit or float): write | works |
+| `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
@@ -599,7 +599,7 @@ per voice, no lock the sound thread waits on.
 ```nox
 mixer := media.Mixer.new(48000, 2);
 speakers := try media.Speakers.open(.{ }, mixer mut&, media.Mixer.render);
-clip := try media.sound.decode(a, bytes);      // WAV, FLAC, Ogg Vorbis
+clip := try media.sound.decode(a, bytes);      // WAV, FLAC, Ogg Vorbis, MP3
 id := mixer mut&.play(clip&, .{ .volume = 0.8, .pan = -0.5 });  // null: no voice free
 if id? => v: { mixer mut&.set_pitch(v, 1.5) }
 ```
@@ -706,7 +706,7 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
 
 ```nox
 sound := import("../media/sound.nox");
-clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));    // WAV, FLAC or Ogg Vorbis, from its first bytes
+clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));    // WAV, FLAC, Ogg Vorbis or MP3, from its first bytes
 defer clip mut&.drop(a);
 // clip.rate, clip.channels, clip.samples: *mut []f32 (interleaved, -1 to 1)
 file := try sound.wav.encode(a, clip&, .pcm16);                        // or .float32
@@ -716,6 +716,18 @@ Ogg Vorbis comes out as libvorbis gives it (to float rounding on the
 tests), about 800 times faster than real time for stereo at 44.1 kHz
 (`-O fast`). Floor 0, which encoders stopped writing in 2001, follows
 the specification but no file tests it.
+
+MP3 (and MP2, and Layer I) is a port of [minimp3](https://github.com/lieff/minimp3)
+(CC0, `sound/LICENSE-minimp3`) and gives its samples bit for bit: on the
+test files and on the ISO conformance streams (Layers I, II and III,
+free format, block switching, intensity stereo); 10,000 broken files
+give samples or an error, never a crash. ID3 and APE tags are
+skipped; the encoder delay and padding in a LAME/Xing tag are cut, so a
+file is as long as what was encoded (as ffmpeg gives it). A stream that
+goes from stereo to mono keeps its first frame's channels (where minimp3
+stops). A 3-minute
+192 kbps song decodes in about 170 ms (`-O fast`), as fast as minimp3's
+C without its SIMD code.
 
 ### Text
 
@@ -847,7 +859,7 @@ headless Chrome and keeps a picture of it.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
-- `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`).
+- `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`).
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
@@ -862,7 +874,10 @@ headless Chrome and keeps a picture of it.
 - `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
   against the samples Python's `wave` module reads (the `.f32` files), Ogg
   Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)
-  against libvorbis's output (the `.s16` files), and a WAV round trip.
+  against libvorbis's output, MP3s from LAME (MPEG-1, 2, 2.5; joint, plain,
+  mono, VBR, no tag) and MP2s against ffmpeg's (the `.s16` files;
+  `tests/make_mpeg_audio.py` makes them), an MP3 between ID3 tags, and a
+  WAV round trip.
 - `tests/text_test.nox`: the Go fonts and Inter's Latin letters (`tests/fonts/`, their
   licences beside them) against what fontTools reads (`tests/make_text_refs.py`):
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,
