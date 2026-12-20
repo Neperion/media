@@ -22,7 +22,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 |---|---|---|
 | `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
-| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name | works |
+| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS) and bidi order | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
 `media.text`; a program that wants only one of them imports its file
@@ -789,9 +789,31 @@ for f: in fonts.list.elems { /* f.path, f.index (in a .ttc), f.kind */ }
 want := text.font_for(0x4E2D);                 // .cjk: which kind of font a character wants
 ```
 
+Shaping turns text into the glyphs a font draws it with, by the font's
+own rules (OpenType GSUB and GPOS): ligatures, Arabic letters joined,
+marks placed on their letters, kerning, emoji sequences (families, flags,
+skin tones, keycaps). Mixed directions go through Unicode's bidirectional
+algorithm first, as runs in the order they are drawn:
+
+```nox
+runs: List(text.BidiRun) = .{ };
+try text.bidi_runs(a, line, null, runs mut&);       // null: the direction from the first strong letter
+for run: in runs.elems {
+    part := line[usize.from(run*.start)..usize.from(run*.end)];
+    glyphs mut&.clear();
+    try text.shape(a, font&, part, .{ .rtl = run*.level & 1 == 1 }, glyphs mut&);
+    // each: .glyph, .cluster (its first character's byte), .advance, .x, .y in font units
+}
+```
+
+`tests/shape_test.nox` checks the glyphs, clusters, advances and offsets
+against HarfBuzz's for Arabic (Persian and Urdu too), Hebrew with points,
+Latin, Greek and Cyrillic with marks, and emoji sequences, and the order
+of 500 mixed lines against python-bidi's. Not yet: Indic reordering
+(Devanagari's vowel signs before their letter, reph), cursive attachment,
+explicit embeddings and isolates (taken as neutrals), variable fonts.
+
 Drawing is exact-area anti-aliasing (font-rs's method), with no hinting.
-Layout is one glyph per character: no shaping yet (ligatures, Arabic,
-Indic scripts).
 
 ## In a page
 
@@ -886,6 +908,9 @@ headless Chrome and keeps a picture of it.
   glyphs with small fonts `tests/make_color_fonts.py` wrote (two emoji of
   Noto Color Emoji among them), the colour atlas, `font_for`, and the
   system's fallback fonts (a big collection when WenQuanYi Zen Hei is there).
+- `tests/shape_test.nox`: shaping against HarfBuzz with cut-down Noto fonts
+  (`tests/shapes/`, written with the references by `tests/make_shape_refs.py`;
+  OFL in `LICENSE-Noto.txt`), and bidi order against python-bidi.
 - `tests/pads_test.nox`: gamepad state and evdev's codes, from made-up input;
   joysticks as SDL numbers them (an Xbox 360 pad, a wheel), SDL's guess
   for unmapped pads, a joystick turned into a gamepad.
@@ -929,7 +954,8 @@ headless Chrome and keeps a picture of it.
 ## Testing without a screen
 
 Tests: `nox run tests/image_test.nox`, `nox run tests/sound_test.nox`,
-`nox run tests/text_test.nox`, `nox run tests/pads_test.nox` (from the
+`nox run tests/text_test.nox`, `nox run tests/shape_test.nox`,
+`nox run tests/pads_test.nox` (from the
 repository's root).
 
 Linux: `Xvfb :7 &`, `DISPLAY=:7 nox run examples/hello.nox -- 100`, input

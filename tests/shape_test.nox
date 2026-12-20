@@ -1,0 +1,121 @@
+// media.text's shaping and bidi against HarfBuzz's and python-bidi's
+// (tests/make_shape_refs.py wrote tests/shapes/):
+//
+//     nox run tests/shape_test.nox          (from the repository's root)
+//
+// Each line of tests/shapes/NAME.txt shaped with tests/shapes/NAME.ttf
+// must give HarfBuzz's glyphs, clusters, advances and offsets exactly:
+// Arabic (Naskh: joined forms, lam-alef, marks on letters and ligatures,
+// Persian and Urdu letters, a non-joiner), Hebrew with points, Latin,
+// Greek and Cyrillic with composed and decomposed marks, emoji sequences
+// (families, flags, skin tones, keycaps). Each line of bidi.ref must be
+// drawn in python-bidi's order.
+std := import("std.nox");
+using std.prelude;
+text := import("../text.nox");
+
+static failed: u32 = 0;
+static checks: u32 = 0;
+
+check := proc(ok: bool, what: Format) {
+    checks += 1;
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+// The next line of `bytes` from `at` (its end moves `at` on).
+next_line := proc(bytes: *[]u8, at: *mut usize) -> ?*[]u8 {
+    if at* >= bytes.len { return null }
+    start := at*;
+    while at* < bytes.len and bytes[at*]* != '\n' { at* += 1 }
+    line := bytes[start..at*];
+    at* += 1;
+    return line;
+};
+
+shape_set := proc(a: Allocator, s: std.Stream, name: *str) -> Result(Error) {
+    font_path := try f"tests/shapes/{name*}.ttf".allocate(a);
+    defer a.free(font_path);
+    texts_path := try f"tests/shapes/{name*}.txt".allocate(a);
+    defer a.free(texts_path);
+    refs_path := try f"tests/shapes/{name*}.ref".allocate(a);
+    defer a.free(refs_path);
+    bytes := try std.fs.read_file(s, a, font_path);
+    defer a.free(bytes);
+    font := text.Font.parse(bytes).ok orelse panic("a test font doesn't read");
+    texts := try std.fs.read_file(s, a, texts_path);
+    defer a.free(texts);
+    refs := try std.fs.read_file(s, a, refs_path);
+    defer a.free(refs);
+    glyphs: List(text.Shaped) = .{ };
+    defer glyphs mut&.drop(a);
+    got: String = .{ };
+    defer got mut&.drop(a);
+    t: usize = 0;
+    r: usize = 0;
+    while next_line(texts, t mut&)? => line: {
+        want := next_line(refs, r mut&)? orelse break;
+        glyphs mut&.clear();
+        rtl := text.is_rtl_script(text.script_of(line));
+        if text.shape(a, font&, line, .{ .rtl = rtl }, glyphs mut&) == .err { panic("shaping failed") }
+        got mut&.clear();
+        try got mut&.append(a, "|"&);
+        for g: in glyphs.elems {
+            try got mut&.print(a, f" {g*.glyph}@{g*.cluster}+{i32.from(g*.advance)}");
+            if g*.x != 0.0 or g*.y != 0.0 { try got mut&.print(a, f"<{i32.from(g*.x)},{i32.from(g*.y)}>") }
+        }
+        check(got.text.bytes_unchecked().eq(want), f"{name*}: {line#s}\n  got  {got.text}\n  want {want#s}");
+    }
+    return .ok;
+};
+
+// A line as drawn: its runs in order, those right to left backwards.
+display := proc(a: Allocator, line: *[]u8, runs: *[]text.BidiRun, out: *mut List(u8)) -> Result(Error) {
+    out.clear();
+    for run: in runs {
+        part := line[usize.from(run*.start)..usize.from(run*.end)];
+        if run*.level & 1 == 0 {
+            try out.extend(a, part);
+            continue;
+        }
+        end := part.len;
+        while end > 0 {
+            start := end - 1;
+            while start > 0 and part[start]* & 0xc0 == 0x80 { start -= 1 }
+            try out.extend(a, part[start..end]);
+            end = start;
+        }
+    }
+    return .ok;
+};
+
+main := proc() -> Result(Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    for name: in ["arabic"&, "hebrew"&, "latin"&, "emoji"&] { try shape_set(a, s, name) }
+
+    refs := try std.fs.read_file(s, a, "tests/shapes/bidi.ref"&);
+    defer a.free(refs);
+    runs: List(text.BidiRun) = .{ };
+    defer runs mut&.drop(a);
+    drawn: List(u8) = .{ };
+    defer drawn mut&.drop(a);
+    r: usize = 0;
+    while next_line(refs, r mut&)? => line: {
+        want := next_line(refs, r mut&)? orelse break;
+        runs mut&.clear();
+        if text.bidi_runs(a, line, null, runs mut&) == .err { panic("bidi failed") }
+        try display(a, line, runs.elems, drawn mut&);
+        check(drawn.elems.eq(want), f"bidi: {line#s}\n  got  {drawn.elems#s}\n  want {want#s}");
+    }
+    check(text.starts_rtl("123 שלום"&) and !text.starts_rtl("(abc) שלום"&), "a paragraph's direction");
+
+    if failed > 0 {
+        println(f"{failed} of {checks} checks failed");
+        return .{ .os = .input_output };
+    }
+    println(f"all {checks} checks passed");
+    return .ok;
+};

@@ -24,6 +24,8 @@ export {
     u16_at,
     i16_at,
     u32_at,
+    coverage_index,
+    class_of,
 }
 
 Font := struct {
