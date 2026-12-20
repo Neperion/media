@@ -56,6 +56,7 @@ jobs:
           nox run tests/keymap_test.nox
           nox run tests/system_test.nox
           nox run tests/shell_test.nox
+          if command -v dbus-run-session >/dev/null; then dbus-run-session -- nox run tests/dbus_fd_test.nox; else nox run tests/dbus_fd_test.nox; fi
           nox run tests/camera_test.nox
           nox run tests/wake_test.nox
           nox run tests/kms_test.nox
