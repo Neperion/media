@@ -1,0 +1,439 @@
+// The window on Linux and the BSDs: Wayland (wayland.nox) where a Wayland
+// compositor is there, else X11 (x11.nox), chosen when the window opens.
+// MEDIA_VIDEO=x11 or MEDIA_VIDEO=wayland chooses one (as SDL's
+// SDL_VIDEO_DRIVER does).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+x11 := import("x11.nox");
+wayland := import("wayland.nox");
+
+export {
+    Window,
+}
+
+Event := types.Event;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+
+Backend := union {
+    x11: x11.Window,
+    wayland: wayland.Window,
+};
+
+Window := struct {
+    b: Backend,
+    captured: bool = false,         // the pointer is held (`capture`)
+};
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    choice: *[]u8 = std.os.getenv("MEDIA_VIDEO"&)? orelse ""&;
+    if !choice.eq("x11"&) and (choice.eq("wayland"&) or wayland.available()) {
+        switch wayland.Window.open(options) {
+            .ok => w: do { return Self{ .b = .{ .wayland = w } } }
+            .err => e: do { if choice.eq("wayland"&) { return e } }
+        }
+    }
+    w := try x11.Window.open(options);
+    return Self{ .b = .{ .x11 = w } };
+};
+
+// Whether it is a Wayland window (else X11).
+Window.on_wayland := proc(this: *Self) -> bool {
+    return this*.b == .wayland;
+};
+
+Window.sync := proc(this: *mut Self) {
+    switch this*.b {
+        .x11 => w: do { this*.captured = w.captured }
+        .wayland => w: do { this*.captured = w.s*.captured }
+    }
+};
+
+// Adds gamepad mappings: lines of SDL_GameControllerDB's file (all of it,
+// or some lines); Linux's are taken, and joysticks they name become
+// gamepads. Returns how many lines were taken.
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    switch this*.b {
+        .x11 mut& => w: do { return w.add_mappings(text) }
+        .wayland mut& => w: do { return w.add_mappings(text) }
+    }
+};
+
+// A wheel's own pull back to the middle (`strength` 0: off), and how
+// strong all its forces are (`gain`, 1: as set).
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.autocenter(joystick, strength, gain) }
+        .wayland mut& => w: do { return w.autocenter(joystick, strength, gain) }
+    }
+};
+
+// Hides the pointer and keeps it in the window, reporting only how far
+// it moves (`.motion`'s `dx`, `dy`): for looking around in a game.
+Window.capture := proc(this: *mut Self, on: bool) {
+    switch this*.b {
+        .x11 mut& => w: do { w.capture(on) }
+        .wayland mut& => w: do { w.capture(on) }
+    }
+    this.sync();
+};
+
+// Shows the desktop's open (or save) dialog; a `.chosen` event says when
+// it closed, and `files()` has what was chosen. Through the desktop portal
+// the program keeps running meanwhile; with no portal, zenity or kdialog
+// shows it and the program waits.
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.choose_file(dialog) }
+        .wayland mut& => w: do { return w.choose_file(dialog) }
+    }
+};
+
+// The clipboard's text (allocated with `a`; U+FFFD for bytes another
+// program gave that aren't UTF-8), null if it holds none. Another
+// program's comes through the X server: this waits for it, a second at
+// most.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.clipboard(a) }
+        .wayland mut& => w: do { return w.clipboard(a) }
+    }
+};
+
+Window.close := proc(this: *mut Self) {
+    switch this*.b {
+        .x11 mut& => w: do { w.close(); }
+        .wayland mut& => w: do { w.close() }
+    }
+};
+
+// The text the input method is composing (see `TextInput.inline`).
+Window.composition := proc(this: *Self) -> types.Composition {
+    switch this*.b {
+        .x11 => w: do { return w&.composition() }
+        .wayland => w: do { return w&.composition() }
+    }
+};
+
+// What was dropped last.
+Window.files := proc(this: *mut Self) -> types.Files {
+    switch this*.b {
+        .x11 mut& => w: do { return w.files() }
+        .wayland mut& => w: do { return w.files() }
+    }
+};
+
+// Asks for the user's attention (the task bar entry is marked until the
+// window has the focus), when it doesn't have it.
+Window.flash := proc(this: *mut Self) {
+    switch this*.b {
+        .x11 mut& => w: do { w.flash(); }
+        .wayland mut& => w: do { w.flash() }
+    }
+};
+
+// A force on a joystick (a wheel's pull, a spring, a damper...): force
+// feedback, through the kernel's driver; false when it can't
+// (`joystick.can.force`).
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.force(joystick, force) }
+        .wayland mut& => w: do { return w.force(joystick, force) }
+    }
+};
+
+// Fills the whole screen (or stops).
+Window.fullscreen := proc(this: *Self, on: bool) {
+    switch this*.b {
+        .x11 => w: do { w&.fullscreen(on) }
+        .wayland => w: do { w&.fullscreen(on) }
+    }
+};
+
+// The gamepads plugged in, as the events so far said.
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    switch this*.b {
+        .x11 => w: do { return w&.gamepads() }
+        .wayland => w: do { return w&.gamepads() }
+    }
+};
+
+// What a GPU library needs to draw in the window.
+Window.handle := proc(this: *Self) -> WindowHandle {
+    switch this*.b {
+        .x11 => w: do { return w&.handle() }
+        .wayland => w: do { return w&.handle() }
+    }
+};
+
+// The joysticks plugged in (every controller media reads raw), as the
+// events so far said.
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    switch this*.b {
+        .x11 => w: do { return w&.joysticks() }
+        .wayland => w: do { return w&.joysticks() }
+    }
+};
+
+// Keeps the screen saver and the screen's power saving off while true:
+// MIT-SCREEN-SAVER's Suspend (the server's own; desktops that also
+// listen on D-Bus for this aren't told yet).
+Window.keep_awake := proc(this: *mut Self, on: bool) {
+    switch this*.b {
+        .x11 mut& => w: do { w.keep_awake(on); }
+        .wayland mut& => w: do { w.keep_awake(on) }
+    }
+};
+
+Window.maximize := proc(this: *mut Self) {
+    switch this*.b {
+        .x11 mut& => w: do { w.maximize(); }
+        .wayland mut& => w: do { w.maximize() }
+    }
+};
+
+// Minimizes (ICCCM's WM_CHANGE_STATE to IconicState).
+Window.minimize := proc(this: *mut Self) {
+    switch this*.b {
+        .x11 mut& => w: do { w.minimize(); }
+        .wayland mut& => w: do { w.minimize() }
+    }
+};
+
+// Moves the window so that its drawable area's top left is at `x`, `y`.
+Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.move_to(x, y); }
+        .wayland mut& => w: do { w.move_to(x, y) }
+    }
+};
+
+// Opens `url` (https://, mailto:, file:...) with the program the desktop
+// opens it with: the browser for a web page. Through the desktop portal,
+// else xdg-open.
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.open_link(url) }
+        .wayland mut& => w: do { return w.open_link(url) }
+    }
+};
+
+// A pad's colour light (`pad.can.light`: DualSense, DualShock 4).
+Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.pad_light(pad, r, g, b) }
+        .wayland mut& => w: do { return w.pad_light(pad, r, g, b) }
+    }
+};
+
+// The player number a pad shows on its lights (0: none; `pad.can.player_lights`).
+Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.pad_player(pad, n) }
+        .wayland mut& => w: do { return w.pad_player(pad, n) }
+    }
+};
+
+// Takes the events that came since the last call, as many as `events`
+// holds (the rest wait for the next call), and returns them.
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    got: *mut []Event = events[0..0];
+    switch this*.b {
+        .x11 mut& => w: do { got = w.poll(events) }
+        .wayland mut& => w: do { got = w.poll(events) }
+    }
+    this.sync();
+    return got;
+};
+
+// Where the drawable area's top left is on the screen, in pixels.
+Window.position := proc(this: *Self) -> [2]i32 {
+    switch this*.b {
+        .x11 => w: do { return w&.position() }
+        .wayland => w: do { return w&.position() }
+    }
+};
+
+// Shows a picture made on the processor: `pixels` holds `width` x
+// `height` colours, rows from the top, each 0xRRGGBB (the top byte is
+// ignored). It goes at the window's top left corner.
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.present(pixels, width, height); }
+        .wayland mut& => w: do { w.present(pixels, width, height) }
+    }
+};
+
+// The bytes of the `i`th file dropped (or chosen), allocated with `a`.
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.read_file(i, a) }
+        .wayland mut& => w: do { return w.read_file(i, a) }
+    }
+};
+
+// Makes the drawable area `width` x `height` (normal pixels for a
+// `scaled` window; a `.resized` follows).
+Window.resize := proc(this: *mut Self, width: u32, height: u32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.resize(width, height); }
+        .wayland mut& => w: do { w.resize(width, height) }
+    }
+};
+
+// Back from minimized or maximized.
+Window.restore := proc(this: *mut Self) {
+    switch this*.b {
+        .x11 mut& => w: do { w.restore(); }
+        .wayland mut& => w: do { w.restore() }
+    }
+};
+
+// Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small
+// one, from 0 to 1, for `duration` seconds. False when it can't.
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.rumble(pad, low, high, duration) }
+        .wayland mut& => w: do { return w.rumble(pad, low, high, duration) }
+    }
+};
+
+// A Nintendo pad's rumble, per side (`side`: 0 left, 1 right, 2 both): a
+// low band and a high band, `bands` = [low Hz, low strength, high Hz,
+// high strength] (41 to 626 Hz, 82 to 1253 Hz, strengths 0 to 1), for
+// `duration` seconds. False when the pad can't (`pad.can.hd_rumble`).
+Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.rumble_hd(pad, side, bands, duration) }
+        .wayland mut& => w: do { return w.rumble_hd(pad, side, bands, duration) }
+    }
+};
+
+// How many of the window's pixels a normal (96 dpi) pixel takes: Xft.dpi
+// / 96, the setting desktops scale by, else 1. A `.scale` event says when
+// it changes.
+Window.scale := proc(this: *Self) -> f32 {
+    switch this*.b {
+        .x11 => w: do { return w&.scale() }
+        .wayland => w: do { return w&.scale() }
+    }
+};
+
+// The screens, in `out` (as many as fit): RandR 1.5's monitors, their
+// refresh rate from their first output's mode, the usable part from
+// _NET_WORKAREA. One screen, the X screen, without RandR.
+Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []types.Screen {
+    switch this*.b {
+        .x11 mut& => w: do { return w.screens(out) }
+        .wayland mut& => w: do { return w.screens(out) }
+    }
+};
+
+// Without a title bar and frame (true), or with them again (Motif's
+// hints, which window managers still read).
+Window.set_borderless := proc(this: *mut Self, on: bool) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_borderless(on); }
+        .wayland mut& => w: do { w.set_borderless(on) }
+    }
+};
+
+// Puts `text` on the clipboard: the window keeps a copy and gives it to
+// the programs that paste, while the clipboard is its.
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.set_clipboard(text) }
+        .wayland mut& => w: do { return w.set_clipboard(text) }
+    }
+};
+
+// How the pointer looks over the window (while it isn't captured).
+Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_cursor(shape); }
+        .wayland mut& => w: do { w.set_cursor(shape) }
+    }
+};
+
+// The window's icon (title bar, task bar, window switcher): `pixels`
+// holds `width` x `height` colours, rows from the top, each 0xAARRGGBB
+// (not premultiplied): _NET_WM_ICON.
+Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_icon(pixels, width, height); }
+        .wayland mut& => w: do { w.set_icon(pixels, width, height) }
+    }
+};
+
+// Above other windows (true), or among them again.
+Window.set_on_top := proc(this: *mut Self, on: bool) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_on_top(on); }
+        .wayland mut& => w: do { w.set_on_top(on) }
+    }
+};
+
+// The smallest and largest the user may make the drawable area (0: no
+// limit; normal pixels for a `scaled` window).
+Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.set_size_limits(min, max); }
+        .wayland mut& => w: do { w.set_size_limits(min, max) }
+    }
+};
+
+Window.set_title := proc(this: *Self, title: *str) {
+    switch this*.b {
+        .x11 => w: do { w&.set_title(title) }
+        .wayland => w: do { w&.set_title(title) }
+    }
+};
+
+// The size of the drawable area, in pixels.
+Window.size := proc(this: *Self) -> [2]u32 {
+    switch this*.b {
+        .x11 => w: do { return w&.size() }
+        .wayland => w: do { return w&.size() }
+    }
+};
+
+// A text field has the keyboard (`input`), or none has (null). Input
+// methods are spoken to through IBus (ibus.nox; Fcitx 5 too, through its
+// IBus front end), found when the window first has the focus with text
+// input on. Without one, text comes from the keys and the layout.
+Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
+    switch this*.b {
+        .x11 mut& => w: do { w.text_input(input); }
+        .wayland mut& => w: do { w.text_input(input) }
+    }
+};
+
+// How a DualSense trigger feels (`which`: 0 left, 1 right; `pad.can.trigger_effects`).
+Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.trigger_effect(pad, which, effect) }
+        .wayland mut& => w: do { return w.trigger_effect(pad, which, effect) }
+    }
+};
+
+// Like `poll`, but waits until at least one event comes.
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    got: *mut []Event = events[0..0];
+    switch this*.b {
+        .x11 mut& => w: do { got = w.wait(events) }
+        .wayland mut& => w: do { got = w.wait(events) }
+    }
+    this.sync();
+    return got;
+};
+
+// Moves the pointer to `x`, `y` in the window, in pixels (a `.motion`
+// follows). False when it can't.
+Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.warp(x, y) }
+        .wayland mut& => w: do { return w.warp(x, y) }
+    }
+};

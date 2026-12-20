@@ -1,18 +1,18 @@
 # media
 
 A window, its keyboard, mouse and gamepads, and sound, for Nox programs: on Linux
-(X11), Windows and macOS, and in a page. Written in Nox down to each
+(Wayland and X11), Windows and macOS, and in a page. Written in Nox down to each
 system's own interfaces, with no SDL or other C library in between.
 
 | Where | Window, input | Sound | State |
 |---|---|---|---|
-| Linux, BSD (X11, and Wayland through XWayland) | xcb; gamepads and joysticks through evdev (Linux) | ALSA (to PipeWire or PulseAudio) | works |
+| Linux, Wayland | wayland-client (xdg-shell and the usual extensions), keymaps read by media itself; gamepads and joysticks through evdev | ALSA (to PipeWire or PulseAudio) | works (tried on Weston) |
+| Linux, BSD (X11) | xcb; gamepads and joysticks through evdev (Linux) | ALSA (to PipeWire or PulseAudio) | works |
 | Page (`--target wasm32-freestanding`) | a canvas, DOM events (`js/media.js`), the Gamepad API | AudioWorklet (`js/media-sound.js`) | works |
 | Windows | Win32 (raw input for captured mice), XInput, HID | WASAPI | works (cross-built with MinGW, tried on Windows) |
 | macOS | AppKit (Objective-C runtime) | Core Audio | later |
-| Linux, Wayland | wayland-client + xdg-shell | | later |
 
-The system libraries it calls (libxcb, libasound) are declared in Nox
+The system libraries it calls (libwayland-client, libxcb, libasound) are declared in Nox
 (`extern "xcb"`), so building reads no C headers and needs no `--cflag`
 or `-l` (the linker still wants the libraries' plain names, see below).
 
@@ -44,9 +44,10 @@ git clone https://github.com/Neperion/ui         # only for the testers
 ```
 
 media needs only Nox's standard library. On Linux the linker needs the
-plain library names of libxcb and libasound (Debian and Ubuntu:
-`sudo apt install libxcb1-dev libasound2-dev`; Fedora: `libxcb-devel
-alsa-lib-devel`); no headers are read. The testers draw with
+plain library names of libwayland-client, libxcb and libasound (Debian
+and Ubuntu: `sudo apt install libwayland-dev libxcb1-dev libasound2-dev`;
+Fedora: `libwayland-devel libxcb-devel alsa-lib-devel`); no headers are
+read. The testers draw with
 [ui](https://github.com/Neperion/ui).
 
 ## Use
@@ -158,6 +159,43 @@ for e: in win mut&.poll(events mut&[..]) {
 - `win mut&.present(pixels, width, height)` shows a picture made on the
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
   a GPU.
+
+### Wayland
+
+On Linux the window is a Wayland one where a Wayland compositor is there
+(`WAYLAND_DISPLAY`: GNOME, KDE, sway, Hyprland...), else an X11 one;
+`MEDIA_VIDEO=x11` or `MEDIA_VIDEO=wayland` chooses (as SDL's
+`SDL_VIDEO_DRIVER`), and `win&.on_wayland()` says which it is. Programs
+don't change: the same calls and events, with these differences.
+
+- The frame: the compositor's where it draws one (xdg-decoration: KDE,
+  sway...), else media draws its own (GNOME, Weston): a title bar with the
+  title, close / maximize / minimize, a double click maximizes, a right
+  click opens the desktop's window menu, and a soft shadow round the
+  window where the pointer resizes it (`platform/decor.nox`; the title in
+  the system's sans serif, DejaVu, Noto, Liberation... where found).
+- Wayland doesn't let programs place their windows or know where they
+  are: `.position` and `move_to` do nothing, `position()` is `[0, 0]`, no
+  `.moved`; nor keep them above others (`set_on_top`). `screens()` has
+  each output's place, size, scale and refresh (xdg-output's logical
+  ones where offered), and no usable area apart from the whole.
+- The scale: fractional-scale-v1 with a viewport where the compositor
+  offers them (125%, 150%...), else the whole scale of the outputs the
+  window is on.
+- Keys: the compositor sends its keymap (the user's layouts); media reads
+  it itself (`platform/xkb.nox`, no libxkbcommon): levels, Shift, Caps
+  Lock, AltGr, NumLock, second layouts. Dead keys and Compose sequences
+  are left to the input method.
+- Input methods: text-input-v3 (GNOME, KDE, sway with IBus or Fcitx);
+  `text_input`, `.composition` as elsewhere.
+- Pointer shapes: cursor-shape-v1 where offered, else the cursor theme
+  drawn by media as on X11. `capture`: pointer constraints and relative
+  motion. `warp`: pointer-warp-v1, false where the compositor lacks it.
+- Clipboard and drops: the data device (text, and `text/uri-list` for
+  files); `flash()`: xdg-activation; `keep_awake`: idle-inhibit;
+  `set_icon`: xdg-toplevel-icon where offered.
+- `present` waits for the compositor's frame callback (what a GPU's
+  swap interval of 1 does), a twentieth of a second at most.
 
 ### Files: drops, dialogs, links
 
@@ -583,6 +621,8 @@ headless Chrome and keeps a picture of it.
 - `media.nox`: what programs import; picks the backend for the target.
 - `platform/types.nox`: `Key`, `Button`, `Mods`, `Event`, options, `WindowHandle`, `MediaError`.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
+- `platform/linux.nox`: Wayland or X11, chosen when the window opens.
+- `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `tools/wayland_protocols.nox`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `tools/keysym_names.nox` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
 - `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`).
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links): Windows.
@@ -631,6 +671,13 @@ headless Chrome and keeps a picture of it.
   pair (keys taken or not, chosen text, composition, keys handed back).
 - `tests/files_test.nox`: dropped file lists: `text/uri-list` with escapes,
   hosts and other links, text that isn't UTF-8, plain paths.
+- `tests/keymap_test.nox`: XKB keymaps as libxkbcommon writes them
+  (`tests/keymaps/`: us, de, fr, us+ru): the characters keys type with
+  Shift, Caps Lock, AltGr, NumLock and a second layout.
+- `tests/wayland_test.nox`: the frame media draws (what the pointer is
+  over on it, its pixels at scale 1 and 2), and a window on a running
+  compositor (a headless Weston in CI): size, frame, title, clipboard,
+  resizing, borderless.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
 
@@ -649,6 +696,12 @@ default device to a file:
 ```
 pcm.!default { type file slave.pcm "null" file "/tmp/out.raw" format "raw" }
 ```
+
+Wayland: Weston in the X server, `XDG_RUNTIME_DIR=/tmp/wl weston
+--backend=x11 --renderer=pixman --socket=wayland-7 &`, then programs
+with `WAYLAND_DISPLAY=wayland-7` (input through `xdotool` into Weston's
+window, the clipboard against `wl-copy` / `wl-paste`, drops from
+`weston-dnd`); or headless, `weston --backend=headless`.
 
 Input methods on Linux with a real IBus: `eval $(dbus-launch --sh-syntax)`,
 `DISPLAY=:7 ibus-daemon -d -x -r`, then an engine (`ibus engine hangul`,

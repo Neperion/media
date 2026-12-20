@@ -33,7 +33,7 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libasound2-dev gcc-mingw-w64-x86-64 clang lld
+          sudo apt-get install -y libxcb1-dev libasound2-dev libwayland-dev weston gcc-mingw-w64-x86-64 clang lld
           # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
           v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
           sudo apt-get install -y libclang-rt-$v-dev-wasm32
@@ -51,6 +51,16 @@ jobs:
           nox run tests/pulse_test.nox
           nox run tests/files_test.nox
           nox run tests/mapping_test.nox -- mappings/gamecontrollerdb.txt
+          nox run tests/keymap_test.nox
+      - name: Wayland (a headless Weston)
+        working-directory: media
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless --socket=wayland-1 --idle-time=0 &
+          for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.1; done
+          WAYLAND_DISPLAY=wayland-1 nox run tests/wayland_test.nox
+          kill %1
       - name: Point ui at this media
         # ui's build.nox fetches media at a pinned commit: the testers use ui
         # with the media under test instead (one copy of it)

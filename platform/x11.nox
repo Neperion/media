@@ -1950,55 +1950,9 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
     if this*.portal mut&.open(this.parent_name(name mut&), dialog) {
         return .ok;
     }
-    a := std.heap.allocator;
-    args := std.List(*[]u8){ };
-    defer args mut&.drop(a);
-    owned := std.List(*mut str){ };
-    defer {
-        for s: in owned.elems { a.free(s*) }
-        owned mut&.drop(a);
-    }
-    portal.zenity_args(a, dialog, args mut&, owned mut&);
-    if !this.run_dialog(args.elems) {
-        // KDE's: kdialog --getopenfilename . "*.png *.jpg|Images"
-        args mut&.clear();
-        _ = args mut&.append(a, "kdialog"&);
-        _ = args mut&.append(a, ("--getexistingdirectory"& if dialog.folder else "--getsavefilename"& if dialog.save else "--getopenfilename"&));
-        _ = args mut&.append(a, (dialog.name if dialog.save and dialog.name.len > 0 else "."&));
-        if dialog.multiple and !dialog.save and !dialog.folder {
-            _ = args mut&.append(a, "--multiple"&);
-            _ = args mut&.append(a, "--separate-output"&);
-        }
-        if !this.run_dialog(args.elems) {
-            return .{ .file = "no file dialog here: no desktop portal, zenity or kdialog"& };
-        }
-    }
-    return .ok;
-};
-
-// Runs a dialog program; its output's lines are the paths. False when it
-// couldn't run.
-Window.run_dialog := proc(this: *mut Self, args: *[]*[]u8) -> bool {
-    a := std.heap.allocator;
-    s := std.Stream.blocking();
-    found := std.process.find_program(s, a, args[0]*).ok orelse return false;
-    if found? => path: { a.free(path) } else { return false }
-    result := std.process.run(s, a, args, .{ }).ok orelse return false;
-    defer result mut&.drop(a);
-    this*.file_list mut&.clear();
-    got := false;
-    if result.term == .exited and result.term.exited == 0 {
-        at: usize = 0;
-        out := result.stdout;
-        while at < out.len {
-            end := at;
-            while end < out.len and out[end]* != '\n' { end += 1 }
-            if end > at and this*.file_list mut&.add_path(a, out[at..end]) { got = true }
-            at = end + 1;
-        }
-    }
+    got := portal.run_fallback_dialog(dialog, this*.file_list mut&)? orelse return .{ .file = "no file dialog here: no desktop portal, zenity or kdialog"& };
     this.later(.{ .chosen = got });
-    return true;
+    return .ok;
 };
 
 // Opens `url` (https://, mailto:, file:...) with the program the desktop
@@ -2007,13 +1961,6 @@ Window.run_dialog := proc(this: *mut Self, args: *[]*[]u8) -> bool {
 Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
     name: [16]u8 = undefined;
     if this*.portal mut&.open_uri(this.parent_name(name mut&), url) { return .ok }
-    a := std.heap.allocator;
-    // (in the background: xdg-open may wait for the browser to close)
-    args := ["sh"&, "-c"&, "xdg-open \"$1\" >/dev/null 2>&1 &"&, "sh"&, url];
-    result := std.process.run(std.Stream.blocking(), a, args&[..], .{ }).ok orelse return .{ .window = "can't run xdg-open"& };
-    ok := result.term == .exited and result.term.exited == 0;
-    copy := result;
-    copy mut&.drop(a);
-    if !ok { return .{ .window = "can't open the link"& } }
+    if !portal.xdg_open(url) { return .{ .window = "can't open the link"& } }
     return .ok;
 };

@@ -1,0 +1,95 @@
+// Wayland's keymaps (platform/xkb.nox): XKB keymaps as libxkbcommon
+// writes them (tests/keymaps/, from `xkbcli compile-keymap --layout ...`),
+// read, and the characters keys type with modifiers, Caps Lock, AltGr,
+// NumLock and a second layout.
+//
+//     nox run tests/keymap_test.nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+xkb := import("../platform/xkb.nox");
+
+static failed: usize = 0;
+static map: xkb.Keymap = undefined;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+SHIFT: u32 = 1;
+LOCK: u32 = 2;
+MOD2: u32 = 16;         // NumLock, in these keymaps
+MOD5: u32 = 128;        // AltGr (LevelThree)
+
+types := proc(code: u32, mods: u32, group: u32, want: u32, what: *str) {
+    got := map&.char(code, mods, group);
+    check(got == want, f"{what}: {got#x} not {want#x}");
+};
+
+test_us := proc() {
+    check(map mut&.read(builtin.read_file("keymaps/us.xkb")&), "us read");
+    types(38, 0, 0, 'a', "a"&);
+    types(38, SHIFT, 0, 'A', "Shift+a"&);
+    types(38, LOCK, 0, 'A', "Caps Lock+a"&);
+    types(38, SHIFT | LOCK, 0, 'a', "Shift+Caps Lock+a"&);
+    types(10, 0, 0, '1', "1"&);
+    types(10, SHIFT, 0, '!', "Shift+1"&);
+    types(10, LOCK, 0, '1', "Caps Lock leaves digits"&);
+    types(65, 0, 0, ' ', "space"&);
+    types(87, 0, 0, 0, "keypad 1 without NumLock: End"&);
+    types(87, MOD2, 0, '1', "keypad 1 with NumLock"&);
+    types(9, 0, 0, 0, "Escape types nothing"&);
+    types(300, 0, 0, 0, "a keycode past the end"&);
+};
+
+test_de := proc() {
+    check(map mut&.read(builtin.read_file("keymaps/de.xkb")&), "de read");
+    types(11, SHIFT, 0, '"', "Shift+2"&);
+    types(11, MOD5, 0, 0xb2, "AltGr+2: superscript two"&);
+    types(34, 0, 0, 0xfc, "ü"&);
+    types(34, SHIFT, 0, 0xdc, "Ü"&);
+    types(34, LOCK, 0, 0xdc, "Caps Lock+ü"&);
+    types(39, MOD5, 0, 0x17f, "AltGr+s: long s"&);
+    types(39, MOD5 | SHIFT, 0, 0x1e9e, "Shift+AltGr+s: capital sharp s"&);
+    types(29, 0, 0, 'z', "QWERTZ"&);
+    types(26, MOD5, 0, 0x20ac, "AltGr+e: euro"&);
+    types(21, 0, 0, 0, "a dead key types nothing by itself"&);
+    // AltGr as Wayland may send it: the virtual LevelThree's bit
+    level3: u32 = 1 << 10;      // virtual_modifiers NumLock,Alt,LevelThree,...: index 8 + 2
+    types(11, level3, 0, 0xb2, "LevelThree's own bit"&);
+};
+
+test_fr := proc() {
+    check(map mut&.read(builtin.read_file("keymaps/fr.xkb")&), "fr read");
+    types(10, 0, 0, '&', "AZERTY 1"&);
+    types(10, SHIFT, 0, '1', "Shift+AZERTY 1"&);
+    types(11, 0, 0, 0xe9, "é"&);
+    types(24, 0, 0, 'a', "AZERTY a"&);
+};
+
+test_two_layouts := proc() {
+    check(map mut&.read(builtin.read_file("keymaps/us-ru.xkb")&), "us,ru read");
+    types(38, 0, 0, 'a', "first layout"&);
+    types(38, 0, 1, 0x444, "second layout: ef"&);
+    types(38, SHIFT, 1, 0x424, "second layout: capital ef"&);
+    types(38, LOCK, 1, 0x424, "second layout, Caps Lock"&);
+    types(11, SHIFT, 1, '"', "second layout, Shift+2"&);
+    types(11, SHIFT, 0, '@', "first layout, Shift+2"&);
+};
+
+test_upper := proc() {
+    check(xkb.upper('q') == 'Q' and xkb.upper(0xe9) == 0xc9 and xkb.upper(0x101) == 0x100 and xkb.upper(0x3b1) == 0x391 and xkb.upper(0x451) == 0x401 and xkb.upper('1') == '1', "capitals");
+};
+
+main := proc() -> i32 {
+    test_us();
+    test_de();
+    test_fr();
+    test_two_layouts();
+    test_upper();
+    println(f"{failed} failed");
+    return 1 if failed > 0 else 0;
+};
