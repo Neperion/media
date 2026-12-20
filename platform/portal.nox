@@ -14,12 +14,13 @@ export {
     encode_open,
     read_response,
     zenity_args,
+    run_fallback_dialog,
+    xdg_open,
 }
 
 DESKTOP := "org.freedesktop.portal.Desktop"&;
 DESKTOP_PATH := "/org/freedesktop/portal/desktop"&;
 CHOOSER := "org.freedesktop.portal.FileChooser"&;
-REQUEST := "org.freedesktop.portal.Request"&;
 
 Portal := struct {
     bus: dbus.Bus = .{ },
@@ -275,4 +276,65 @@ zenity_args := proc(a: std.mem.Allocator, dialog: types.FileDialog, out: *mut st
             _ = out.append(a, s);
         }
     }
+};
+
+// With no portal: zenity's dialog, else kdialog's (the program waits while
+// it is open). What was chosen goes into `files`; null when neither runs.
+run_fallback_dialog := proc(dialog: types.FileDialog, files: *mut types.FileList) -> ?bool {
+    a := std.heap.allocator;
+    args := std.List(*[]u8){ };
+    defer args mut&.drop(a);
+    owned := std.List(*mut str){ };
+    defer {
+        for s: in owned.elems { a.free(s*) }
+        owned mut&.drop(a);
+    }
+    zenity_args(a, dialog, args mut&, owned mut&);
+    if run_dialog(args.elems, files)? => got: { return got }
+    // KDE's: kdialog --getopenfilename . "*.png *.jpg|Images"
+    args mut&.clear();
+    _ = args mut&.append(a, "kdialog"&);
+    _ = args mut&.append(a, ("--getexistingdirectory"& if dialog.folder else "--getsavefilename"& if dialog.save else "--getopenfilename"&));
+    _ = args mut&.append(a, (dialog.name if dialog.save and dialog.name.len > 0 else "."&));
+    if dialog.multiple and !dialog.save and !dialog.folder {
+        _ = args mut&.append(a, "--multiple"&);
+        _ = args mut&.append(a, "--separate-output"&);
+    }
+    return run_dialog(args.elems, files);
+};
+
+// Runs a dialog program; its output's lines are the paths. Null when it
+// couldn't run.
+run_dialog := proc(args: *[]*[]u8, files: *mut types.FileList) -> ?bool {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    found := std.process.find_program(s, a, args[0]*).ok orelse return null;
+    if found? => path: { a.free(path) } else { return null }
+    result := std.process.run(s, a, args, .{ }).ok orelse return null;
+    defer result mut&.drop(a);
+    files.clear();
+    got := false;
+    if result.term == .exited and result.term.exited == 0 {
+        at: usize = 0;
+        out := result.stdout;
+        while at < out.len {
+            end := at;
+            while end < out.len and out[end]* != '\n' { end += 1 }
+            if end > at and files.add_path(a, out[at..end]) { got = true }
+            at = end + 1;
+        }
+    }
+    return got;
+};
+
+// Opens a link with xdg-open (in the background: it may wait for the
+// browser to close). False when it couldn't.
+xdg_open := proc(url: *str) -> bool {
+    a := std.heap.allocator;
+    args := ["sh"&, "-c"&, "xdg-open \"$1\" >/dev/null 2>&1 &"&, "sh"&, url];
+    result := std.process.run(std.Stream.blocking(), a, args&[..], .{ }).ok orelse return false;
+    ok := result.term == .exited and result.term.exited == 0;
+    copy := result;
+    copy mut&.drop(a);
+    return ok;
 };

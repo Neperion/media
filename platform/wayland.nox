@@ -1,0 +1,2062 @@
+// The window on Wayland, through libwayland-client: the protocol's own C
+// library, on every Wayland desktop (GNOME, KDE, sway, Hyprland...).
+// Declared here by hand and linked by name (`extern "wayland-client"`);
+// the protocols' tables are wayland/protocol.nox (tools/wayland_protocols.nox
+// makes it from the XML files beside it). Keymaps are read by xkb.nox,
+// so libxkbcommon isn't needed either.
+//
+// Everything a compositor offers is used when there: xdg-shell, the
+// desktop's own decorations (xdg-decoration), fractional scales
+// (fractional-scale + viewporter), cursor shapes, text-input-v3 (input
+// methods), relative pointer + pointer constraints (capture), pointer
+// warp, idle inhibit, xdg-activation (attention), toplevel icons,
+// xdg-output (screens), data devices (clipboard, drag and drop).
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("types.nox");
+pads := import("pads.nox");
+evdev := import("evdev.nox");
+hid := import("hid.nox");
+clock := import("clock.nox");
+keymap := import("keymap.nox");
+xcursor := import("xcursor.nox");
+sndwatch := import("sndwatch.nox");
+portal := import("portal.nox");
+xkb := import("xkb.nox");
+decor := import("decor.nox");
+p := import("wayland/protocol.nox");
+
+export {
+    Window,
+    available,
+}
+
+Event := types.Event;
+Key := types.Key;
+Mods := types.Mods;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+Interface := p.Interface;
+Message := p.Message;
+
+// ---- the part of libwayland-client used here
+
+Proxy := struct.opaque;
+WlArray := struct.ordered { size: usize, alloc: usize, data: ?[*mut]u8 };
+Argument := union.raw { i: i32, u: u32, s: ?c.str, o: ?*mut Proxy, a: ?*WlArray, h: c.int, pointer: usize };
+Dispatcher := *proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u32, message: *Message, args: [*]Argument) -> c.int;
+
+extern "wayland-client" wl_display_connect: proc(name: ?c.str) -> ?*mut Proxy;
+extern "wayland-client" wl_display_disconnect: proc(display: *mut Proxy);
+extern "wayland-client" wl_display_get_fd: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_display_dispatch_pending: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_display_roundtrip: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_display_flush: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_display_prepare_read: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_display_read_events: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_display_cancel_read: proc(display: *mut Proxy);
+extern "wayland-client" wl_display_get_error: proc(display: *mut Proxy) -> c.int;
+extern "wayland-client" wl_proxy_marshal_flags: proc(proxy: *mut Proxy, opcode: u32, interface: ?*Interface, version: u32, flags: u32, ..) -> ?*mut Proxy;
+extern "wayland-client" wl_proxy_add_dispatcher: proc(proxy: *mut Proxy, dispatcher: Dispatcher, implementation: ?*u8, data: ?[*mut]u8) -> c.int;
+extern "wayland-client" wl_proxy_get_version: proc(proxy: *mut Proxy) -> u32;
+extern "wayland-client" wl_proxy_get_user_data: proc(proxy: *mut Proxy) -> ?[*mut]u8;
+extern "wayland-client" wl_proxy_destroy: proc(proxy: *mut Proxy);
+
+extern memfd_create: proc(name: c.str, flags: c.uint) -> c.int;
+extern ftruncate: proc(fd: c.int, length: i64) -> c.int;
+extern mmap: proc(address: ?[*mut]u8, length: usize, protection: c.int, flags: c.int, fd: c.int, offset: i64) -> ?[*mut]u8;
+
+// A file's pages mapped: their address, null when it can't.
+map_fd := proc(fd: c.int, length: usize, protection: c.int, flags: c.int) -> ?usize {
+    at := mmap(null, length, protection, flags, fd, 0)? orelse return null;
+    address := usize.from(at);
+    return null if address == usize.max else address;      // MAP_FAILED
+};
+extern munmap: proc(address: [*mut]u8, length: usize) -> c.int;
+extern pipe2: proc(fds: *mut [2]c.int, flags: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern close: proc(fd: c.int) -> c.int;
+extern poll: proc(fds: [*mut]evdev.PollFd, count: c.ulong, timeout: c.int) -> c.int;
+
+DESTROY: u32 = 1;           // WL_MARSHAL_FLAG_DESTROY
+PROT_READ: c.int = 1;
+PROT_WRITE: c.int = 2;
+MAP_SHARED: c.int = 1;
+MAP_PRIVATE: c.int = 2;
+O_CLOEXEC: c.int = 0o2000000;
+MFD_CLOEXEC: c.uint = 1;
+FORMAT_ARGB8888: u32 = 0;
+FORMAT_XRGB8888: u32 = 1;
+
+// What an object is, told to the one dispatcher by the address it is
+// given (a byte of this table).
+KIND_REGISTRY: u8 = 0;
+KIND_WM_BASE: u8 = 1;
+KIND_XDG_SURFACE: u8 = 2;
+KIND_TOPLEVEL: u8 = 3;
+KIND_DECORATION: u8 = 4;
+KIND_SURFACE: u8 = 5;
+KIND_FRACTIONAL: u8 = 6;
+KIND_OUTPUT: u8 = 7;
+KIND_XDG_OUTPUT: u8 = 8;
+KIND_SEAT: u8 = 9;
+KIND_POINTER: u8 = 10;
+KIND_KEYBOARD: u8 = 11;
+KIND_BUFFER: u8 = 12;
+KIND_RELATIVE: u8 = 13;
+KIND_TEXT_INPUT: u8 = 14;
+KIND_DATA_DEVICE: u8 = 15;
+KIND_DATA_OFFER: u8 = 16;
+KIND_DATA_SOURCE: u8 = 17;
+KIND_TOKEN: u8 = 18;
+KIND_IGNORED: u8 = 19;
+KIND_FRAME: u8 = 20;
+
+static kinds: [21]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+static linked: bool = false;
+
+// Whether a Wayland compositor is there to talk to (WAYLAND_DISPLAY, or
+// its socket by its usual name).
+available := proc() -> bool {
+    return std.os.getenv("WAYLAND_DISPLAY"&) != null or std.os.getenv("WAYLAND_SOCKET"&) != null;
+};
+
+// ---- the window's state (on the heap: the compositor's objects point at it)
+
+Output := struct {
+    proxy: ?*mut Proxy = null,
+    xdg: ?*mut Proxy = null,
+    id: u32 = 0,                            // its name in the registry
+    scale: i32 = 1,
+    position: [2]i32 = [0, 0],              // from wl_output's geometry, then xdg_output's
+    mode: [2]i32 = [0, 0],                  // in pixels
+    logical: [2]i32 = [0, 0],               // xdg_output's
+    refresh: i32 = 0,                       // millihertz
+    entered: bool = false,                  // the window is on it
+    name_bytes: [64]u8 = [0].repeat(64),
+    name_len: usize = 0,
+};
+
+Buffer := struct {
+    proxy: ?*mut Proxy = null,
+    memory: usize = 0,
+    bytes: usize = 0,
+    size: [2]u32 = [0, 0],
+    busy: bool = false,
+};
+
+Offer := struct {
+    proxy: ?*mut Proxy = null,
+    uri_list: bool = false,
+    utf8: bool = false,                     // text/plain;charset=utf-8
+    utf8_string: bool = false,              // UTF8_STRING
+    plain: bool = false,                    // text/plain
+};
+
+// A piece of the frame media draws (decor.nox): the title bar, the
+// sides, the bottom; a subsurface of the window's.
+Piece := struct {
+    surface: ?*mut Proxy = null,
+    sub: ?*mut Proxy = null,
+    buffers: [2]Buffer = [Buffer{ }].repeat(2),
+    place: [2]i32 = [0, 0],                 // from the window's top left, in units
+    size: [2]u32 = [0, 0],                  // units (0: hidden)
+};
+
+// What the frame was last drawn as (drawn again when this changes).
+Drawn := struct {
+    size: [2]u32 = [0, 0],
+    whole: i32 = 0,
+    look: decor.Look = .{ },
+    title: u32 = 0,
+};
+
+MAX_OUTPUTS := 8;
+MAX_OFFERS := 4;
+QUEUE := 256;
+
+State := struct {
+    display: *mut Proxy,
+    registry: ?*mut Proxy = null,
+    compositor: ?*mut Proxy = null,
+    shm: ?*mut Proxy = null,
+    wm_base: ?*mut Proxy = null,
+    seat: ?*mut Proxy = null,
+    viewporter: ?*mut Proxy = null,
+    fractional_manager: ?*mut Proxy = null,
+    shape_manager: ?*mut Proxy = null,
+    decoration_manager: ?*mut Proxy = null,
+    activation: ?*mut Proxy = null,
+    idle_manager: ?*mut Proxy = null,
+    text_manager: ?*mut Proxy = null,
+    relative_manager: ?*mut Proxy = null,
+    constraints: ?*mut Proxy = null,
+    data_manager: ?*mut Proxy = null,
+    warper: ?*mut Proxy = null,
+    icon_manager: ?*mut Proxy = null,
+    output_manager: ?*mut Proxy = null,
+    subcompositor: ?*mut Proxy = null,
+    // the window
+    surface: ?*mut Proxy = null,
+    xdg_surface: ?*mut Proxy = null,
+    toplevel: ?*mut Proxy = null,
+    decoration: ?*mut Proxy = null,
+    viewport: ?*mut Proxy = null,
+    fractional: ?*mut Proxy = null,
+    inhibitor: ?*mut Proxy = null,
+    // input
+    keyboard: ?*mut Proxy = null,
+    pointer: ?*mut Proxy = null,
+    shape_device: ?*mut Proxy = null,
+    relative: ?*mut Proxy = null,
+    locked: ?*mut Proxy = null,
+    text_input: ?*mut Proxy = null,
+    data_device: ?*mut Proxy = null,
+    cursor_surface: ?*mut Proxy = null,
+    cursor_buffer: Buffer = .{ },
+    cursor_hot: [2]i32 = [0, 0],
+    cursor_made: types.Cursor = .hidden,    // what cursor_buffer holds
+    cursor_scale: i32 = 0,
+    outputs: [MAX_OUTPUTS]Output = [Output{ }].repeat(MAX_OUTPUTS),
+    buffers: [3]Buffer = [Buffer{ }].repeat(3),
+    // sizes: logical (the compositor's units) and pixels
+    logical: [2]u32 = [0, 0],
+    area: [2]u32 = [0, 0],
+    scale: f32 = 1.0,
+    fractional_scale: f32 = 0.0,            // wp_fractional_scale's (0: none told)
+    buffer_scale: i32 = 1,                  // wl_surface's preferred_buffer_scale (0: none told)
+    scaled: bool = false,
+    resizable: bool = true,
+    pixels_asked: [2]u32 = [0, 0],          // an unscaled window's size in pixels, as asked
+    configured: bool = false,
+    pending_size: [2]i32 = [0, 0],
+    pending_states: u32 = 0,                // bits: 1 maximized, 2 fullscreen, 8 activated
+    states: u32 = 0,
+    is_fullscreen: bool = false,
+    shown: u8 = 0,                          // 0 normal, 2 maximized
+    floating: [2]u32 = [0, 0],              // the logical size when neither maximized nor fullscreen
+    min_size: [2]u32 = [0, 0],
+    max_size: [2]u32 = [0, 0],
+    borderless: bool = false,
+    // the frame, where media draws it (no xdg-decoration, or it says
+    // the program draws): decor.nox's title bar and shadow
+    server_side: bool = false,              // the compositor draws the frame
+    framed: bool = false,
+    pieces: [4]Piece = [Piece{ }].repeat(4),
+    look: decor.Look = .{ },
+    drawn: Drawn = .{ },
+    fonts: decor.Fonts = .{ },
+    title_bytes: [256]u8 = undefined,
+    title_len: usize = 0,
+    title_version: u32 = 0,
+    on_frame: decor.Hit = .{ },             // what of the frame the pointer is over
+    frame_at: [2]f32 = [0.0, 0.0],          // where, from the window's top left
+    frame_clicks: types.Clicks = .{ },
+    // events, as the dispatcher turns them out
+    queue: [QUEUE]Event = undefined,
+    first: usize = 0,
+    count: usize = 0,
+    // keyboard
+    keys: ?*mut xkb.Keymap = null,
+    mod_mask: u32 = 0,
+    group: u32 = 0,
+    mods: Mods = Mods{ .shift = false, .ctrl = false, .alt = false, .super = false, .caps_lock = false, ._5 = 0 },
+    held: [256]bool = [false].repeat(256),
+    focused: bool = false,
+    repeat_rate: i32 = 25,
+    repeat_delay: i32 = 600,
+    repeat_code: u32 = 0,                   // the key repeating (evdev's number; 0: none)
+    repeat_at: f64 = 0.0,
+    serial: u32 = 0,                        // the last input's (for the clipboard, cursors...)
+    // pointer
+    pointer_serial: u32 = 0,
+    pointer_surface: ?*mut Proxy = null,    // the surface it's over: the window's, a piece of the frame
+    inside: bool = false,
+    position: [2]f32 = [0.0, 0.0],
+    clicks: types.Clicks = .{ },
+    wheel: [2]f32 = [0.0, 0.0],             // this frame's axis values
+    wheel_120: [2]i32 = [0, 0],
+    wheel_discrete: bool = false,
+    shape: types.Cursor = .arrow,
+    captured: bool = false,
+    // text input
+    text_on: ?types.TextInput = .{ },
+    preedit: std.List(u8) = .{ },
+    preedit_next: std.List(u8) = .{ },
+    preedit_caret: usize = 0,
+    commit_next: std.List(u8) = .{ },
+    text_serial: u32 = 0,
+    // clipboard, drops
+    offers: [MAX_OFFERS]Offer = [Offer{ }].repeat(MAX_OFFERS),
+    selection: ?*mut Proxy = null,
+    drag: ?*mut Proxy = null,
+    drag_serial: u32 = 0,
+    drag_at: [2]f32 = [0.0, 0.0],
+    source: ?*mut Proxy = null,
+    copied: ?*mut str = null,
+    file_list: types.FileList = .{ },
+    // the rest, as on X11
+    pads: pads.Pads = .{ },
+    evdev: evdev.Evdev = .{ },
+    hid: hid.Hid = .{ },
+    portal: portal.Portal = .{ },
+    sound_watch: sndwatch.SoundWatch = .{ },
+    token: ?*mut Proxy = null,
+    frame: ?*mut Proxy = null,              // the last picture's frame callback, until the compositor says it's shown
+};
+
+Window := struct {
+    s: *mut State,
+};
+
+// ---- sending requests
+
+version_of := proc(proxy: *mut Proxy) -> u32 { return wl_proxy_get_version(proxy) };
+
+listen := proc(state: *mut State, proxy: *mut Proxy, kind: u8) {
+    _ = wl_proxy_add_dispatcher(proxy, dispatch&, kinds&[usize.from(kind)], ([*mut]u8).from(state));
+};
+
+// A request making an object of `interface` (its version: the parent's).
+make := proc(state: *mut State, parent: *mut Proxy, opcode: u32, interface: *Interface, kind: u8) -> ?*mut Proxy {
+    made := wl_proxy_marshal_flags(parent, opcode, interface, version_of(parent), 0, usize.from(0))? orelse return null;
+    listen(state, made, kind);
+    return made;
+};
+
+// A request ending an object.
+destroy := proc(proxy: ?*mut Proxy, opcode: u32) {
+    if proxy? => x: { _ = wl_proxy_marshal_flags(x, opcode, null, version_of(x), DESTROY) }
+};
+
+bind := proc(state: *mut State, registry: *mut Proxy, name: u32, interface: *Interface, version: u32, kind: u8) -> ?*mut Proxy {
+    made := wl_proxy_marshal_flags(registry, p.WL_REGISTRY_BIND, interface, version, 0, name, interface*.name, version, usize.from(0))? orelse return null;
+    listen(state, made, kind);
+    return made;
+};
+
+fixed := proc(f: f32) -> i32 { return i32.from(f * 256.0) };
+unfixed := proc(v: i32) -> f32 { return f32.from(v) / 256.0 };
+
+text_of := proc(s: ?c.str) -> *[]u8 {
+    if s? => t: { return t.items() }
+    return ""&;
+};
+
+// ---- the events
+
+State.push := proc(this: *mut Self, e: Event) {
+    if this*.count == QUEUE { return }
+    this*.queue[(this*.first + this*.count) % QUEUE] = e;
+    this*.count += 1;
+};
+
+State.pop := proc(this: *mut Self) -> ?Event {
+    if this*.count == 0 { return null }
+    e := this*.queue[this*.first];
+    this*.first = (this*.first + 1) % QUEUE;
+    this*.count -= 1;
+    return e;
+};
+
+// Every object's events come here: its kind (the byte `implementation`
+// points at), the request's number and its arguments.
+dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u32, message: *Message, args: [*]Argument) -> c.int {
+    _ = message;
+    data := wl_proxy_get_user_data(proxy)? orelse return 0;
+    state := (*mut State).from(data);
+    kind := implementation? orelse return 0;
+    switch kind* {
+        0 do { state.on_registry(opcode, args) }
+        1 do { if opcode == p.XDG_WM_BASE_PING_EVENT { _ = wl_proxy_marshal_flags(proxy, p.XDG_WM_BASE_PONG, null, version_of(proxy), 0, args[0]*.u) } }
+        2 do { state.on_configure(proxy, args[0]*.u) }
+        3 do { state.on_toplevel(opcode, args) }
+        4 do {
+            // the decoration's mode: 1 the program draws the frame, 2 the compositor
+            if opcode == p.ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE_EVENT {
+                state*.server_side = args[0]*.u == 2;
+                state.layout_frame();
+            }
+        }
+        5 do { state.on_surface(opcode, args) }
+        6 do {
+            if opcode == p.WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE_EVENT {
+                state*.fractional_scale = f32.from(args[0]*.u) / 120.0;
+                state.rescale();
+            }
+        }
+        7 do { state.on_output(proxy, opcode, args) }
+        8 do { state.on_xdg_output(proxy, opcode, args) }
+        9 do { if opcode == p.WL_SEAT_CAPABILITIES_EVENT { state.on_seat(args[0]*.u) } }
+        10 do { state.on_pointer(opcode, args) }
+        11 do { state.on_keyboard(opcode, args) }
+        12 do {
+            for b: in state*.buffers mut& {
+                if b*.proxy == proxy { b*.busy = false }
+            }
+            for piece: in state*.pieces mut& {
+                for b: in piece*.buffers mut& {
+                    if b*.proxy == proxy { b*.busy = false }
+                }
+            }
+        }
+        13 do {
+            // relative motion: the capture's moves
+            if state*.captured {
+                dx := unfixed(args[2]*.i) * state*.scale;
+                dy := unfixed(args[3]*.i) * state*.scale;
+                state.push(.{ .motion = .{ .x = state*.position[0], .y = state*.position[1], .dx = dx, .dy = dy } });
+            }
+        }
+        14 do { state.on_text_input(opcode, args) }
+        15 do { state.on_data_device(opcode, args) }
+        16 do {
+            if opcode == p.WL_DATA_OFFER_OFFER_EVENT { state.on_mime(proxy, text_of(args[0]*.s)) }
+        }
+        17 do { state.on_source(proxy, opcode, args) }
+        18 do {
+            if opcode == p.XDG_ACTIVATION_TOKEN_V1_DONE_EVENT {
+                if state*.activation? => act: { if state*.surface? => surface: {
+                    _ = wl_proxy_marshal_flags(act, p.XDG_ACTIVATION_V1_ACTIVATE, null, version_of(act), 0, args[0]*.pointer, surface);
+                } }
+                destroy(state*.token, p.XDG_ACTIVATION_TOKEN_V1_DESTROY);
+                state*.token = null;
+            }
+        }
+        20 do {
+            // a frame callback: the compositor showed the last picture (the callback ends itself)
+            if state*.frame == proxy { state*.frame = null }
+            wl_proxy_destroy(proxy);
+        }
+        else { }
+    }
+    return 0;
+};
+
+State.on_registry := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    registry := this*.registry? orelse return;
+    if opcode == p.WL_REGISTRY_GLOBAL_REMOVE_EVENT {
+        for o: in this*.outputs mut& {
+            if o*.proxy != null and o*.id == args[0]*.u {
+                destroy(o*.xdg, p.ZXDG_OUTPUT_V1_DESTROY);
+                if o*.proxy? => x: { wl_proxy_destroy(x) }
+                o* = .{ };
+            }
+        }
+        return;
+    }
+    name := args[0]*.u;
+    what := text_of(args[1]*.s);
+    offered := args[2]*.u;
+    at_most := proc(a: u32, b: u32) -> u32 { return a if a < b else b };
+    if what.eq("wl_compositor"&) {
+        this*.compositor = bind(this, registry, name, p.wl_compositor&, at_most(offered, 6), KIND_IGNORED);
+    } else if what.eq("wl_shm"&) {
+        this*.shm = bind(this, registry, name, p.wl_shm&, 1, KIND_IGNORED);
+    } else if what.eq("xdg_wm_base"&) {
+        this*.wm_base = bind(this, registry, name, p.xdg_wm_base&, at_most(offered, 6), KIND_WM_BASE);
+    } else if what.eq("wl_seat"&) {
+        if this*.seat == null { this*.seat = bind(this, registry, name, p.wl_seat&, at_most(offered, 8), KIND_SEAT) }
+    } else if what.eq("wl_output"&) {
+        for o: in this*.outputs mut& {
+            if o*.proxy == null {
+                o*.proxy = bind(this, registry, name, p.wl_output&, at_most(offered, 4), KIND_OUTPUT);
+                o*.id = name;
+                this.describe_output(o);
+                break;
+            }
+        }
+    } else if what.eq("wl_subcompositor"&) {
+        this*.subcompositor = bind(this, registry, name, p.wl_subcompositor&, 1, KIND_IGNORED);
+    } else if what.eq("wp_viewporter"&) {
+        this*.viewporter = bind(this, registry, name, p.wp_viewporter&, 1, KIND_IGNORED);
+    } else if what.eq("wp_fractional_scale_manager_v1"&) {
+        this*.fractional_manager = bind(this, registry, name, p.wp_fractional_scale_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("wp_cursor_shape_manager_v1"&) {
+        this*.shape_manager = bind(this, registry, name, p.wp_cursor_shape_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("zxdg_decoration_manager_v1"&) {
+        this*.decoration_manager = bind(this, registry, name, p.zxdg_decoration_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("xdg_activation_v1"&) {
+        this*.activation = bind(this, registry, name, p.xdg_activation_v1&, 1, KIND_IGNORED);
+    } else if what.eq("zwp_idle_inhibit_manager_v1"&) {
+        this*.idle_manager = bind(this, registry, name, p.zwp_idle_inhibit_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("zwp_text_input_manager_v3"&) {
+        this*.text_manager = bind(this, registry, name, p.zwp_text_input_manager_v3&, 1, KIND_IGNORED);
+    } else if what.eq("zwp_relative_pointer_manager_v1"&) {
+        this*.relative_manager = bind(this, registry, name, p.zwp_relative_pointer_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("zwp_pointer_constraints_v1"&) {
+        this*.constraints = bind(this, registry, name, p.zwp_pointer_constraints_v1&, 1, KIND_IGNORED);
+    } else if what.eq("wl_data_device_manager"&) {
+        this*.data_manager = bind(this, registry, name, p.wl_data_device_manager&, at_most(offered, 3), KIND_IGNORED);
+    } else if what.eq("wp_pointer_warp_v1"&) {
+        this*.warper = bind(this, registry, name, p.wp_pointer_warp_v1&, 1, KIND_IGNORED);
+    } else if what.eq("xdg_toplevel_icon_manager_v1"&) {
+        this*.icon_manager = bind(this, registry, name, p.xdg_toplevel_icon_manager_v1&, 1, KIND_IGNORED);
+    } else if what.eq("zxdg_output_manager_v1"&) {
+        this*.output_manager = bind(this, registry, name, p.zxdg_output_manager_v1&, at_most(offered, 3), KIND_IGNORED);
+        for o: in this*.outputs mut& { this.describe_output(o) }
+    }
+};
+
+// xdg_output's logical place and size for an output (when the compositor has it).
+State.describe_output := proc(this: *mut Self, o: *mut Output) {
+    manager := this*.output_manager? orelse return;
+    output := o*.proxy? orelse return;
+    if o*.xdg != null { return }
+    made := wl_proxy_marshal_flags(manager, p.ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT, p.zxdg_output_v1&, version_of(manager), 0, usize.from(0), output)? orelse return;
+    listen(this, made, KIND_XDG_OUTPUT);
+    o*.xdg = made;
+};
+
+State.output_of := proc(this: *mut Self, proxy: *mut Proxy) -> ?*mut Output {
+    for o: in this*.outputs mut& {
+        if o*.proxy == proxy or o*.xdg == proxy { return o }
+    }
+    return null;
+};
+
+State.on_output := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
+    o := this.output_of(proxy)? orelse return;
+    switch opcode {
+        0 do { o*.position = [args[0]*.i, args[1]*.i] }                                   // geometry
+        1 do { if args[0]*.u & 1 != 0 { o*.mode = [args[1]*.i, args[2]*.i]; o*.refresh = args[3]*.i } }   // mode (current)
+        3 do {
+            o*.scale = args[0]*.i;                                                         // scale
+            if o*.entered { this.rescale() }
+        }
+        4 do {                                                                            // name
+            n := text_of(args[0]*.s);
+            k := std.math.min(n.len, 64);
+            std.mem.copy(o*.name_bytes mut&[0..k], n[0..k]);
+            o*.name_len = k;
+        }
+        else { }
+    }
+};
+
+State.on_xdg_output := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
+    o := this.output_of(proxy)? orelse return;
+    switch opcode {
+        0 do { o*.position = [args[0]*.i, args[1]*.i] }
+        1 do { o*.logical = [args[0]*.i, args[1]*.i] }
+        else { }
+    }
+};
+
+State.on_surface := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    switch opcode {
+        0, 1 do {                       // enter, leave: an output
+            if args[0]*.o? => output: {
+                if this.output_of(output)? => o: { o*.entered = opcode == 0 }
+            }
+            if this*.buffer_scale == 0 or version_of(this*.surface?) < 6 { this.rescale() }
+        }
+        2 do {                          // preferred_buffer_scale (version 6)
+            this*.buffer_scale = args[0]*.i;
+            this.rescale();
+        }
+        else { }
+    }
+};
+
+// The scale the compositor wants (fractional, else its whole one, else
+// the largest of the outputs the window is on), and what follows from it.
+State.rescale := proc(this: *mut Self) {
+    k: f32 = 1.0;
+    if this*.fractional_scale > 0.0 and this*.viewporter != null {
+        k = this*.fractional_scale;
+    } else if this*.surface? => surface: {
+        if version_of(surface) >= 6 and this*.buffer_scale > 0 {
+            k = f32.from(this*.buffer_scale);
+        } else {
+            most: i32 = 1;
+            for o: in this*.outputs& { if o*.proxy != null and o*.entered and o*.scale > most { most = o*.scale } }
+            k = f32.from(most);
+        }
+    }
+    if k == this*.scale { return }
+    old := this*.scale;
+    this*.scale = k;
+    // an unscaled window keeps its size in pixels: its logical size changes
+    if !this*.scaled and !this*.is_fullscreen and this*.shown == 0 {
+        this*.logical = [std.math.max(u32.from(f32.from(this*.area[0]) / k + 0.5), 1), std.math.max(u32.from(f32.from(this*.area[1]) / k + 0.5), 1)];
+    }
+    _ = old;
+    this.update_area();
+    this.push(.{ .scale = k });
+    this.set_limits();
+    this.apply_cursor();
+};
+
+// The drawable area in pixels from the logical size and the scale; a
+// `.resized` when it changed.
+State.update_area := proc(this: *mut Self) {
+    area := [std.math.max(u32.from(f32.from(this*.logical[0]) * this*.scale + 0.5), 1), std.math.max(u32.from(f32.from(this*.logical[1]) * this*.scale + 0.5), 1)];
+    if area[0] != this*.area[0] or area[1] != this*.area[1] {
+        this*.area = area;
+        this.push(.{ .resized = area });
+    }
+};
+
+State.on_toplevel := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    switch opcode {
+        0 do {                          // configure: a size, and states
+            this*.pending_size = [args[0]*.i, args[1]*.i];
+            states: u32 = 0;
+            if args[2]*.a? => list: {
+                if list*.data? => d: {
+                    words := ([*]u32).from(d);
+                    for i: in 0..list*.size / 4 {
+                        switch words[i]* {
+                            1 do { states |= 1 }        // maximized
+                            2 do { states |= 2 }        // fullscreen
+                            4 do { states |= 8 }        // activated
+                            else { }
+                        }
+                    }
+                }
+            }
+            this*.pending_states = states;
+        }
+        1 do { this.push(.quit) }       // close
+        else { }
+    }
+};
+
+// xdg_surface.configure: what the toplevel's configure said, now taken.
+State.on_configure := proc(this: *mut Self, proxy: *mut Proxy, serial: u32) {
+    _ = wl_proxy_marshal_flags(proxy, p.XDG_SURFACE_ACK_CONFIGURE, null, version_of(proxy), 0, serial);
+    was := this*.states;
+    this*.states = this*.pending_states;
+    // the size asked is the frame's: the title bar's taken off it
+    w := this*.pending_size[0];
+    h := this*.pending_size[1];
+    if this.wants_frame() { h -= decor.BAR }
+    if w > 0 and h > 0 {
+        this*.logical = [u32.from(w), u32.from(h)];
+    } else if was & 3 != 0 and this*.states & 3 == 0 and this*.floating[0] > 0 {
+        this*.logical = this*.floating;     // back from maximized, the size it had
+    }
+    if this*.states & 3 == 0 { this*.floating = this*.logical }
+    this*.is_fullscreen = this*.states & 2 != 0;
+    shown: u8 = 2 if this*.states & 1 != 0 else 0;
+    if this*.configured and shown != this*.shown {
+        this.push(.maximized if shown == 2 else .restored);
+    }
+    this*.shown = shown;
+    this*.configured = true;
+    this.update_area();
+    this.layout_frame();
+};
+
+State.on_seat := proc(this: *mut Self, caps: u32) {
+    seat := this*.seat? orelse return;
+    if caps & 1 != 0 and this*.pointer == null {
+        this*.pointer = make(this, seat, p.WL_SEAT_GET_POINTER, p.wl_pointer&, KIND_POINTER);
+        if this*.shape_manager? => manager: { if this*.pointer? => ptr: {
+            this*.shape_device = wl_proxy_marshal_flags(manager, p.WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, p.wp_cursor_shape_device_v1&, version_of(manager), 0, usize.from(0), ptr);
+        } }
+    }
+    if caps & 2 != 0 and this*.keyboard == null {
+        this*.keyboard = make(this, seat, p.WL_SEAT_GET_KEYBOARD, p.wl_keyboard&, KIND_KEYBOARD);
+    }
+    if this*.data_manager? => manager: {
+        if this*.data_device == null {
+            made := wl_proxy_marshal_flags(manager, p.WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, p.wl_data_device&, version_of(manager), 0, usize.from(0), seat);
+            if made? => d: { listen(this, d, KIND_DATA_DEVICE) }
+            this*.data_device = made;
+        }
+    }
+    if this*.text_manager? => manager: {
+        if this*.text_input == null {
+            made := wl_proxy_marshal_flags(manager, p.ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, p.zwp_text_input_v3&, version_of(manager), 0, usize.from(0), seat);
+            if made? => t: { listen(this, t, KIND_TEXT_INPUT) }
+            this*.text_input = made;
+        }
+    }
+};
+
+// ---- keyboard
+
+mods_from := proc(real: u32) -> Mods {
+    return Mods{ .shift = real & 1 != 0, .caps_lock = real & 2 != 0, .ctrl = real & 4 != 0, .alt = real & 8 != 0, .super = real & 64 != 0, ._5 = 0 };
+};
+
+State.on_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    switch opcode {
+        0 do {                          // keymap: format, fd, size
+            fd := args[1]*.h;
+            size := usize.from(args[2]*.u);
+            if args[0]*.u == 1 and size > 0 {
+                if map_fd(fd, size, PROT_READ, MAP_PRIVATE)? => at: {
+                    text := ([*]u8).from(at)[0..size];
+                    end := text.index_of_scalar(0)? orelse size;
+                    if this*.keys == null {
+                        made := std.heap.allocator.create(xkb.Keymap).ok orelse null;
+                        this*.keys = made;
+                    }
+                    if this*.keys? => k: { _ = k.read(text[0..end]) }
+                    _ = munmap(([*mut]u8).from(at), size);
+                }
+            }
+            _ = close(fd);
+        }
+        1 do {                          // enter: the keyboard is ours
+            this*.serial = args[0]*.u;
+            this*.focused = true;
+            this.push(.{ .focus = true });
+            this.start_text();
+        }
+        2 do {                          // leave: keys up, then the focus goes
+            this*.serial = args[0]*.u;
+            this*.repeat_code = 0;
+            for down: in this*.held mut&, code: in 0.. {
+                if down* {
+                    down* = false;
+                    this.push(.{ .key = .{ .key = Key.from(u16.from(code)), .down = false, .repeat = false, .mods = this*.mods } });
+                }
+            }
+            this*.focused = false;
+            if this*.captured { this.capture(false) }
+            this.stop_text();
+            this.push(.{ .focus = false });
+        }
+        3 do {                          // key: serial, time, key, state
+            this*.serial = args[0]*.u;
+            code := args[2]*.u;
+            down := args[3]*.u != 0;
+            this.key(code, down, false);
+            if down and this.repeats(code) {
+                this*.repeat_code = code;
+                this*.repeat_at = clock.seconds() + f64.from(this*.repeat_delay) / 1000.0;
+            } else if !down and code == this*.repeat_code {
+                this*.repeat_code = 0;
+            }
+        }
+        4 do {                          // modifiers
+            this*.mod_mask = args[1]*.u | args[2]*.u | args[3]*.u;
+            this*.group = args[4]*.u;
+            real := this*.mod_mask & 0xff;
+            if this*.keys? => k: { real = k.real_mask(this*.mod_mask) }
+            this*.mods = mods_from(real);
+        }
+        5 do {                          // repeat_info: keys a second, delay in ms
+            this*.repeat_rate = args[0]*.i;
+            this*.repeat_delay = args[1]*.i;
+        }
+        else { }
+    }
+};
+
+// Whether a key repeats while held (not the modifiers).
+State.repeats := proc(this: *Self, code: u32) -> bool {
+    if this*.repeat_rate <= 0 { return false }
+    switch keymap.from_evdev(code) {
+        .left_shift, .right_shift, .left_ctrl, .right_ctrl, .left_alt, .right_alt, .left_super, .right_super, .caps_lock, .num_lock, .scroll_lock do { return false }
+        else { return true }
+    }
+};
+
+// A key's event, and the character it types after it.
+State.key := proc(this: *mut Self, code: u32, down: bool, repeat: bool) {
+    key := keymap.from_evdev(code);
+    at := usize.from(Key.tag_of(key));
+    if at < 256 { this*.held[at] = down }
+    mods := this*.mods;
+    switch key {
+        .left_shift, .right_shift do { mods.shift = down }
+        .left_ctrl, .right_ctrl do { mods.ctrl = down }
+        .left_alt, .right_alt do { mods.alt = down }
+        .left_super, .right_super do { mods.super = down }
+        else { }
+    }
+    this.push(.{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = mods } });
+    if !down or mods.ctrl or mods.alt { return }
+    k := this*.keys? orelse return;
+    ch := k.char(code + 8, this*.mod_mask, this*.group);
+    if ch != 0 { this.push(.{ .text = ch }) }
+};
+
+// Held keys' repeats, as the compositor's rate says.
+State.repeat_keys := proc(this: *mut Self, now: f64) {
+    if this*.repeat_code == 0 or !this*.focused { return }
+    step := 1.0 / f64.from(std.math.max(this*.repeat_rate, 1));
+    count: u32 = 0;
+    while now >= this*.repeat_at and count < 4 {
+        this.key(this*.repeat_code, true, true);
+        this*.repeat_at += step;
+        count += 1;
+    }
+    if now >= this*.repeat_at { this*.repeat_at = now + step }
+};
+
+// ---- pointer
+
+State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    k := this*.scale;
+    switch opcode {
+        0 do {                          // enter: serial, surface, x, y
+            this*.pointer_serial = args[0]*.u;
+            this*.serial = args[0]*.u;
+            this*.pointer_surface = args[1]*.o;
+            if args[1]*.o != this*.surface {
+                this.frame_pointer(args[1]*.o, unfixed(args[2]*.i), unfixed(args[3]*.i));
+                return;
+            }
+            this*.inside = true;
+            this*.position = [unfixed(args[2]*.i) * k, unfixed(args[3]*.i) * k];
+            this.apply_cursor();
+            this.push(.{ .pointer_inside = true });
+        }
+        1 do {                          // leave
+            on_window := this*.pointer_surface == this*.surface;
+            this*.pointer_surface = null;
+            if !on_window {
+                this*.on_frame = .{ };
+                this.hover_frame(.none);
+                return;
+            }
+            this*.inside = false;
+            this.push(.{ .pointer_inside = false });
+        }
+        2 do {                          // motion: time, x, y
+            if this*.pointer_surface != this*.surface {
+                this.frame_pointer(this*.pointer_surface, unfixed(args[1]*.i), unfixed(args[2]*.i));
+                return;
+            }
+            x := unfixed(args[1]*.i) * k;
+            y := unfixed(args[2]*.i) * k;
+            dx := x - this*.position[0];
+            dy := y - this*.position[1];
+            this*.position = [x, y];
+            if this*.captured { return }        // the relative pointer says it
+            this.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy } });
+        }
+        3 do {                          // button: serial, time, button, state
+            this*.serial = args[0]*.u;
+            down := args[3]*.u != 0;
+            if this*.pointer_surface != this*.surface {
+                this.frame_button(args[2]*.u, down, args[0]*.u, args[1]*.u);
+                return;
+            }
+            button: u8 = 0;
+            switch args[2]*.u {
+                0x110 do { button = 1 }
+                0x111 do { button = 3 }
+                0x112 do { button = 2 }
+                0x113, 0x116 do { button = 4 }
+                0x114, 0x115 do { button = 5 }
+                else { return }
+            }
+            clicks: u8 = 1;
+            x := this*.position[0];
+            y := this*.position[1];
+            if down {
+                d := 5.0 * k;
+                clicks = this*.clicks mut&.press(button, f64.from(args[1]*.u) / 1000.0, x, y, 0.4, [d, d]);
+            }
+            this.push(.{ .button = .{ .button = types.Button.from(button), .down = down, .x = x, .y = y, .clicks = clicks } });
+        }
+        4 do {                          // axis: time, axis, value
+            this*.wheel[usize.from(args[1]*.u & 1)] += unfixed(args[2]*.i);
+        }
+        5 do {                          // frame: the axes' events together
+            if this*.pointer_surface != this*.surface {
+                this*.wheel = [0.0, 0.0];
+                this*.wheel_120 = [0, 0];
+                this*.wheel_discrete = false;
+                return;
+            }
+            dx: f32 = 0.0;
+            dy: f32 = 0.0;
+            if this*.wheel_discrete {
+                dy = -f32.from(this*.wheel_120[0]) / 120.0;
+                dx = f32.from(this*.wheel_120[1]) / 120.0;
+            } else {
+                dy = -this*.wheel[0] / 10.0;
+                dx = this*.wheel[1] / 10.0;
+            }
+            if dx != 0.0 or dy != 0.0 { this.push(.{ .wheel = .{ .dx = dx, .dy = dy } }) }
+            this*.wheel = [0.0, 0.0];
+            this*.wheel_120 = [0, 0];
+            this*.wheel_discrete = false;
+        }
+        8 do {                          // axis_discrete (before version 8)
+            this*.wheel_120[usize.from(args[0]*.u & 1)] += args[1]*.i * 120;
+            this*.wheel_discrete = true;
+        }
+        9 do {                          // axis_value120
+            this*.wheel_120[usize.from(args[0]*.u & 1)] += args[1]*.i;
+            this*.wheel_discrete = true;
+        }
+        else { }
+    }
+};
+
+// cursor-shape-v1's names for media's cursors.
+SHAPES: [13]u32 = [1, 9, 4, 6, 5, 8, 13, 26, 27, 29, 28, 15, 0];
+
+// The pointer's look over the window: the compositor's own shapes, else
+// the cursor theme's pictures on a surface of ours.
+State.apply_cursor := proc(this: *mut Self) {
+    pointer := this*.pointer? orelse return;
+    if this*.pointer_surface == null { return }
+    serial := this*.pointer_serial;
+    shape: types.Cursor = .hidden if this*.captured else this*.shape;
+    if this*.pointer_surface != this*.surface { shape = frame_cursor(this*.on_frame) }
+    if shape == .hidden {
+        _ = wl_proxy_marshal_flags(pointer, p.WL_POINTER_SET_CURSOR, null, version_of(pointer), 0, serial, usize.from(0), i32.from(0), i32.from(0));
+        return;
+    }
+    at := usize.from(types.Cursor.tag_of(shape));
+    if this*.shape_device? => device: {
+        if at < SHAPES.len {
+            _ = wl_proxy_marshal_flags(device, p.WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, null, version_of(device), 0, serial, SHAPES[at]);
+            return;
+        }
+    }
+    // the theme: a picture of the cursor at the scale's whole size
+    whole := i32.from(std.math.ceil(this*.scale));
+    if this*.cursor_made != shape or this*.cursor_scale != whole {
+        if !this.make_cursor(shape, whole) { return }
+    }
+    surface := this*.cursor_surface? orelse return;
+    _ = wl_proxy_marshal_flags(pointer, p.WL_POINTER_SET_CURSOR, null, version_of(pointer), 0, serial, surface, this*.cursor_hot[0], this*.cursor_hot[1]);
+};
+
+State.make_cursor := proc(this: *mut Self, shape: types.Cursor, whole: i32) -> bool {
+    compositor := this*.compositor? orelse return false;
+    if this*.cursor_surface == null {
+        this*.cursor_surface = wl_proxy_marshal_flags(compositor, p.WL_COMPOSITOR_CREATE_SURFACE, p.wl_surface&, version_of(compositor), 0, usize.from(0));
+    }
+    surface := this*.cursor_surface? orelse return false;
+    a := std.heap.allocator;
+    size: u32 = 24;
+    if std.os.getenv("XCURSOR_SIZE"&)? => text: { size = u32.parse(text).ok orelse 24 }
+    got := xcursor.load(a, shape, size * u32.from(whole), ""&)? orelse return false;
+    defer got mut&.free(a);
+    f := got.frames[0];
+    if !this.fill(this*.cursor_buffer mut&, f*.width, f*.height, FORMAT_ARGB8888) { return false }
+    std.mem.copy(([*mut]u32).from(this*.cursor_buffer.memory)[0..f*.pixels.len], f*.pixels);
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_SET_BUFFER_SCALE, null, version_of(surface), 0, whole);
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_ATTACH, null, version_of(surface), 0, this*.cursor_buffer.proxy?, i32.from(0), i32.from(0));
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_DAMAGE, null, version_of(surface), 0, i32.from(0), i32.from(0), i32.from(32767), i32.from(32767));
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0);
+    this*.cursor_hot = [i32.from(f*.hot[0]) / whole, i32.from(f*.hot[1]) / whole];
+    this*.cursor_made = shape;
+    this*.cursor_scale = whole;
+    return true;
+};
+
+// ---- shared memory pictures
+
+// A buffer of `width` x `height` pixels in shared memory (made again when
+// its size changes).
+State.fill := proc(this: *mut Self, b: *mut Buffer, width: u32, height: u32, format: u32) -> bool {
+    if b*.proxy != null and b*.size[0] == width and b*.size[1] == height { return true }
+    shm := this*.shm? orelse return false;
+    Self.drop_buffer(b);
+    bytes := usize.from(width) * usize.from(height) * 4;
+    if bytes == 0 { return false }
+    fd := memfd_create("media-shm", MFD_CLOEXEC);
+    if fd < 0 { return false }
+    defer _ = close(fd);
+    if ftruncate(fd, i64.from(bytes)) != 0 { return false }
+    at := map_fd(fd, bytes, PROT_READ | PROT_WRITE, MAP_SHARED)? orelse return false;
+    pool := wl_proxy_marshal_flags(shm, p.WL_SHM_CREATE_POOL, p.wl_shm_pool&, version_of(shm), 0, usize.from(0), fd, i32.from(bytes))? orelse return false;
+    made := wl_proxy_marshal_flags(pool, p.WL_SHM_POOL_CREATE_BUFFER, p.wl_buffer&, version_of(pool), 0, usize.from(0), i32.from(0), i32.from(width), i32.from(height), i32.from(width * 4), format);
+    destroy(pool, p.WL_SHM_POOL_DESTROY);
+    if made == null {
+        _ = munmap(([*mut]u8).from(at), bytes);
+        return false;
+    }
+    buffer := made?;
+    listen(this, buffer, KIND_BUFFER);
+    b* = .{ .proxy = buffer, .memory = at, .bytes = bytes, .size = [width, height] };
+    return true;
+};
+
+State.drop_buffer := proc(b: *mut Buffer) {
+    destroy(b*.proxy, p.WL_BUFFER_DESTROY);
+    if b*.memory != 0 { _ = munmap(([*mut]u8).from(b*.memory), b*.bytes) }
+    b* = .{ };
+};
+
+// ---- the frame media draws (decor.nox), where the compositor doesn't
+
+// Whether the window takes media's frame now: not borderless, not
+// fullscreen, and the compositor draws none.
+State.wants_frame := proc(this: *Self) -> bool {
+    return !this*.borderless and !this*.server_side and this*.states & 2 == 0 and this*.subcompositor != null;
+};
+
+same_look := proc(x: decor.Look, y: decor.Look) -> bool {
+    return x.active == y.active and x.maximized == y.maximized and x.resizable == y.resizable and x.hover == y.hover and x.pressed == y.pressed;
+};
+
+// Places the frame's pieces round the window and draws what changed;
+// tells the compositor what of it is the window (its geometry: the
+// shadow isn't).
+State.layout_frame := proc(this: *mut Self) {
+    if !this*.configured { return }
+    xs := this*.xdg_surface? orelse return;
+    framed := this.wants_frame();
+    was := this*.framed;
+    this*.framed = framed;
+    w := i32.from(this*.logical[0]);
+    h := i32.from(this*.logical[1]);
+    bar: i32 = decor.BAR if framed else 0;
+    _ = wl_proxy_marshal_flags(xs, p.XDG_SURFACE_SET_WINDOW_GEOMETRY, null, version_of(xs), 0, i32.from(0), -bar, w, h + bar);
+    if framed != was { this.set_limits() }
+    if !framed {
+        if was {
+            for piece: in this*.pieces mut& {
+                piece*.size = [0, 0];
+                this.draw_piece(piece);
+            }
+        }
+        this*.drawn = .{ };
+        return;
+    }
+    this*.look.active = this*.states & 8 != 0;
+    this*.look.maximized = this*.states & 1 != 0;
+    this*.look.resizable = this*.resizable;
+    whole := i32.from(std.math.ceil(this*.scale));
+    d := this*.drawn;
+    moved := d.size[0] != this*.logical[0] or d.size[1] != this*.logical[1] or d.whole != whole or d.look.maximized != this*.look.maximized;
+    if !moved and same_look(d.look, this*.look) and d.title == this*.title_version { return }
+    if moved {
+        e: i32 = 0 if this*.look.maximized else decor.EDGE;
+        places: [4][4]i32 = [
+            [-e, -bar - e, w + 2 * e, bar + e],     // the title bar (and the shadow over it)
+            [-e, 0, e, h],                          // left
+            [w, 0, e, h],                           // right
+            [-e, h, w + 2 * e, e],                  // bottom
+        ];
+        i: usize = 0;
+        for piece: in this*.pieces mut& {
+            if !this.make_piece(piece) { return }
+            at := places[i];
+            piece*.place = [at[0], at[1]];
+            piece*.size = [u32.from(at[2]), u32.from(at[3])];
+            if piece*.sub? => sub: { _ = wl_proxy_marshal_flags(sub, p.WL_SUBSURFACE_SET_POSITION, null, version_of(sub), 0, at[0], at[1]) }
+            this.draw_piece(piece);
+            i += 1;
+        }
+    } else {
+        this.draw_piece(this*.pieces mut&[0]);         // the title bar alone
+    }
+    this*.drawn = .{ .size = this*.logical, .whole = whole, .look = this*.look, .title = this*.title_version };
+};
+
+// A piece's surface and subsurface (changes reach the screen as soon as
+// it commits them: desync).
+State.make_piece := proc(this: *mut Self, piece: *mut Piece) -> bool {
+    if piece*.surface != null { return true }
+    compositor := this*.compositor? orelse return false;
+    manager := this*.subcompositor? orelse return false;
+    parent := this*.surface? orelse return false;
+    surface := make(this, compositor, p.WL_COMPOSITOR_CREATE_SURFACE, p.wl_surface&, KIND_IGNORED)? orelse return false;
+    piece*.surface = surface;
+    piece*.sub = wl_proxy_marshal_flags(manager, p.WL_SUBCOMPOSITOR_GET_SUBSURFACE, p.wl_subsurface&, version_of(manager), 0, usize.from(0), surface, parent);
+    if piece*.sub? => sub: { _ = wl_proxy_marshal_flags(sub, p.WL_SUBSURFACE_SET_DESYNC, null, version_of(sub), 0) }
+    return true;
+};
+
+State.drop_piece := proc(piece: *mut Piece) {
+    for b: in piece*.buffers mut& { Self.drop_buffer(b) }
+    destroy(piece*.sub, p.WL_SUBSURFACE_DESTROY);
+    destroy(piece*.surface, p.WL_SURFACE_DESTROY);
+    piece* = .{ };
+};
+
+// Draws a piece at the scale's whole size (none: hidden).
+State.draw_piece := proc(this: *mut Self, piece: *mut Piece) {
+    surface := piece*.surface? orelse return;
+    version := version_of(surface);
+    if piece*.size[0] == 0 or piece*.size[1] == 0 {
+        _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_ATTACH, null, version, 0, usize.from(0), i32.from(0), i32.from(0));
+        _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version, 0);
+        return;
+    }
+    whole := i32.from(std.math.ceil(this*.scale));
+    pw := piece*.size[0] * u32.from(whole);
+    ph := piece*.size[1] * u32.from(whole);
+    b := piece*.buffers mut&[0];
+    if b*.busy and !piece*.buffers[1].busy { b = piece*.buffers mut&[1] }
+    if !this.fill(b, pw, ph, FORMAT_ARGB8888) { return }
+    count := usize.from(pw) * usize.from(ph);
+    title := this*.title_bytes&[0..this*.title_len];
+    decor.paint(std.heap.allocator, ([*mut]u32).from(b*.memory)[0..count], pw, ph, f32.from(whole), f32.from(piece*.place[0]), f32.from(piece*.place[1]), f32.from(this*.logical[0]), f32.from(this*.logical[1]), this*.look, title, this*.fonts mut&);
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_SET_BUFFER_SCALE, null, version, 0, whole);
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_ATTACH, null, version, 0, b*.proxy?, i32.from(0), i32.from(0));
+    if version >= 4 {
+        _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_DAMAGE_BUFFER, null, version, 0, i32.from(0), i32.from(0), i32.from(pw), i32.from(ph));
+    } else {
+        _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_DAMAGE, null, version, 0, i32.from(0), i32.from(0), i32.from(32767), i32.from(32767));
+    }
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version, 0);
+    b*.busy = true;
+};
+
+// The pointer over a piece of the frame, at (x, y) on it.
+State.frame_pointer := proc(this: *mut Self, surface: ?*mut Proxy, x: f32, y: f32) {
+    for piece: in this*.pieces& {
+        if piece*.surface == surface and surface != null {
+            this*.frame_at = [f32.from(piece*.place[0]) + x, f32.from(piece*.place[1]) + y];
+        }
+    }
+    hit := decor.part_at(this*.look, f32.from(this*.logical[0]), f32.from(this*.logical[1]), this*.frame_at[0], this*.frame_at[1]);
+    other := hit.part != this*.on_frame.part or hit.edges != this*.on_frame.edges;
+    this*.on_frame = hit;
+    if other { this.apply_cursor() }
+    this.hover_frame(hit.part);
+};
+
+// Shades the button the pointer is on.
+State.hover_frame := proc(this: *mut Self, part: decor.Part) {
+    shown: decor.Part = part if part == .close or part == .maximize or part == .minimize else .none;
+    if this*.look.hover == shown { return }
+    this*.look.hover = shown;
+    this.layout_frame();
+    _ = wl_display_flush(this*.display);
+};
+
+// The pointer's look over the frame: resize arrows on the edges.
+frame_cursor := proc(hit: decor.Hit) -> types.Cursor {
+    if hit.part != .edge { return .arrow }
+    switch hit.edges {
+        1, 2 do { return .resize_ns }
+        4, 8 do { return .resize_ew }
+        5, 10 do { return .resize_nwse }
+        6, 9 do { return .resize_nesw }
+        else { return .arrow }
+    }
+};
+
+// A button pressed or let go on the frame: moves, resizes, the buttons
+// (on letting go over the one pressed), the desktop's window menu.
+State.frame_button := proc(this: *mut Self, code: u32, down: bool, serial: u32, time: u32) {
+    top := this*.toplevel? orelse return;
+    seat := this*.seat? orelse return;
+    hit := this*.on_frame;
+    version := version_of(top);
+    if code == 0x110 {                  // left
+        if down {
+            switch hit.part {
+                .title do {
+                    clicks := this*.frame_clicks mut&.press(1, f64.from(time) / 1000.0, this*.frame_at[0], this*.frame_at[1], 0.4, [5.0, 5.0]);
+                    if clicks == 2 {
+                        this.toggle_maximized();
+                    } else {
+                        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_MOVE, null, version, 0, seat, serial);
+                    }
+                }
+                .edge do { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_RESIZE, null, version, 0, seat, serial, hit.edges) }
+                .close, .maximize, .minimize do {
+                    this*.look.pressed = hit.part;
+                    this.layout_frame();
+                }
+                else { }
+            }
+        } else if this*.look.pressed != .none {
+            pressed := this*.look.pressed;
+            this*.look.pressed = .none;
+            this.layout_frame();
+            if pressed == hit.part {
+                switch pressed {
+                    .close do { this.push(.quit) }
+                    .maximize do { this.toggle_maximized() }
+                    .minimize do { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_MINIMIZED, null, version, 0) }
+                    else { }
+                }
+            }
+        }
+    } else if code == 0x111 and down and hit.part == .title {
+        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SHOW_WINDOW_MENU, null, version, 0, seat, serial, i32.from(this*.frame_at[0]), i32.from(this*.frame_at[1]));
+    }
+    _ = wl_display_flush(this*.display);
+};
+
+State.toggle_maximized := proc(this: *mut Self) {
+    top := this*.toplevel? orelse return;
+    if !this*.resizable { return }
+    opcode: u32 = p.XDG_TOPLEVEL_UNSET_MAXIMIZED if this*.states & 1 != 0 else p.XDG_TOPLEVEL_SET_MAXIMIZED;
+    _ = wl_proxy_marshal_flags(top, opcode, null, version_of(top), 0);
+};
+
+// ---- text input (input methods: text-input-v3)
+
+State.start_text := proc(this: *mut Self) {
+    t := this*.text_input? orelse return;
+    on := this*.text_on? orelse return;
+    _ = wl_proxy_marshal_flags(t, p.ZWP_TEXT_INPUT_V3_ENABLE, null, version_of(t), 0);
+    this.place_text(on);
+};
+
+State.place_text := proc(this: *mut Self, on: types.TextInput) {
+    t := this*.text_input? orelse return;
+    k := this*.scale;
+    if on.area[2] > 0.0 or on.area[3] > 0.0 {
+        _ = wl_proxy_marshal_flags(t, p.ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, null, version_of(t), 0, i32.from(on.area[0] / k), i32.from(on.area[1] / k), i32.from(on.area[2] / k), i32.from(on.area[3] / k));
+    }
+    _ = wl_proxy_marshal_flags(t, p.ZWP_TEXT_INPUT_V3_COMMIT, null, version_of(t), 0);
+    this*.text_serial += 1;
+};
+
+State.stop_text := proc(this: *mut Self) {
+    t := this*.text_input? orelse return;
+    _ = wl_proxy_marshal_flags(t, p.ZWP_TEXT_INPUT_V3_DISABLE, null, version_of(t), 0);
+    _ = wl_proxy_marshal_flags(t, p.ZWP_TEXT_INPUT_V3_COMMIT, null, version_of(t), 0);
+    this*.text_serial += 1;
+    if this*.preedit.elems.len > 0 {
+        this*.preedit mut&.clear();
+        this.push(.composition);
+    }
+};
+
+State.on_text_input := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    a := std.heap.allocator;
+    switch opcode {
+        2 do {                          // preedit_string: text, cursor begin, end (bytes)
+            this*.preedit_next mut&.clear();
+            _ = this*.preedit_next mut&.extend(a, text_of(args[0]*.s));
+            this*.preedit_caret = usize.from(std.math.max(args[1]*.i, 0));
+        }
+        3 do {                          // commit_string
+            this*.commit_next mut&.clear();
+            _ = this*.commit_next mut&.extend(a, text_of(args[0]*.s));
+        }
+        5 do {                          // done: what came is the state now
+            if this*.commit_next.elems.len > 0 {
+                chars := std.unicode.code_points(this*.commit_next.elems);
+                while chars mut&.next()? => ch: { this.push(.{ .text = ch }) }
+                this*.commit_next mut&.clear();
+            }
+            if !this*.preedit.elems.eq(this*.preedit_next.elems) {
+                this*.preedit mut&.clear();
+                _ = this*.preedit mut&.extend(a, this*.preedit_next.elems);
+                this.push(.composition);
+            }
+            this*.preedit_next mut&.clear();
+        }
+        else { }
+    }
+};
+
+// ---- the clipboard and drops (data devices)
+
+State.offer_of := proc(this: *mut Self, proxy: ?*mut Proxy) -> ?*mut Offer {
+    x := proxy? orelse return null;
+    for o: in this*.offers mut& { if o*.proxy == x { return o } }
+    return null;
+};
+
+State.forget_offer := proc(this: *mut Self, proxy: ?*mut Proxy) {
+    if this.offer_of(proxy)? => o: {
+        destroy(o*.proxy, p.WL_DATA_OFFER_DESTROY);
+        o* = .{ };
+    }
+};
+
+State.on_mime := proc(this: *mut Self, proxy: *mut Proxy, mime: *[]u8) {
+    o := this.offer_of(proxy)? orelse return;
+    if mime.eq("text/uri-list"&) { o*.uri_list = true }
+    if mime.eq("text/plain;charset=utf-8"&) { o*.utf8 = true }
+    if mime.eq("UTF8_STRING"&) { o*.utf8_string = true }
+    if mime.eq("text/plain"&) { o*.plain = true }
+};
+
+// The text type an offer has that we read (null: none).
+text_mime := proc(o: *Offer) -> ?*str {
+    if o*.utf8 { return "text/plain;charset=utf-8"& }
+    if o*.utf8_string { return "UTF8_STRING"& }
+    if o*.plain { return "text/plain"& }
+    return null;
+};
+
+State.on_data_device := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    k := this*.scale;
+    switch opcode {
+        0 do {                          // data_offer: a new offer, its types follow
+            made := args[0]*.o? orelse return;
+            listen(this, made, KIND_DATA_OFFER);
+            for o: in this*.offers mut& {
+                if o*.proxy == null {
+                    o* = .{ .proxy = made };
+                    return;
+                }
+            }
+            // no room: forget the oldest that isn't in use
+            for o: in this*.offers mut& {
+                if o*.proxy != this*.selection and o*.proxy != this*.drag {
+                    destroy(o*.proxy, p.WL_DATA_OFFER_DESTROY);
+                    o* = .{ .proxy = made };
+                    return;
+                }
+            }
+        }
+        1 do {                          // enter: serial, surface, x, y, offer
+            this*.drag_serial = args[0]*.u;
+            this*.drag = args[4]*.o;
+            this*.drag_at = [unfixed(args[2]*.i) * k, unfixed(args[3]*.i) * k];
+            mime: ?*str = null;
+            if this.offer_of(this*.drag)? => o: { mime = "text/uri-list"& if o*.uri_list else text_mime(o) }
+            this.accept_drag(mime);
+            if mime != null { this.push(.{ .drag_over = this*.drag_at }) }
+        }
+        2 do {                          // leave
+            if this.offer_of(this*.drag)? => o: {
+                if o*.uri_list or text_mime(o) != null { this.push(.drag_left) }
+            }
+            if this*.drag != this*.selection { this.forget_offer(this*.drag) }
+            this*.drag = null;
+        }
+        3 do {                          // motion: time, x, y
+            this*.drag_at = [unfixed(args[1]*.i) * k, unfixed(args[2]*.i) * k];
+            if this.offer_of(this*.drag)? => o: {
+                if o*.uri_list or text_mime(o) != null { this.push(.{ .drag_over = this*.drag_at }) }
+            }
+        }
+        4 do { this.on_drop() }         // drop
+        5 do {                          // selection: the clipboard's offer (or none)
+            if this*.selection != this*.drag { this.forget_offer(this*.selection) }
+            this*.selection = args[0]*.o;
+        }
+        else { }
+    }
+};
+
+State.accept_drag := proc(this: *mut Self, mime: ?*str) {
+    offer := this*.drag? orelse return;
+    version := version_of(offer);
+    if mime? => m: {
+        _ = wl_proxy_marshal_flags(offer, p.WL_DATA_OFFER_ACCEPT, null, version, 0, this*.drag_serial, m.ptr);
+    } else {
+        _ = wl_proxy_marshal_flags(offer, p.WL_DATA_OFFER_ACCEPT, null, version, 0, this*.drag_serial, usize.from(0));
+    }
+    if version >= 3 {
+        copy: u32 = 1;
+        _ = wl_proxy_marshal_flags(offer, p.WL_DATA_OFFER_SET_ACTIONS, null, version, 0, copy if mime != null else u32.from(0), copy if mime != null else u32.from(0));
+    }
+};
+
+State.on_drop := proc(this: *mut Self) {
+    o := this.offer_of(this*.drag)? orelse return;
+    a := std.heap.allocator;
+    got := false;
+    uri := o*.uri_list;
+    mime: ?*str = "text/uri-list"& if uri else text_mime(o);
+    if mime? => m: {
+        if this.receive(a, o*.proxy?, m)? => bytes: {
+            this*.file_list mut&.clear();
+            got = this*.file_list mut&.add_uri_list(a, bytes) if uri else this*.file_list mut&.add_text(a, bytes);
+            a.free(bytes);
+        }
+    }
+    offer := o*.proxy?;
+    if version_of(offer) >= 3 and got { _ = wl_proxy_marshal_flags(offer, p.WL_DATA_OFFER_FINISH, null, version_of(offer), 0) }
+    this.forget_offer(offer);
+    this*.drag = null;
+    this.push(.{ .drop = this*.drag_at } if got else .drag_left);
+};
+
+// An offer's bytes as `mime` (a pipe the other program writes into; a
+// second at most), allocated with `a`. Null when none came.
+State.receive := proc(this: *mut Self, a: Allocator, offer: *mut Proxy, mime: *str) -> ?*mut []u8 {
+    fds: [2]c.int = [-1, -1];
+    if pipe2(fds mut&, O_CLOEXEC) != 0 { return null }
+    // (a 0 after the type: libwayland reads it as a C string)
+    name: [128]u8 = [0].repeat(128);
+    if mime.len >= name.len { _ = close(fds[0]); _ = close(fds[1]); return null }
+    std.mem.copy(name mut&[0..mime.len], mime);
+    _ = wl_proxy_marshal_flags(offer, p.WL_DATA_OFFER_RECEIVE, null, version_of(offer), 0, name&[0..].ptr, fds[1]);
+    _ = close(fds[1]);
+    _ = wl_display_flush(this*.display);
+    out: std.List(u8) = .{ };
+    deadline := clock.seconds() + 1.0;
+    chunk: [4096]u8 = undefined;
+    while true {
+        left := deadline - clock.seconds();
+        if left <= 0.0 { break }
+        one := [evdev.PollFd{ .fd = fds[0], .events = evdev.POLLIN, .revents = 0 }];
+        if poll(one mut&[0..].ptr, 1, c.int.from(i32.from(left * 1000.0) + 1)) <= 0 { break }
+        n := read(fds[0], chunk mut&[0..].ptr, chunk.len);
+        if n <= 0 { break }
+        if !out mut&.extend(a, chunk&[0..usize.from(n)]).ok { break }
+    }
+    _ = close(fds[0]);
+    if out.elems.len == 0 {
+        out mut&.drop(a);
+        return null;
+    }
+    return out mut&.to_owned_slice(a).ok orelse null;
+};
+
+// What we put on the clipboard, given to the program pasting it.
+State.on_source := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
+    switch opcode {
+        1 do {                          // send: mime type, fd
+            fd := args[1]*.h;
+            if this*.copied? => text: {
+                at: usize = 0;
+                while at < text.len {
+                    n := write(fd, text[at..].ptr, text.len - at);
+                    if n <= 0 { break }
+                    at += usize.from(n);
+                }
+            }
+            _ = close(fd);
+        }
+        2 do {                          // cancelled: another program's clipboard now
+            if this*.source == proxy {
+                this*.source = null;
+                if this*.copied? => text: { std.heap.allocator.free(text) }
+                this*.copied = null;
+            }
+            destroy(proxy, p.WL_DATA_SOURCE_DESTROY);
+        }
+        else { }
+    }
+};
+
+// ---- the window
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    if !linked {
+        p.link();
+        linked = true;
+    }
+    display := wl_display_connect(null)? orelse return .{ .no_display = "can't connect to the Wayland compositor (is WAYLAND_DISPLAY set?)"& };
+    a := std.heap.allocator;
+    state: *mut State = undefined;
+    if a.create(State).ok => made: {
+        state = made;
+    } else {
+        wl_display_disconnect(display);
+        return .out_of_memory;
+    }
+    state* = .{ .display = display };
+    this := Self{ .s = state };
+    state*.scaled = options.scaled;
+    state*.resizable = options.resizable;
+    state*.min_size = options.min_size;
+    state*.max_size = options.max_size;
+    state*.borderless = options.borderless;
+    state*.registry = wl_proxy_marshal_flags(display, p.WL_DISPLAY_GET_REGISTRY, p.wl_registry&, version_of(display), 0, usize.from(0));
+    if state*.registry? => r: { listen(state, r, KIND_REGISTRY) }
+    _ = wl_display_roundtrip(display);      // the globals
+    _ = wl_display_roundtrip(display);      // what binding them said (the seat's capabilities, outputs)
+    if state*.compositor == null or state*.wm_base == null or state*.shm == null { return this mut&.fail("the Wayland compositor has no xdg-shell"&) }
+    compositor := state*.compositor?;
+    state*.surface = make(state, compositor, p.WL_COMPOSITOR_CREATE_SURFACE, p.wl_surface&, KIND_SURFACE);
+    if state*.surface == null { return this mut&.fail("can't make a Wayland surface"&) }
+    surface := state*.surface?;
+    if state*.fractional_manager? => m: {
+        state*.fractional = wl_proxy_marshal_flags(m, p.WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE, p.wp_fractional_scale_v1&, version_of(m), 0, usize.from(0), surface);
+        if state*.fractional? => f: { listen(state, f, KIND_FRACTIONAL) }
+    }
+    if state*.viewporter? => v: {
+        state*.viewport = wl_proxy_marshal_flags(v, p.WP_VIEWPORTER_GET_VIEWPORT, p.wp_viewport&, version_of(v), 0, usize.from(0), surface);
+    }
+    wm := state*.wm_base?;
+    state*.xdg_surface = wl_proxy_marshal_flags(wm, p.XDG_WM_BASE_GET_XDG_SURFACE, p.xdg_surface&, version_of(wm), 0, usize.from(0), surface);
+    if state*.xdg_surface == null { return this mut&.fail("can't make an xdg surface"&) }
+    xs := state*.xdg_surface?;
+    listen(state, xs, KIND_XDG_SURFACE);
+    state*.toplevel = make(state, xs, p.XDG_SURFACE_GET_TOPLEVEL, p.xdg_toplevel&, KIND_TOPLEVEL);
+    if state*.toplevel == null { return this mut&.fail("can't make an xdg toplevel"&) }
+    top := state*.toplevel?;
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_APP_ID, null, version_of(top), 0, "nox\x00"&.ptr);
+    this&.set_title(options.title);
+    // the desktop's decorations, where it draws them
+    if state*.decoration_manager? => m: {
+        state*.decoration = wl_proxy_marshal_flags(m, p.ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION, p.zxdg_toplevel_decoration_v1&, version_of(m), 0, usize.from(0), top);
+        if state*.decoration? => d: {
+            listen(state, d, KIND_DECORATION);
+            mode: u32 = 1 if options.borderless else 2;
+            _ = wl_proxy_marshal_flags(d, p.ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, null, version_of(d), 0, mode);
+        }
+    }
+    // the size: logical units; an unscaled window's pixels are kept once the scale is known
+    state*.pixels_asked = options.size;
+    state*.logical = [std.math.max(options.size[0], 1), std.math.max(options.size[1], 1)];
+    state*.area = state*.logical;
+    state.set_limits();
+    if options.fullscreen { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_FULLSCREEN, null, version_of(top), 0, usize.from(0)) }
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0);
+    // until the first configure: then the window can be drawn
+    tries := 0;
+    while !state*.configured and tries < 50 {
+        if wl_display_roundtrip(display) < 0 { break }
+        tries += 1;
+    }
+    if !state*.configured { return this mut&.fail("the Wayland compositor didn't configure the window"&) }
+    _ = wl_display_roundtrip(display);      // the scale it has
+    state*.count = 0;                       // (what that said, the window starts with)
+    // gamepad mappings: Linux's lines, and SDL's variable's
+    state*.pads.platform = "Linux"&;
+    if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
+        _ = state*.pads mut&.add_mappings(lines);
+    }
+    return this;
+};
+
+// Closes what was opened, and says why.
+Window.fail := proc(this: *mut Self, why: *str) -> Result(MediaError, Self) {
+    this.close();
+    return .{ .no_display = why };
+};
+
+Window.close := proc(this: *mut Self) {
+    s := this*.s;
+    a := std.heap.allocator;
+    if s*.captured { s.capture(false) }
+    s*.evdev mut&.close_all();
+    s*.pads.mappings mut&.drop();
+    s*.hid mut&.close_all();
+    s*.sound_watch mut&.close();
+    s*.file_list mut&.drop(a);
+    s*.portal mut&.close();
+    s*.preedit mut&.drop(a);
+    s*.preedit_next mut&.drop(a);
+    s*.commit_next mut&.drop(a);
+    if s*.copied? => text: { a.free(text) }
+    if s*.keys? => k: { a.destroy(k) }
+    for b: in s*.buffers mut& { State.drop_buffer(b) }
+    State.drop_buffer(s*.cursor_buffer mut&);
+    for piece: in s*.pieces mut& { State.drop_piece(piece) }
+    s*.fonts mut&.drop(a);
+    destroy(s*.inhibitor, p.ZWP_IDLE_INHIBITOR_V1_DESTROY);
+    destroy(s*.decoration, p.ZXDG_TOPLEVEL_DECORATION_V1_DESTROY);
+    destroy(s*.viewport, p.WP_VIEWPORT_DESTROY);
+    destroy(s*.fractional, p.WP_FRACTIONAL_SCALE_V1_DESTROY);
+    destroy(s*.toplevel, p.XDG_TOPLEVEL_DESTROY);
+    destroy(s*.xdg_surface, p.XDG_SURFACE_DESTROY);
+    destroy(s*.surface, p.WL_SURFACE_DESTROY);
+    destroy(s*.cursor_surface, p.WL_SURFACE_DESTROY);
+    _ = wl_display_flush(s*.display);
+    wl_display_disconnect(s*.display);
+    a.destroy(s);
+};
+
+Window.set_title := proc(this: *Self, title: *str) {
+    s := this*.s;
+    // kept for the title bar media draws (cut at a whole character)
+    n := std.math.min(title.len, s*.title_bytes.len);
+    while n > 0 and n < title.len and title[n]* & 0xc0 == 0x80 { n -= 1 }
+    std.mem.copy(s*.title_bytes mut&[0..n], title[0..n]);
+    s*.title_len = n;
+    s*.title_version += 1;
+    s.layout_frame();
+    top := s*.toplevel? orelse return;
+    a := std.heap.allocator;
+    text := f"{title}\x00".allocate(a).ok orelse return;
+    defer a.free(text);
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_TITLE, null, version_of(top), 0, text.ptr);
+};
+
+// The size of the drawable area, in pixels.
+Window.size := proc(this: *Self) -> [2]u32 {
+    return this*.s*.area;
+};
+
+// How many of the window's pixels a normal pixel takes: the scale the
+// compositor gives the window (fractional where it can). A `.scale`
+// event says when it changes.
+Window.scale := proc(this: *Self) -> f32 {
+    return this*.s*.scale;
+};
+
+State.set_limits := proc(this: *mut Self) {
+    top := this*.toplevel? orelse return;
+    k := 1.0 if this*.scaled else 1.0 / this*.scale;
+    min := [u32.from(f32.from(this*.min_size[0]) * k + 0.5), u32.from(f32.from(this*.min_size[1]) * k + 0.5)];
+    max := [u32.from(f32.from(this*.max_size[0]) * k + 0.5), u32.from(f32.from(this*.max_size[1]) * k + 0.5)];
+    if !this*.resizable {
+        min = this*.logical;
+        max = this*.logical;
+    }
+    // the limits are the frame's: with the title bar media draws
+    if this*.framed {
+        if min[1] > 0 { min[1] += u32.from(decor.BAR) }
+        if max[1] > 0 { max[1] += u32.from(decor.BAR) }
+    }
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_MIN_SIZE, null, version_of(top), 0, i32.from(min[0]), i32.from(min[1]));
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_MAX_SIZE, null, version_of(top), 0, i32.from(max[0]), i32.from(max[1]));
+};
+
+Window.fullscreen := proc(this: *Self, on: bool) {
+    top := this*.s*.toplevel? orelse return;
+    if on {
+        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_FULLSCREEN, null, version_of(top), 0, usize.from(0));
+    } else {
+        _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_UNSET_FULLSCREEN, null, version_of(top), 0);
+    }
+    _ = wl_display_flush(this*.s*.display);
+};
+
+// Wayland doesn't tell programs where their windows are: [0, 0].
+Window.position := proc(this: *Self) -> [2]i32 {
+    _ = this;
+    return [0, 0];
+};
+
+// Wayland doesn't let programs place their windows: nothing happens.
+Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
+    _ = this;
+    _ = x;
+    _ = y;
+};
+
+Window.resize := proc(this: *mut Self, width: u32, height: u32) {
+    s := this*.s;
+    if s*.is_fullscreen or s*.shown != 0 { return }
+    k := 1.0 if s*.scaled else s*.scale;
+    s*.logical = [std.math.max(u32.from(f32.from(width) / k + 0.5), 1), std.math.max(u32.from(f32.from(height) / k + 0.5), 1)];
+    s*.floating = s*.logical;
+    if !s*.resizable { s.set_limits() }
+    s.update_area();
+    s.layout_frame();
+};
+
+Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
+    s := this*.s;
+    s*.min_size = min;
+    s*.max_size = max;
+    s.set_limits();
+    if s*.surface? => surface: { _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0) }
+    _ = wl_display_flush(s*.display);
+};
+
+Window.minimize := proc(this: *mut Self) {
+    top := this*.s*.toplevel? orelse return;
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_MINIMIZED, null, version_of(top), 0);
+    _ = wl_display_flush(this*.s*.display);
+};
+
+Window.maximize := proc(this: *mut Self) {
+    top := this*.s*.toplevel? orelse return;
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_MAXIMIZED, null, version_of(top), 0);
+    _ = wl_display_flush(this*.s*.display);
+};
+
+Window.restore := proc(this: *mut Self) {
+    top := this*.s*.toplevel? orelse return;
+    _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_UNSET_MAXIMIZED, null, version_of(top), 0);
+    _ = wl_display_flush(this*.s*.display);
+};
+
+Window.set_borderless := proc(this: *mut Self, on: bool) {
+    s := this*.s;
+    s*.borderless = on;
+    s.layout_frame();
+    if s*.surface? => surface: { _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version_of(surface), 0) }
+    _ = wl_display_flush(s*.display);
+    d := s*.decoration? orelse return;
+    mode: u32 = 1 if on else 2;
+    _ = wl_proxy_marshal_flags(d, p.ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE, null, version_of(d), 0, mode);
+    _ = wl_display_flush(s*.display);
+};
+
+// Wayland has no "above others" for programs to ask: nothing happens.
+Window.set_on_top := proc(this: *mut Self, on: bool) {
+    _ = this;
+    _ = on;
+};
+
+// The window's icon (xdg-toplevel-icon, where the compositor has it).
+Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    s := this*.s;
+    manager := s*.icon_manager? orelse return;
+    top := s*.toplevel? orelse return;
+    count := usize.from(width) * usize.from(height);
+    if width == 0 or width != height or width > 512 or pixels.len < count { return }
+    b := Buffer{ };
+    if !s.fill(b mut&, width, height, FORMAT_ARGB8888) { return }
+    std.mem.copy(([*mut]u32).from(b.memory)[0..count], pixels[0..count]);
+    icon := wl_proxy_marshal_flags(manager, p.XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON, p.xdg_toplevel_icon_v1&, version_of(manager), 0, usize.from(0))? orelse return;
+    _ = wl_proxy_marshal_flags(icon, p.XDG_TOPLEVEL_ICON_V1_ADD_BUFFER, null, version_of(icon), 0, b.proxy?, i32.from(1));
+    _ = wl_proxy_marshal_flags(manager, p.XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON, null, version_of(manager), 0, top, icon);
+    destroy(icon, p.XDG_TOPLEVEL_ICON_V1_DESTROY);
+    _ = wl_display_roundtrip(s*.display);
+    State.drop_buffer(b mut&);
+};
+
+// Asks for attention (xdg-activation: a token, then activate).
+Window.flash := proc(this: *mut Self) {
+    s := this*.s;
+    if s*.focused or s*.token != null { return }
+    act := s*.activation? orelse return;
+    token := make(s, act, p.XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN, p.xdg_activation_token_v1&, KIND_TOKEN)? orelse return;
+    s*.token = token;
+    if s*.surface? => surface: { _ = wl_proxy_marshal_flags(token, p.XDG_ACTIVATION_TOKEN_V1_SET_SURFACE, null, version_of(token), 0, surface) }
+    _ = wl_proxy_marshal_flags(token, p.XDG_ACTIVATION_TOKEN_V1_COMMIT, null, version_of(token), 0);
+    _ = wl_display_flush(s*.display);
+};
+
+// Keeps the screen on while the window shows (idle inhibit).
+Window.keep_awake := proc(this: *mut Self, on: bool) {
+    s := this*.s;
+    if on == (s*.inhibitor != null) { return }
+    if on {
+        manager := s*.idle_manager? orelse return;
+        s*.inhibitor = wl_proxy_marshal_flags(manager, p.ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR, p.zwp_idle_inhibitor_v1&, version_of(manager), 0, usize.from(0), s*.surface?);
+    } else {
+        destroy(s*.inhibitor, p.ZWP_IDLE_INHIBITOR_V1_DESTROY);
+        s*.inhibitor = null;
+    }
+    _ = wl_display_flush(s*.display);
+};
+
+// The screens (outputs): their places and sizes in the compositor's
+// units scaled to pixels, as xdg-output gives them where it can.
+Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []types.Screen {
+    s := this*.s;
+    n: usize = 0;
+    for o: in s*.outputs& {
+        if o*.proxy == null or n == out.len { continue }
+        k := f32.from(std.math.max(o*.scale, 1));
+        size := o*.logical if o*.logical[0] > 0 else [i32.from(f32.from(o*.mode[0]) / k), i32.from(f32.from(o*.mode[1]) / k)];
+        bounds := [o*.position[0], o*.position[1], size[0], size[1]];
+        screen := types.Screen{ .bounds = bounds, .usable = bounds, .scale = k, .refresh = f32.from(o*.refresh) / 1000.0, .primary = n == 0 };
+        screen mut&.set_name(o*.name_bytes&[0..o*.name_len]);
+        out[n]* = screen;
+        n += 1;
+    }
+    return out[0..n];
+};
+
+// Holds the pointer (it stops moving, hidden; `.motion` events still say
+// how it is moved): relative pointer + locked pointer.
+Window.capture := proc(this: *mut Self, on: bool) {
+    this*.s.capture(on);
+};
+
+State.capture := proc(this: *mut Self, on: bool) {
+    if on == this*.captured { return }
+    pointer := this*.pointer? orelse return;
+    if on {
+        constraints := this*.constraints? orelse return;
+        this*.locked = wl_proxy_marshal_flags(constraints, p.ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, p.zwp_locked_pointer_v1&, version_of(constraints), 0, usize.from(0), this*.surface?, pointer, usize.from(0), u32.from(2));
+        if this*.relative_manager? => m: {
+            this*.relative = make_with(this, m, p.ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER, p.zwp_relative_pointer_v1&, KIND_RELATIVE, pointer);
+        }
+        this*.captured = true;
+    } else {
+        destroy(this*.locked, p.ZWP_LOCKED_POINTER_V1_DESTROY);
+        destroy(this*.relative, p.ZWP_RELATIVE_POINTER_V1_DESTROY);
+        this*.locked = null;
+        this*.relative = null;
+        this*.captured = false;
+    }
+    this.apply_cursor();
+    _ = wl_display_flush(this*.display);
+};
+
+// A request making an object from another one.
+make_with := proc(state: *mut State, parent: *mut Proxy, opcode: u32, interface: *Interface, kind: u8, other: *mut Proxy) -> ?*mut Proxy {
+    made := wl_proxy_marshal_flags(parent, opcode, interface, version_of(parent), 0, usize.from(0), other)? orelse return null;
+    listen(state, made, kind);
+    return made;
+};
+
+// How the pointer looks over the window (while it isn't captured).
+Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
+    s := this*.s;
+    if shape == s*.shape { return }
+    s*.shape = shape;
+    s.apply_cursor();
+    _ = wl_display_flush(s*.display);
+};
+
+// A text field has the keyboard (`input`), or none has (null): the
+// compositor's input method is told (text-input-v3).
+Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
+    s := this*.s;
+    was_on := s*.text_on != null;
+    s*.text_on = input;
+    if input? => t: {
+        if s*.focused {
+            if was_on { s.place_text(t) } else { s.start_text() }
+        }
+    } else if was_on and s*.focused {
+        s.stop_text();
+    }
+    _ = wl_display_flush(s*.display);
+};
+
+// The text the input method is composing (see `TextInput.inline`).
+Window.composition := proc(this: *Self) -> types.Composition {
+    s := this*.s;
+    text := s*.preedit.elems;
+    return .{ .text = (*str).from_unchecked(text), .caret = std.math.min(s*.preedit_caret, text.len) };
+};
+
+// Moves the pointer to `x`, `y` in the window, in pixels (pointer-warp,
+// where the compositor has it). False when it can't.
+Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
+    s := this*.s;
+    warper := s*.warper? orelse return false;
+    pointer := s*.pointer? orelse return false;
+    if !s*.inside { return false }
+    k := s*.scale;
+    _ = wl_proxy_marshal_flags(warper, p.WP_POINTER_WARP_V1_WARP_POINTER, null, version_of(warper), 0, s*.surface?, pointer, fixed(x / k), fixed(y / k), s*.pointer_serial);
+    _ = wl_display_flush(s*.display);
+    s*.position = [x, y];
+    s.push(.{ .motion = .{ .x = x, .y = y, .dx = 0.0, .dy = 0.0 } });
+    return true;
+};
+
+Window.handle := proc(this: *Self) -> WindowHandle {
+    s := this*.s;
+    return .{ .wayland = .{ .display = ([*mut]u8).from(s*.display), .surface = ([*mut]u8).from(s*.surface?) } };
+};
+
+// Shows a picture made on the processor: `pixels` holds `width` x
+// `height` colours, rows from the top, each 0xRRGGBB (the top byte is
+// ignored). It covers the window (a picture of another size is scaled to
+// it where the compositor can).
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
+    s := this*.s;
+    surface := s*.surface? orelse return;
+    if width == 0 or height == 0 { return }
+    // a buffer the compositor isn't reading
+    chosen: ?*mut Buffer = null;
+    for b: in s*.buffers mut& {
+        if !b*.busy and chosen == null { chosen = b }
+    }
+    // paced by the compositor: the last picture shown first (as a swap
+    // interval of 1 would), a twentieth of a second at most (a hidden
+    // window gets no frame callbacks)
+    if s*.frame != null {
+        deadline := clock.seconds() + 0.05;
+        while s*.frame != null {
+            left := deadline - clock.seconds();
+            if left <= 0.0 { break }
+            s.pump(i32.from(left * 1000.0) + 1);
+        }
+        chosen = null;
+        for b: in s*.buffers mut& {
+            if !b*.busy and chosen == null { chosen = b }
+        }
+    }
+    b := chosen? orelse return;         // all three in use: this frame is dropped
+    if !s.fill(b, width, height, FORMAT_XRGB8888) { return }
+    std.mem.copy(([*mut]u32).from(b*.memory)[0..usize.from(width) * usize.from(height)], pixels[0..usize.from(width) * usize.from(height)]);
+    version := version_of(surface);
+    if s*.viewport? => v: {
+        _ = wl_proxy_marshal_flags(v, p.WP_VIEWPORT_SET_DESTINATION, null, version_of(v), 0, i32.from(s*.logical[0]), i32.from(s*.logical[1]));
+    } else {
+        whole := i32.from(s*.scale);
+        if whole >= 1 { _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_SET_BUFFER_SCALE, null, version, 0, whole) }
+    }
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_ATTACH, null, version, 0, b*.proxy?, i32.from(0), i32.from(0));
+    if version >= 4 {
+        _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_DAMAGE_BUFFER, null, version, 0, i32.from(0), i32.from(0), i32.from(width), i32.from(height));
+    } else {
+        _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_DAMAGE, null, version, 0, i32.from(0), i32.from(0), i32.from(32767), i32.from(32767));
+    }
+    if s*.frame == null { s*.frame = make(s, surface, p.WL_SURFACE_FRAME, p.wl_callback&, KIND_FRAME) }
+    _ = wl_proxy_marshal_flags(surface, p.WL_SURFACE_COMMIT, null, version, 0);
+    b*.busy = true;
+    _ = wl_display_flush(s*.display);
+};
+
+// ---- events
+
+// Reads what the compositor sent (waiting up to `ms` milliseconds for
+// it, and for the gamepads and the rest) and runs it through the
+// dispatcher.
+State.pump := proc(this: *mut Self, ms: i32) {
+    display := this*.display;
+    while wl_display_prepare_read(display) != 0 { _ = wl_display_dispatch_pending(display) }
+    _ = wl_display_flush(display);
+    fds: [1 + evdev.MAX_DEVICES + 3]evdev.PollFd = undefined;
+    fds[0] = .{ .fd = wl_display_get_fd(display), .events = evdev.POLLIN, .revents = 0 };
+    count: usize = 1;
+    if ms != 0 {
+        count = this*.evdev&.fds(fds mut&[0..fds.len - 2], 1);
+        dialog := this*.portal&.fd();
+        if dialog >= 0 {
+            fds[count] = .{ .fd = c.int.from(dialog), .events = evdev.POLLIN, .revents = 0 };
+            count += 1;
+        }
+        cards := this*.sound_watch.fd;
+        if cards >= 0 {
+            fds[count] = .{ .fd = cards, .events = evdev.POLLIN, .revents = 0 };
+            count += 1;
+        }
+    }
+    _ = poll(fds mut&[0..].ptr, c.ulong.from(count), c.int.from(ms));
+    if fds[0].revents != 0 {
+        _ = wl_display_read_events(display);
+    } else {
+        wl_display_cancel_read(display);
+    }
+    _ = wl_display_dispatch_pending(display);
+};
+
+// Takes the events that came since the last call, as many as `events`
+// holds (the rest wait for the next call), and returns them.
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, false);
+};
+
+// Like `poll`, but waits until at least one event comes.
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, true);
+};
+
+Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
+    s := this*.s;
+    _ = s*.sound_watch mut&.start();
+    s.pump(0);
+    while wait and s*.count == 0 and s*.pads.queued == 0 {
+        if wl_display_get_error(s*.display) != 0 { break }
+        // until the next repeat, else a second (new pads are looked for meanwhile)
+        ms: i32 = 8 if s*.hid&.any() else 1000;
+        if s*.repeat_code != 0 {
+            left := i32.from((s*.repeat_at - clock.seconds()) * 1000.0) + 1;
+            ms = std.math.clamp(left, 0, ms);
+        }
+        s.pump(ms);
+        s.repeat_keys(clock.seconds());
+        s*.hid mut&.update(s*.pads mut&, clock.seconds());
+        s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
+        if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
+        if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
+    }
+    s.repeat_keys(clock.seconds());
+    if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
+    if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
+    n: usize = 0;
+    while n < events.len {
+        e := s.pop()? orelse break;
+        events[n]* = e;
+        n += 1;
+    }
+    _ = wl_display_flush(s*.display);
+    s*.pads mut&.focus(s*.focused);
+    s*.hid mut&.update(s*.pads mut&, clock.seconds());
+    s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
+    n = s*.pads mut&.take(events, n);
+    return events[0..n];
+};
+
+// ---- gamepads and joysticks: as on X11 (evdev, hidraw)
+
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    return this*.s*.pads&.gamepads();
+};
+
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    return this*.s*.pads&.joysticks();
+};
+
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    return this*.s*.evdev mut&.force(joystick, force);
+};
+
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    return this*.s*.evdev mut&.autocenter(joystick, strength, gain);
+};
+
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    return this*.s*.pads mut&.add_mappings(text);
+};
+
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    s := this*.s;
+    if s*.hid mut&.rumble(pad, low, high, duration, clock.seconds()) { return true }
+    return s*.evdev mut&.rumble(s*.pads&, pad, low, high, duration);
+};
+
+Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
+    return this*.s*.hid mut&.rumble_hd(pad, side, bands, duration, clock.seconds());
+};
+
+Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
+    return this*.s*.hid mut&.light(pad, r, g, b);
+};
+
+Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
+    return this*.s*.hid mut&.player(pad, n);
+};
+
+Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
+    return this*.s*.hid mut&.trigger_effect(pad, which, effect);
+};
+
+// ---- the clipboard
+
+// Puts `text` on the clipboard: the window keeps a copy and gives it to
+// the programs that paste, while the clipboard is its.
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    s := this*.s;
+    a := std.heap.allocator;
+    manager := s*.data_manager? orelse return .{ .window = "the compositor has no clipboard"& };
+    device := s*.data_device? orelse return .{ .window = "no seat for the clipboard"& };
+    copy := a.dupe_str(text).ok orelse return .out_of_memory;
+    if s*.copied? => old: { a.free(old) }
+    s*.copied = copy;
+    source := make(s, manager, p.WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, p.wl_data_source&, KIND_DATA_SOURCE)? orelse return .{ .window = "can't offer the text"& };
+    for mime: in ["text/plain;charset=utf-8\x00"&, "UTF8_STRING\x00"&, "text/plain\x00"&] {
+        _ = wl_proxy_marshal_flags(source, p.WL_DATA_SOURCE_OFFER, null, version_of(source), 0, mime.ptr);
+    }
+    _ = wl_proxy_marshal_flags(device, p.WL_DATA_DEVICE_SET_SELECTION, null, version_of(device), 0, source, s*.serial);
+    if s*.source? => old: {
+        if old != source { destroy(old, p.WL_DATA_SOURCE_DESTROY) }
+    }
+    s*.source = source;
+    _ = wl_display_flush(s*.display);
+    return .ok;
+};
+
+// The clipboard's text (allocated with `a`), null if it holds none.
+// Another program's comes through a pipe: this waits for it, a second at
+// most.
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    s := this*.s;
+    if s*.copied? => text: {
+        return a.dupe_str(text).ok orelse return .out_of_memory;
+    }
+    s.pump(0);
+    o := s.offer_of(s*.selection)? orelse return null;
+    mime := text_mime(o)? orelse return null;
+    bytes := s.receive(a, o*.proxy?, mime)? orelse return null;
+    return types.clipboard_text(a, bytes)? orelse return .out_of_memory;      // (takes `bytes`)
+};
+
+// What was dropped last.
+Window.files := proc(this: *mut Self) -> types.Files {
+    return this*.s*.file_list mut&.files(std.heap.allocator);
+};
+
+// The bytes of the `i`th file dropped (or chosen), allocated with `a`.
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    files := this.files();
+    if i >= files.paths.len { return .{ .file = "no such file"& } }
+    return std.fs.read_file(std.Stream.blocking(), a, files.paths[i]*).ok orelse return .{ .file = "can't read the file"& };
+};
+
+// ---- file dialogs and links: the desktop portal, as on X11
+
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    s := this*.s;
+    if s*.portal.waiting { return .{ .file = "a file dialog is already open"& } }
+    if s*.portal mut&.open(""&, dialog) { return .ok }
+    got := portal.run_fallback_dialog(dialog, s*.file_list mut&)? orelse return .{ .file = "no file dialog here: no desktop portal, zenity or kdialog"& };
+    s.push(.{ .chosen = got });
+    return .ok;
+};
+
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    if this*.s*.portal mut&.open_uri(""&, url) { return .ok }
+    if !portal.xdg_open(url) { return .{ .window = "can't open the link"& } }
+    return .ok;
+};

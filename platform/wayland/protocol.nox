@@ -1,0 +1,1977 @@
+// Made by tools/wayland_protocols.nox from cursor-shape-v1.xml fractional-scale-v1.xml idle-inhibit-unstable-v1.xml pointer-constraints-unstable-v1.xml pointer-warp-v1.xml primary-selection-unstable-v1.xml relative-pointer-unstable-v1.xml tablet-v2.xml text-input-unstable-v3.xml viewporter.xml wayland.xml xdg-activation-v1.xml xdg-decoration-unstable-v1.xml xdg-output-unstable-v1.xml xdg-shell.xml xdg-toplevel-icon-v1.xml
+// (platform/wayland/): don't change it by hand.
+c := import("c");
+
+export {
+    Message,
+    Interface,
+    link,
+    wp_cursor_shape_manager_v1,
+    WP_CURSOR_SHAPE_MANAGER_V1_DESTROY,
+    WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER,
+    WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2,
+    wp_cursor_shape_device_v1,
+    WP_CURSOR_SHAPE_DEVICE_V1_DESTROY,
+    WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE,
+    wp_fractional_scale_manager_v1,
+    WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY,
+    WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE,
+    wp_fractional_scale_v1,
+    WP_FRACTIONAL_SCALE_V1_DESTROY,
+    WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE_EVENT,
+    zwp_idle_inhibit_manager_v1,
+    ZWP_IDLE_INHIBIT_MANAGER_V1_DESTROY,
+    ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR,
+    zwp_idle_inhibitor_v1,
+    ZWP_IDLE_INHIBITOR_V1_DESTROY,
+    zwp_pointer_constraints_v1,
+    ZWP_POINTER_CONSTRAINTS_V1_DESTROY,
+    ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+    ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER,
+    zwp_locked_pointer_v1,
+    ZWP_LOCKED_POINTER_V1_DESTROY,
+    ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+    ZWP_LOCKED_POINTER_V1_SET_REGION,
+    ZWP_LOCKED_POINTER_V1_LOCKED_EVENT,
+    ZWP_LOCKED_POINTER_V1_UNLOCKED_EVENT,
+    zwp_confined_pointer_v1,
+    ZWP_CONFINED_POINTER_V1_DESTROY,
+    ZWP_CONFINED_POINTER_V1_SET_REGION,
+    ZWP_CONFINED_POINTER_V1_CONFINED_EVENT,
+    ZWP_CONFINED_POINTER_V1_UNCONFINED_EVENT,
+    wp_pointer_warp_v1,
+    WP_POINTER_WARP_V1_DESTROY,
+    WP_POINTER_WARP_V1_WARP_POINTER,
+    zwp_primary_selection_device_manager_v1,
+    ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE,
+    ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE,
+    ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_DESTROY,
+    zwp_primary_selection_device_v1,
+    ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION,
+    ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY,
+    ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER_EVENT,
+    ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION_EVENT,
+    zwp_primary_selection_offer_v1,
+    ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE,
+    ZWP_PRIMARY_SELECTION_OFFER_V1_DESTROY,
+    ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER_EVENT,
+    zwp_primary_selection_source_v1,
+    ZWP_PRIMARY_SELECTION_SOURCE_V1_OFFER,
+    ZWP_PRIMARY_SELECTION_SOURCE_V1_DESTROY,
+    ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND_EVENT,
+    ZWP_PRIMARY_SELECTION_SOURCE_V1_CANCELLED_EVENT,
+    zwp_relative_pointer_manager_v1,
+    ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY,
+    ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER,
+    zwp_relative_pointer_v1,
+    ZWP_RELATIVE_POINTER_V1_DESTROY,
+    ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION_EVENT,
+    zwp_tablet_manager_v2,
+    ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT,
+    ZWP_TABLET_MANAGER_V2_DESTROY,
+    zwp_tablet_seat_v2,
+    ZWP_TABLET_SEAT_V2_DESTROY,
+    ZWP_TABLET_SEAT_V2_TABLET_ADDED_EVENT,
+    ZWP_TABLET_SEAT_V2_TOOL_ADDED_EVENT,
+    ZWP_TABLET_SEAT_V2_PAD_ADDED_EVENT,
+    zwp_tablet_tool_v2,
+    ZWP_TABLET_TOOL_V2_SET_CURSOR,
+    ZWP_TABLET_TOOL_V2_DESTROY,
+    ZWP_TABLET_TOOL_V2_TYPE_EVENT,
+    ZWP_TABLET_TOOL_V2_HARDWARE_SERIAL_EVENT,
+    ZWP_TABLET_TOOL_V2_HARDWARE_ID_WACOM_EVENT,
+    ZWP_TABLET_TOOL_V2_CAPABILITY_EVENT,
+    ZWP_TABLET_TOOL_V2_DONE_EVENT,
+    ZWP_TABLET_TOOL_V2_REMOVED_EVENT,
+    ZWP_TABLET_TOOL_V2_PROXIMITY_IN_EVENT,
+    ZWP_TABLET_TOOL_V2_PROXIMITY_OUT_EVENT,
+    ZWP_TABLET_TOOL_V2_DOWN_EVENT,
+    ZWP_TABLET_TOOL_V2_UP_EVENT,
+    ZWP_TABLET_TOOL_V2_MOTION_EVENT,
+    ZWP_TABLET_TOOL_V2_PRESSURE_EVENT,
+    ZWP_TABLET_TOOL_V2_DISTANCE_EVENT,
+    ZWP_TABLET_TOOL_V2_TILT_EVENT,
+    ZWP_TABLET_TOOL_V2_ROTATION_EVENT,
+    ZWP_TABLET_TOOL_V2_SLIDER_EVENT,
+    ZWP_TABLET_TOOL_V2_WHEEL_EVENT,
+    ZWP_TABLET_TOOL_V2_BUTTON_EVENT,
+    ZWP_TABLET_TOOL_V2_FRAME_EVENT,
+    zwp_tablet_v2,
+    ZWP_TABLET_V2_DESTROY,
+    ZWP_TABLET_V2_NAME_EVENT,
+    ZWP_TABLET_V2_ID_EVENT,
+    ZWP_TABLET_V2_PATH_EVENT,
+    ZWP_TABLET_V2_DONE_EVENT,
+    ZWP_TABLET_V2_REMOVED_EVENT,
+    ZWP_TABLET_V2_BUSTYPE_EVENT,
+    zwp_tablet_pad_ring_v2,
+    ZWP_TABLET_PAD_RING_V2_SET_FEEDBACK,
+    ZWP_TABLET_PAD_RING_V2_DESTROY,
+    ZWP_TABLET_PAD_RING_V2_SOURCE_EVENT,
+    ZWP_TABLET_PAD_RING_V2_ANGLE_EVENT,
+    ZWP_TABLET_PAD_RING_V2_STOP_EVENT,
+    ZWP_TABLET_PAD_RING_V2_FRAME_EVENT,
+    zwp_tablet_pad_strip_v2,
+    ZWP_TABLET_PAD_STRIP_V2_SET_FEEDBACK,
+    ZWP_TABLET_PAD_STRIP_V2_DESTROY,
+    ZWP_TABLET_PAD_STRIP_V2_SOURCE_EVENT,
+    ZWP_TABLET_PAD_STRIP_V2_POSITION_EVENT,
+    ZWP_TABLET_PAD_STRIP_V2_STOP_EVENT,
+    ZWP_TABLET_PAD_STRIP_V2_FRAME_EVENT,
+    zwp_tablet_pad_group_v2,
+    ZWP_TABLET_PAD_GROUP_V2_DESTROY,
+    ZWP_TABLET_PAD_GROUP_V2_BUTTONS_EVENT,
+    ZWP_TABLET_PAD_GROUP_V2_RING_EVENT,
+    ZWP_TABLET_PAD_GROUP_V2_STRIP_EVENT,
+    ZWP_TABLET_PAD_GROUP_V2_MODES_EVENT,
+    ZWP_TABLET_PAD_GROUP_V2_DONE_EVENT,
+    ZWP_TABLET_PAD_GROUP_V2_MODE_SWITCH_EVENT,
+    ZWP_TABLET_PAD_GROUP_V2_DIAL_EVENT,
+    zwp_tablet_pad_v2,
+    ZWP_TABLET_PAD_V2_SET_FEEDBACK,
+    ZWP_TABLET_PAD_V2_DESTROY,
+    ZWP_TABLET_PAD_V2_GROUP_EVENT,
+    ZWP_TABLET_PAD_V2_PATH_EVENT,
+    ZWP_TABLET_PAD_V2_BUTTONS_EVENT,
+    ZWP_TABLET_PAD_V2_DONE_EVENT,
+    ZWP_TABLET_PAD_V2_BUTTON_EVENT,
+    ZWP_TABLET_PAD_V2_ENTER_EVENT,
+    ZWP_TABLET_PAD_V2_LEAVE_EVENT,
+    ZWP_TABLET_PAD_V2_REMOVED_EVENT,
+    zwp_tablet_pad_dial_v2,
+    ZWP_TABLET_PAD_DIAL_V2_SET_FEEDBACK,
+    ZWP_TABLET_PAD_DIAL_V2_DESTROY,
+    ZWP_TABLET_PAD_DIAL_V2_DELTA_EVENT,
+    ZWP_TABLET_PAD_DIAL_V2_FRAME_EVENT,
+    zwp_text_input_v3,
+    ZWP_TEXT_INPUT_V3_DESTROY,
+    ZWP_TEXT_INPUT_V3_ENABLE,
+    ZWP_TEXT_INPUT_V3_DISABLE,
+    ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+    ZWP_TEXT_INPUT_V3_SET_TEXT_CHANGE_CAUSE,
+    ZWP_TEXT_INPUT_V3_SET_CONTENT_TYPE,
+    ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE,
+    ZWP_TEXT_INPUT_V3_COMMIT,
+    ZWP_TEXT_INPUT_V3_ENTER_EVENT,
+    ZWP_TEXT_INPUT_V3_LEAVE_EVENT,
+    ZWP_TEXT_INPUT_V3_PREEDIT_STRING_EVENT,
+    ZWP_TEXT_INPUT_V3_COMMIT_STRING_EVENT,
+    ZWP_TEXT_INPUT_V3_DELETE_SURROUNDING_TEXT_EVENT,
+    ZWP_TEXT_INPUT_V3_DONE_EVENT,
+    zwp_text_input_manager_v3,
+    ZWP_TEXT_INPUT_MANAGER_V3_DESTROY,
+    ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT,
+    wp_viewporter,
+    WP_VIEWPORTER_DESTROY,
+    WP_VIEWPORTER_GET_VIEWPORT,
+    wp_viewport,
+    WP_VIEWPORT_DESTROY,
+    WP_VIEWPORT_SET_SOURCE,
+    WP_VIEWPORT_SET_DESTINATION,
+    wl_display,
+    WL_DISPLAY_SYNC,
+    WL_DISPLAY_GET_REGISTRY,
+    WL_DISPLAY_ERROR_EVENT,
+    WL_DISPLAY_DELETE_ID_EVENT,
+    wl_registry,
+    WL_REGISTRY_BIND,
+    WL_REGISTRY_GLOBAL_EVENT,
+    WL_REGISTRY_GLOBAL_REMOVE_EVENT,
+    wl_callback,
+    WL_CALLBACK_DONE_EVENT,
+    wl_compositor,
+    WL_COMPOSITOR_CREATE_SURFACE,
+    WL_COMPOSITOR_CREATE_REGION,
+    wl_shm_pool,
+    WL_SHM_POOL_CREATE_BUFFER,
+    WL_SHM_POOL_DESTROY,
+    WL_SHM_POOL_RESIZE,
+    wl_shm,
+    WL_SHM_CREATE_POOL,
+    WL_SHM_FORMAT_EVENT,
+    wl_buffer,
+    WL_BUFFER_DESTROY,
+    WL_BUFFER_RELEASE_EVENT,
+    wl_data_offer,
+    WL_DATA_OFFER_ACCEPT,
+    WL_DATA_OFFER_RECEIVE,
+    WL_DATA_OFFER_DESTROY,
+    WL_DATA_OFFER_FINISH,
+    WL_DATA_OFFER_SET_ACTIONS,
+    WL_DATA_OFFER_OFFER_EVENT,
+    WL_DATA_OFFER_SOURCE_ACTIONS_EVENT,
+    WL_DATA_OFFER_ACTION_EVENT,
+    wl_data_source,
+    WL_DATA_SOURCE_OFFER,
+    WL_DATA_SOURCE_DESTROY,
+    WL_DATA_SOURCE_SET_ACTIONS,
+    WL_DATA_SOURCE_TARGET_EVENT,
+    WL_DATA_SOURCE_SEND_EVENT,
+    WL_DATA_SOURCE_CANCELLED_EVENT,
+    WL_DATA_SOURCE_DND_DROP_PERFORMED_EVENT,
+    WL_DATA_SOURCE_DND_FINISHED_EVENT,
+    WL_DATA_SOURCE_ACTION_EVENT,
+    wl_data_device,
+    WL_DATA_DEVICE_START_DRAG,
+    WL_DATA_DEVICE_SET_SELECTION,
+    WL_DATA_DEVICE_RELEASE,
+    WL_DATA_DEVICE_DATA_OFFER_EVENT,
+    WL_DATA_DEVICE_ENTER_EVENT,
+    WL_DATA_DEVICE_LEAVE_EVENT,
+    WL_DATA_DEVICE_MOTION_EVENT,
+    WL_DATA_DEVICE_DROP_EVENT,
+    WL_DATA_DEVICE_SELECTION_EVENT,
+    wl_data_device_manager,
+    WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE,
+    WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE,
+    wl_shell,
+    WL_SHELL_GET_SHELL_SURFACE,
+    wl_shell_surface,
+    WL_SHELL_SURFACE_PONG,
+    WL_SHELL_SURFACE_MOVE,
+    WL_SHELL_SURFACE_RESIZE,
+    WL_SHELL_SURFACE_SET_TOPLEVEL,
+    WL_SHELL_SURFACE_SET_TRANSIENT,
+    WL_SHELL_SURFACE_SET_FULLSCREEN,
+    WL_SHELL_SURFACE_SET_POPUP,
+    WL_SHELL_SURFACE_SET_MAXIMIZED,
+    WL_SHELL_SURFACE_SET_TITLE,
+    WL_SHELL_SURFACE_SET_CLASS,
+    WL_SHELL_SURFACE_PING_EVENT,
+    WL_SHELL_SURFACE_CONFIGURE_EVENT,
+    WL_SHELL_SURFACE_POPUP_DONE_EVENT,
+    wl_surface,
+    WL_SURFACE_DESTROY,
+    WL_SURFACE_ATTACH,
+    WL_SURFACE_DAMAGE,
+    WL_SURFACE_FRAME,
+    WL_SURFACE_SET_OPAQUE_REGION,
+    WL_SURFACE_SET_INPUT_REGION,
+    WL_SURFACE_COMMIT,
+    WL_SURFACE_SET_BUFFER_TRANSFORM,
+    WL_SURFACE_SET_BUFFER_SCALE,
+    WL_SURFACE_DAMAGE_BUFFER,
+    WL_SURFACE_OFFSET,
+    WL_SURFACE_ENTER_EVENT,
+    WL_SURFACE_LEAVE_EVENT,
+    WL_SURFACE_PREFERRED_BUFFER_SCALE_EVENT,
+    WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_EVENT,
+    wl_seat,
+    WL_SEAT_GET_POINTER,
+    WL_SEAT_GET_KEYBOARD,
+    WL_SEAT_GET_TOUCH,
+    WL_SEAT_RELEASE,
+    WL_SEAT_CAPABILITIES_EVENT,
+    WL_SEAT_NAME_EVENT,
+    wl_pointer,
+    WL_POINTER_SET_CURSOR,
+    WL_POINTER_RELEASE,
+    WL_POINTER_ENTER_EVENT,
+    WL_POINTER_LEAVE_EVENT,
+    WL_POINTER_MOTION_EVENT,
+    WL_POINTER_BUTTON_EVENT,
+    WL_POINTER_AXIS_EVENT,
+    WL_POINTER_FRAME_EVENT,
+    WL_POINTER_AXIS_SOURCE_EVENT,
+    WL_POINTER_AXIS_STOP_EVENT,
+    WL_POINTER_AXIS_DISCRETE_EVENT,
+    WL_POINTER_AXIS_VALUE120_EVENT,
+    WL_POINTER_AXIS_RELATIVE_DIRECTION_EVENT,
+    wl_keyboard,
+    WL_KEYBOARD_RELEASE,
+    WL_KEYBOARD_KEYMAP_EVENT,
+    WL_KEYBOARD_ENTER_EVENT,
+    WL_KEYBOARD_LEAVE_EVENT,
+    WL_KEYBOARD_KEY_EVENT,
+    WL_KEYBOARD_MODIFIERS_EVENT,
+    WL_KEYBOARD_REPEAT_INFO_EVENT,
+    wl_touch,
+    WL_TOUCH_RELEASE,
+    WL_TOUCH_DOWN_EVENT,
+    WL_TOUCH_UP_EVENT,
+    WL_TOUCH_MOTION_EVENT,
+    WL_TOUCH_FRAME_EVENT,
+    WL_TOUCH_CANCEL_EVENT,
+    WL_TOUCH_SHAPE_EVENT,
+    WL_TOUCH_ORIENTATION_EVENT,
+    wl_output,
+    WL_OUTPUT_RELEASE,
+    WL_OUTPUT_GEOMETRY_EVENT,
+    WL_OUTPUT_MODE_EVENT,
+    WL_OUTPUT_DONE_EVENT,
+    WL_OUTPUT_SCALE_EVENT,
+    WL_OUTPUT_NAME_EVENT,
+    WL_OUTPUT_DESCRIPTION_EVENT,
+    wl_region,
+    WL_REGION_DESTROY,
+    WL_REGION_ADD,
+    WL_REGION_SUBTRACT,
+    wl_subcompositor,
+    WL_SUBCOMPOSITOR_DESTROY,
+    WL_SUBCOMPOSITOR_GET_SUBSURFACE,
+    wl_subsurface,
+    WL_SUBSURFACE_DESTROY,
+    WL_SUBSURFACE_SET_POSITION,
+    WL_SUBSURFACE_PLACE_ABOVE,
+    WL_SUBSURFACE_PLACE_BELOW,
+    WL_SUBSURFACE_SET_SYNC,
+    WL_SUBSURFACE_SET_DESYNC,
+    xdg_activation_v1,
+    XDG_ACTIVATION_V1_DESTROY,
+    XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN,
+    XDG_ACTIVATION_V1_ACTIVATE,
+    xdg_activation_token_v1,
+    XDG_ACTIVATION_TOKEN_V1_SET_SERIAL,
+    XDG_ACTIVATION_TOKEN_V1_SET_APP_ID,
+    XDG_ACTIVATION_TOKEN_V1_SET_SURFACE,
+    XDG_ACTIVATION_TOKEN_V1_COMMIT,
+    XDG_ACTIVATION_TOKEN_V1_DESTROY,
+    XDG_ACTIVATION_TOKEN_V1_DONE_EVENT,
+    zxdg_decoration_manager_v1,
+    ZXDG_DECORATION_MANAGER_V1_DESTROY,
+    ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION,
+    zxdg_toplevel_decoration_v1,
+    ZXDG_TOPLEVEL_DECORATION_V1_DESTROY,
+    ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE,
+    ZXDG_TOPLEVEL_DECORATION_V1_UNSET_MODE,
+    ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE_EVENT,
+    zxdg_output_manager_v1,
+    ZXDG_OUTPUT_MANAGER_V1_DESTROY,
+    ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT,
+    zxdg_output_v1,
+    ZXDG_OUTPUT_V1_DESTROY,
+    ZXDG_OUTPUT_V1_LOGICAL_POSITION_EVENT,
+    ZXDG_OUTPUT_V1_LOGICAL_SIZE_EVENT,
+    ZXDG_OUTPUT_V1_DONE_EVENT,
+    ZXDG_OUTPUT_V1_NAME_EVENT,
+    ZXDG_OUTPUT_V1_DESCRIPTION_EVENT,
+    xdg_wm_base,
+    XDG_WM_BASE_DESTROY,
+    XDG_WM_BASE_CREATE_POSITIONER,
+    XDG_WM_BASE_GET_XDG_SURFACE,
+    XDG_WM_BASE_PONG,
+    XDG_WM_BASE_PING_EVENT,
+    xdg_positioner,
+    XDG_POSITIONER_DESTROY,
+    XDG_POSITIONER_SET_SIZE,
+    XDG_POSITIONER_SET_ANCHOR_RECT,
+    XDG_POSITIONER_SET_ANCHOR,
+    XDG_POSITIONER_SET_GRAVITY,
+    XDG_POSITIONER_SET_CONSTRAINT_ADJUSTMENT,
+    XDG_POSITIONER_SET_OFFSET,
+    XDG_POSITIONER_SET_REACTIVE,
+    XDG_POSITIONER_SET_PARENT_SIZE,
+    XDG_POSITIONER_SET_PARENT_CONFIGURE,
+    xdg_surface,
+    XDG_SURFACE_DESTROY,
+    XDG_SURFACE_GET_TOPLEVEL,
+    XDG_SURFACE_GET_POPUP,
+    XDG_SURFACE_SET_WINDOW_GEOMETRY,
+    XDG_SURFACE_ACK_CONFIGURE,
+    XDG_SURFACE_CONFIGURE_EVENT,
+    xdg_toplevel,
+    XDG_TOPLEVEL_DESTROY,
+    XDG_TOPLEVEL_SET_PARENT,
+    XDG_TOPLEVEL_SET_TITLE,
+    XDG_TOPLEVEL_SET_APP_ID,
+    XDG_TOPLEVEL_SHOW_WINDOW_MENU,
+    XDG_TOPLEVEL_MOVE,
+    XDG_TOPLEVEL_RESIZE,
+    XDG_TOPLEVEL_SET_MAX_SIZE,
+    XDG_TOPLEVEL_SET_MIN_SIZE,
+    XDG_TOPLEVEL_SET_MAXIMIZED,
+    XDG_TOPLEVEL_UNSET_MAXIMIZED,
+    XDG_TOPLEVEL_SET_FULLSCREEN,
+    XDG_TOPLEVEL_UNSET_FULLSCREEN,
+    XDG_TOPLEVEL_SET_MINIMIZED,
+    XDG_TOPLEVEL_CONFIGURE_EVENT,
+    XDG_TOPLEVEL_CLOSE_EVENT,
+    XDG_TOPLEVEL_CONFIGURE_BOUNDS_EVENT,
+    XDG_TOPLEVEL_WM_CAPABILITIES_EVENT,
+    xdg_popup,
+    XDG_POPUP_DESTROY,
+    XDG_POPUP_GRAB,
+    XDG_POPUP_REPOSITION,
+    XDG_POPUP_CONFIGURE_EVENT,
+    XDG_POPUP_POPUP_DONE_EVENT,
+    XDG_POPUP_REPOSITIONED_EVENT,
+    xdg_toplevel_icon_manager_v1,
+    XDG_TOPLEVEL_ICON_MANAGER_V1_DESTROY,
+    XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON,
+    XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON,
+    XDG_TOPLEVEL_ICON_MANAGER_V1_ICON_SIZE_EVENT,
+    XDG_TOPLEVEL_ICON_MANAGER_V1_DONE_EVENT,
+    xdg_toplevel_icon_v1,
+    XDG_TOPLEVEL_ICON_V1_DESTROY,
+    XDG_TOPLEVEL_ICON_V1_SET_NAME,
+    XDG_TOPLEVEL_ICON_V1_ADD_BUFFER,
+}
+
+Message := struct.ordered { name: c.str, signature: c.str, types: ?[*]?*Interface };
+Interface := struct.ordered { name: c.str, version: c.int, method_count: c.int, methods: ?[*]Message, event_count: c.int, events: ?[*]Message };
+
+static types: [1123]?*Interface = [null].repeat(1123);
+
+static wp_cursor_shape_manager_v1: Interface = .{ .name = "wp_cursor_shape_manager_v1", .version = 2, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static wp_cursor_shape_manager_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_pointer", .signature = "no", .types = null },
+    .{ .name = "get_tablet_tool_v2", .signature = "no", .types = null },
+];
+WP_CURSOR_SHAPE_MANAGER_V1_DESTROY := 0;
+WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER := 1;
+WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2 := 2;
+
+static wp_cursor_shape_device_v1: Interface = .{ .name = "wp_cursor_shape_device_v1", .version = 2, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wp_cursor_shape_device_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_shape", .signature = "uu", .types = null },
+];
+WP_CURSOR_SHAPE_DEVICE_V1_DESTROY := 0;
+WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE := 1;
+
+static wp_fractional_scale_manager_v1: Interface = .{ .name = "wp_fractional_scale_manager_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wp_fractional_scale_manager_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_fractional_scale", .signature = "no", .types = null },
+];
+WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY := 0;
+WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE := 1;
+
+static wp_fractional_scale_v1: Interface = .{ .name = "wp_fractional_scale_v1", .version = 1, .method_count = 1, .methods = null, .event_count = 1, .events = null };
+static wp_fractional_scale_v1_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static wp_fractional_scale_v1_events: [1]Message = [
+    .{ .name = "preferred_scale", .signature = "u", .types = null },
+];
+WP_FRACTIONAL_SCALE_V1_DESTROY := 0;
+WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE_EVENT := 0;
+
+static zwp_idle_inhibit_manager_v1: Interface = .{ .name = "zwp_idle_inhibit_manager_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static zwp_idle_inhibit_manager_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "create_inhibitor", .signature = "no", .types = null },
+];
+ZWP_IDLE_INHIBIT_MANAGER_V1_DESTROY := 0;
+ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR := 1;
+
+static zwp_idle_inhibitor_v1: Interface = .{ .name = "zwp_idle_inhibitor_v1", .version = 1, .method_count = 1, .methods = null, .event_count = 0, .events = null };
+static zwp_idle_inhibitor_v1_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+ZWP_IDLE_INHIBITOR_V1_DESTROY := 0;
+
+static zwp_pointer_constraints_v1: Interface = .{ .name = "zwp_pointer_constraints_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static zwp_pointer_constraints_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "lock_pointer", .signature = "noo?ou", .types = null },
+    .{ .name = "confine_pointer", .signature = "noo?ou", .types = null },
+];
+ZWP_POINTER_CONSTRAINTS_V1_DESTROY := 0;
+ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER := 1;
+ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER := 2;
+
+static zwp_locked_pointer_v1: Interface = .{ .name = "zwp_locked_pointer_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 2, .events = null };
+static zwp_locked_pointer_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_cursor_position_hint", .signature = "ff", .types = null },
+    .{ .name = "set_region", .signature = "?o", .types = null },
+];
+static zwp_locked_pointer_v1_events: [2]Message = [
+    .{ .name = "locked", .signature = "", .types = null },
+    .{ .name = "unlocked", .signature = "", .types = null },
+];
+ZWP_LOCKED_POINTER_V1_DESTROY := 0;
+ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT := 1;
+ZWP_LOCKED_POINTER_V1_SET_REGION := 2;
+ZWP_LOCKED_POINTER_V1_LOCKED_EVENT := 0;
+ZWP_LOCKED_POINTER_V1_UNLOCKED_EVENT := 1;
+
+static zwp_confined_pointer_v1: Interface = .{ .name = "zwp_confined_pointer_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 2, .events = null };
+static zwp_confined_pointer_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_region", .signature = "?o", .types = null },
+];
+static zwp_confined_pointer_v1_events: [2]Message = [
+    .{ .name = "confined", .signature = "", .types = null },
+    .{ .name = "unconfined", .signature = "", .types = null },
+];
+ZWP_CONFINED_POINTER_V1_DESTROY := 0;
+ZWP_CONFINED_POINTER_V1_SET_REGION := 1;
+ZWP_CONFINED_POINTER_V1_CONFINED_EVENT := 0;
+ZWP_CONFINED_POINTER_V1_UNCONFINED_EVENT := 1;
+
+static wp_pointer_warp_v1: Interface = .{ .name = "wp_pointer_warp_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wp_pointer_warp_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "warp_pointer", .signature = "ooffu", .types = null },
+];
+WP_POINTER_WARP_V1_DESTROY := 0;
+WP_POINTER_WARP_V1_WARP_POINTER := 1;
+
+static zwp_primary_selection_device_manager_v1: Interface = .{ .name = "zwp_primary_selection_device_manager_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static zwp_primary_selection_device_manager_v1_requests: [3]Message = [
+    .{ .name = "create_source", .signature = "n", .types = null },
+    .{ .name = "get_device", .signature = "no", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE := 0;
+ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE := 1;
+ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_DESTROY := 2;
+
+static zwp_primary_selection_device_v1: Interface = .{ .name = "zwp_primary_selection_device_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 2, .events = null };
+static zwp_primary_selection_device_v1_requests: [2]Message = [
+    .{ .name = "set_selection", .signature = "?ou", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_primary_selection_device_v1_events: [2]Message = [
+    .{ .name = "data_offer", .signature = "n", .types = null },
+    .{ .name = "selection", .signature = "?o", .types = null },
+];
+ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION := 0;
+ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY := 1;
+ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER_EVENT := 0;
+ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION_EVENT := 1;
+
+static zwp_primary_selection_offer_v1: Interface = .{ .name = "zwp_primary_selection_offer_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 1, .events = null };
+static zwp_primary_selection_offer_v1_requests: [2]Message = [
+    .{ .name = "receive", .signature = "sh", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_primary_selection_offer_v1_events: [1]Message = [
+    .{ .name = "offer", .signature = "s", .types = null },
+];
+ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE := 0;
+ZWP_PRIMARY_SELECTION_OFFER_V1_DESTROY := 1;
+ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER_EVENT := 0;
+
+static zwp_primary_selection_source_v1: Interface = .{ .name = "zwp_primary_selection_source_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 2, .events = null };
+static zwp_primary_selection_source_v1_requests: [2]Message = [
+    .{ .name = "offer", .signature = "s", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_primary_selection_source_v1_events: [2]Message = [
+    .{ .name = "send", .signature = "sh", .types = null },
+    .{ .name = "cancelled", .signature = "", .types = null },
+];
+ZWP_PRIMARY_SELECTION_SOURCE_V1_OFFER := 0;
+ZWP_PRIMARY_SELECTION_SOURCE_V1_DESTROY := 1;
+ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND_EVENT := 0;
+ZWP_PRIMARY_SELECTION_SOURCE_V1_CANCELLED_EVENT := 1;
+
+static zwp_relative_pointer_manager_v1: Interface = .{ .name = "zwp_relative_pointer_manager_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static zwp_relative_pointer_manager_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_relative_pointer", .signature = "no", .types = null },
+];
+ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY := 0;
+ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER := 1;
+
+static zwp_relative_pointer_v1: Interface = .{ .name = "zwp_relative_pointer_v1", .version = 1, .method_count = 1, .methods = null, .event_count = 1, .events = null };
+static zwp_relative_pointer_v1_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_relative_pointer_v1_events: [1]Message = [
+    .{ .name = "relative_motion", .signature = "uuffff", .types = null },
+];
+ZWP_RELATIVE_POINTER_V1_DESTROY := 0;
+ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION_EVENT := 0;
+
+static zwp_tablet_manager_v2: Interface = .{ .name = "zwp_tablet_manager_v2", .version = 2, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static zwp_tablet_manager_v2_requests: [2]Message = [
+    .{ .name = "get_tablet_seat", .signature = "no", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+ZWP_TABLET_MANAGER_V2_GET_TABLET_SEAT := 0;
+ZWP_TABLET_MANAGER_V2_DESTROY := 1;
+
+static zwp_tablet_seat_v2: Interface = .{ .name = "zwp_tablet_seat_v2", .version = 2, .method_count = 1, .methods = null, .event_count = 3, .events = null };
+static zwp_tablet_seat_v2_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_seat_v2_events: [3]Message = [
+    .{ .name = "tablet_added", .signature = "n", .types = null },
+    .{ .name = "tool_added", .signature = "n", .types = null },
+    .{ .name = "pad_added", .signature = "n", .types = null },
+];
+ZWP_TABLET_SEAT_V2_DESTROY := 0;
+ZWP_TABLET_SEAT_V2_TABLET_ADDED_EVENT := 0;
+ZWP_TABLET_SEAT_V2_TOOL_ADDED_EVENT := 1;
+ZWP_TABLET_SEAT_V2_PAD_ADDED_EVENT := 2;
+
+static zwp_tablet_tool_v2: Interface = .{ .name = "zwp_tablet_tool_v2", .version = 2, .method_count = 2, .methods = null, .event_count = 19, .events = null };
+static zwp_tablet_tool_v2_requests: [2]Message = [
+    .{ .name = "set_cursor", .signature = "u?oii", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_tool_v2_events: [19]Message = [
+    .{ .name = "type", .signature = "u", .types = null },
+    .{ .name = "hardware_serial", .signature = "uu", .types = null },
+    .{ .name = "hardware_id_wacom", .signature = "uu", .types = null },
+    .{ .name = "capability", .signature = "u", .types = null },
+    .{ .name = "done", .signature = "", .types = null },
+    .{ .name = "removed", .signature = "", .types = null },
+    .{ .name = "proximity_in", .signature = "uoo", .types = null },
+    .{ .name = "proximity_out", .signature = "", .types = null },
+    .{ .name = "down", .signature = "u", .types = null },
+    .{ .name = "up", .signature = "", .types = null },
+    .{ .name = "motion", .signature = "ff", .types = null },
+    .{ .name = "pressure", .signature = "u", .types = null },
+    .{ .name = "distance", .signature = "u", .types = null },
+    .{ .name = "tilt", .signature = "ff", .types = null },
+    .{ .name = "rotation", .signature = "f", .types = null },
+    .{ .name = "slider", .signature = "i", .types = null },
+    .{ .name = "wheel", .signature = "fi", .types = null },
+    .{ .name = "button", .signature = "uuu", .types = null },
+    .{ .name = "frame", .signature = "u", .types = null },
+];
+ZWP_TABLET_TOOL_V2_SET_CURSOR := 0;
+ZWP_TABLET_TOOL_V2_DESTROY := 1;
+ZWP_TABLET_TOOL_V2_TYPE_EVENT := 0;
+ZWP_TABLET_TOOL_V2_HARDWARE_SERIAL_EVENT := 1;
+ZWP_TABLET_TOOL_V2_HARDWARE_ID_WACOM_EVENT := 2;
+ZWP_TABLET_TOOL_V2_CAPABILITY_EVENT := 3;
+ZWP_TABLET_TOOL_V2_DONE_EVENT := 4;
+ZWP_TABLET_TOOL_V2_REMOVED_EVENT := 5;
+ZWP_TABLET_TOOL_V2_PROXIMITY_IN_EVENT := 6;
+ZWP_TABLET_TOOL_V2_PROXIMITY_OUT_EVENT := 7;
+ZWP_TABLET_TOOL_V2_DOWN_EVENT := 8;
+ZWP_TABLET_TOOL_V2_UP_EVENT := 9;
+ZWP_TABLET_TOOL_V2_MOTION_EVENT := 10;
+ZWP_TABLET_TOOL_V2_PRESSURE_EVENT := 11;
+ZWP_TABLET_TOOL_V2_DISTANCE_EVENT := 12;
+ZWP_TABLET_TOOL_V2_TILT_EVENT := 13;
+ZWP_TABLET_TOOL_V2_ROTATION_EVENT := 14;
+ZWP_TABLET_TOOL_V2_SLIDER_EVENT := 15;
+ZWP_TABLET_TOOL_V2_WHEEL_EVENT := 16;
+ZWP_TABLET_TOOL_V2_BUTTON_EVENT := 17;
+ZWP_TABLET_TOOL_V2_FRAME_EVENT := 18;
+
+static zwp_tablet_v2: Interface = .{ .name = "zwp_tablet_v2", .version = 2, .method_count = 1, .methods = null, .event_count = 6, .events = null };
+static zwp_tablet_v2_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_v2_events: [6]Message = [
+    .{ .name = "name", .signature = "s", .types = null },
+    .{ .name = "id", .signature = "uu", .types = null },
+    .{ .name = "path", .signature = "s", .types = null },
+    .{ .name = "done", .signature = "", .types = null },
+    .{ .name = "removed", .signature = "", .types = null },
+    .{ .name = "bustype", .signature = "2u", .types = null },
+];
+ZWP_TABLET_V2_DESTROY := 0;
+ZWP_TABLET_V2_NAME_EVENT := 0;
+ZWP_TABLET_V2_ID_EVENT := 1;
+ZWP_TABLET_V2_PATH_EVENT := 2;
+ZWP_TABLET_V2_DONE_EVENT := 3;
+ZWP_TABLET_V2_REMOVED_EVENT := 4;
+ZWP_TABLET_V2_BUSTYPE_EVENT := 5;
+
+static zwp_tablet_pad_ring_v2: Interface = .{ .name = "zwp_tablet_pad_ring_v2", .version = 2, .method_count = 2, .methods = null, .event_count = 4, .events = null };
+static zwp_tablet_pad_ring_v2_requests: [2]Message = [
+    .{ .name = "set_feedback", .signature = "su", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_pad_ring_v2_events: [4]Message = [
+    .{ .name = "source", .signature = "u", .types = null },
+    .{ .name = "angle", .signature = "f", .types = null },
+    .{ .name = "stop", .signature = "", .types = null },
+    .{ .name = "frame", .signature = "u", .types = null },
+];
+ZWP_TABLET_PAD_RING_V2_SET_FEEDBACK := 0;
+ZWP_TABLET_PAD_RING_V2_DESTROY := 1;
+ZWP_TABLET_PAD_RING_V2_SOURCE_EVENT := 0;
+ZWP_TABLET_PAD_RING_V2_ANGLE_EVENT := 1;
+ZWP_TABLET_PAD_RING_V2_STOP_EVENT := 2;
+ZWP_TABLET_PAD_RING_V2_FRAME_EVENT := 3;
+
+static zwp_tablet_pad_strip_v2: Interface = .{ .name = "zwp_tablet_pad_strip_v2", .version = 2, .method_count = 2, .methods = null, .event_count = 4, .events = null };
+static zwp_tablet_pad_strip_v2_requests: [2]Message = [
+    .{ .name = "set_feedback", .signature = "su", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_pad_strip_v2_events: [4]Message = [
+    .{ .name = "source", .signature = "u", .types = null },
+    .{ .name = "position", .signature = "u", .types = null },
+    .{ .name = "stop", .signature = "", .types = null },
+    .{ .name = "frame", .signature = "u", .types = null },
+];
+ZWP_TABLET_PAD_STRIP_V2_SET_FEEDBACK := 0;
+ZWP_TABLET_PAD_STRIP_V2_DESTROY := 1;
+ZWP_TABLET_PAD_STRIP_V2_SOURCE_EVENT := 0;
+ZWP_TABLET_PAD_STRIP_V2_POSITION_EVENT := 1;
+ZWP_TABLET_PAD_STRIP_V2_STOP_EVENT := 2;
+ZWP_TABLET_PAD_STRIP_V2_FRAME_EVENT := 3;
+
+static zwp_tablet_pad_group_v2: Interface = .{ .name = "zwp_tablet_pad_group_v2", .version = 2, .method_count = 1, .methods = null, .event_count = 7, .events = null };
+static zwp_tablet_pad_group_v2_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_pad_group_v2_events: [7]Message = [
+    .{ .name = "buttons", .signature = "a", .types = null },
+    .{ .name = "ring", .signature = "n", .types = null },
+    .{ .name = "strip", .signature = "n", .types = null },
+    .{ .name = "modes", .signature = "u", .types = null },
+    .{ .name = "done", .signature = "", .types = null },
+    .{ .name = "mode_switch", .signature = "uuu", .types = null },
+    .{ .name = "dial", .signature = "2n", .types = null },
+];
+ZWP_TABLET_PAD_GROUP_V2_DESTROY := 0;
+ZWP_TABLET_PAD_GROUP_V2_BUTTONS_EVENT := 0;
+ZWP_TABLET_PAD_GROUP_V2_RING_EVENT := 1;
+ZWP_TABLET_PAD_GROUP_V2_STRIP_EVENT := 2;
+ZWP_TABLET_PAD_GROUP_V2_MODES_EVENT := 3;
+ZWP_TABLET_PAD_GROUP_V2_DONE_EVENT := 4;
+ZWP_TABLET_PAD_GROUP_V2_MODE_SWITCH_EVENT := 5;
+ZWP_TABLET_PAD_GROUP_V2_DIAL_EVENT := 6;
+
+static zwp_tablet_pad_v2: Interface = .{ .name = "zwp_tablet_pad_v2", .version = 2, .method_count = 2, .methods = null, .event_count = 8, .events = null };
+static zwp_tablet_pad_v2_requests: [2]Message = [
+    .{ .name = "set_feedback", .signature = "usu", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_pad_v2_events: [8]Message = [
+    .{ .name = "group", .signature = "n", .types = null },
+    .{ .name = "path", .signature = "s", .types = null },
+    .{ .name = "buttons", .signature = "u", .types = null },
+    .{ .name = "done", .signature = "", .types = null },
+    .{ .name = "button", .signature = "uuu", .types = null },
+    .{ .name = "enter", .signature = "uoo", .types = null },
+    .{ .name = "leave", .signature = "uo", .types = null },
+    .{ .name = "removed", .signature = "", .types = null },
+];
+ZWP_TABLET_PAD_V2_SET_FEEDBACK := 0;
+ZWP_TABLET_PAD_V2_DESTROY := 1;
+ZWP_TABLET_PAD_V2_GROUP_EVENT := 0;
+ZWP_TABLET_PAD_V2_PATH_EVENT := 1;
+ZWP_TABLET_PAD_V2_BUTTONS_EVENT := 2;
+ZWP_TABLET_PAD_V2_DONE_EVENT := 3;
+ZWP_TABLET_PAD_V2_BUTTON_EVENT := 4;
+ZWP_TABLET_PAD_V2_ENTER_EVENT := 5;
+ZWP_TABLET_PAD_V2_LEAVE_EVENT := 6;
+ZWP_TABLET_PAD_V2_REMOVED_EVENT := 7;
+
+static zwp_tablet_pad_dial_v2: Interface = .{ .name = "zwp_tablet_pad_dial_v2", .version = 2, .method_count = 2, .methods = null, .event_count = 2, .events = null };
+static zwp_tablet_pad_dial_v2_requests: [2]Message = [
+    .{ .name = "set_feedback", .signature = "su", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zwp_tablet_pad_dial_v2_events: [2]Message = [
+    .{ .name = "delta", .signature = "i", .types = null },
+    .{ .name = "frame", .signature = "u", .types = null },
+];
+ZWP_TABLET_PAD_DIAL_V2_SET_FEEDBACK := 0;
+ZWP_TABLET_PAD_DIAL_V2_DESTROY := 1;
+ZWP_TABLET_PAD_DIAL_V2_DELTA_EVENT := 0;
+ZWP_TABLET_PAD_DIAL_V2_FRAME_EVENT := 1;
+
+static zwp_text_input_v3: Interface = .{ .name = "zwp_text_input_v3", .version = 1, .method_count = 8, .methods = null, .event_count = 6, .events = null };
+static zwp_text_input_v3_requests: [8]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "enable", .signature = "", .types = null },
+    .{ .name = "disable", .signature = "", .types = null },
+    .{ .name = "set_surrounding_text", .signature = "sii", .types = null },
+    .{ .name = "set_text_change_cause", .signature = "u", .types = null },
+    .{ .name = "set_content_type", .signature = "uu", .types = null },
+    .{ .name = "set_cursor_rectangle", .signature = "iiii", .types = null },
+    .{ .name = "commit", .signature = "", .types = null },
+];
+static zwp_text_input_v3_events: [6]Message = [
+    .{ .name = "enter", .signature = "o", .types = null },
+    .{ .name = "leave", .signature = "o", .types = null },
+    .{ .name = "preedit_string", .signature = "?sii", .types = null },
+    .{ .name = "commit_string", .signature = "?s", .types = null },
+    .{ .name = "delete_surrounding_text", .signature = "uu", .types = null },
+    .{ .name = "done", .signature = "u", .types = null },
+];
+ZWP_TEXT_INPUT_V3_DESTROY := 0;
+ZWP_TEXT_INPUT_V3_ENABLE := 1;
+ZWP_TEXT_INPUT_V3_DISABLE := 2;
+ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT := 3;
+ZWP_TEXT_INPUT_V3_SET_TEXT_CHANGE_CAUSE := 4;
+ZWP_TEXT_INPUT_V3_SET_CONTENT_TYPE := 5;
+ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE := 6;
+ZWP_TEXT_INPUT_V3_COMMIT := 7;
+ZWP_TEXT_INPUT_V3_ENTER_EVENT := 0;
+ZWP_TEXT_INPUT_V3_LEAVE_EVENT := 1;
+ZWP_TEXT_INPUT_V3_PREEDIT_STRING_EVENT := 2;
+ZWP_TEXT_INPUT_V3_COMMIT_STRING_EVENT := 3;
+ZWP_TEXT_INPUT_V3_DELETE_SURROUNDING_TEXT_EVENT := 4;
+ZWP_TEXT_INPUT_V3_DONE_EVENT := 5;
+
+static zwp_text_input_manager_v3: Interface = .{ .name = "zwp_text_input_manager_v3", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static zwp_text_input_manager_v3_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_text_input", .signature = "no", .types = null },
+];
+ZWP_TEXT_INPUT_MANAGER_V3_DESTROY := 0;
+ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT := 1;
+
+static wp_viewporter: Interface = .{ .name = "wp_viewporter", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wp_viewporter_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_viewport", .signature = "no", .types = null },
+];
+WP_VIEWPORTER_DESTROY := 0;
+WP_VIEWPORTER_GET_VIEWPORT := 1;
+
+static wp_viewport: Interface = .{ .name = "wp_viewport", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static wp_viewport_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_source", .signature = "ffff", .types = null },
+    .{ .name = "set_destination", .signature = "ii", .types = null },
+];
+WP_VIEWPORT_DESTROY := 0;
+WP_VIEWPORT_SET_SOURCE := 1;
+WP_VIEWPORT_SET_DESTINATION := 2;
+
+static wl_display: Interface = .{ .name = "wl_display", .version = 1, .method_count = 2, .methods = null, .event_count = 2, .events = null };
+static wl_display_requests: [2]Message = [
+    .{ .name = "sync", .signature = "n", .types = null },
+    .{ .name = "get_registry", .signature = "n", .types = null },
+];
+static wl_display_events: [2]Message = [
+    .{ .name = "error", .signature = "ous", .types = null },
+    .{ .name = "delete_id", .signature = "u", .types = null },
+];
+WL_DISPLAY_SYNC := 0;
+WL_DISPLAY_GET_REGISTRY := 1;
+WL_DISPLAY_ERROR_EVENT := 0;
+WL_DISPLAY_DELETE_ID_EVENT := 1;
+
+static wl_registry: Interface = .{ .name = "wl_registry", .version = 1, .method_count = 1, .methods = null, .event_count = 2, .events = null };
+static wl_registry_requests: [1]Message = [
+    .{ .name = "bind", .signature = "usun", .types = null },
+];
+static wl_registry_events: [2]Message = [
+    .{ .name = "global", .signature = "usu", .types = null },
+    .{ .name = "global_remove", .signature = "u", .types = null },
+];
+WL_REGISTRY_BIND := 0;
+WL_REGISTRY_GLOBAL_EVENT := 0;
+WL_REGISTRY_GLOBAL_REMOVE_EVENT := 1;
+
+static wl_callback: Interface = .{ .name = "wl_callback", .version = 1, .method_count = 0, .methods = null, .event_count = 1, .events = null };
+static wl_callback_events: [1]Message = [
+    .{ .name = "done", .signature = "u", .types = null },
+];
+WL_CALLBACK_DONE_EVENT := 0;
+
+static wl_compositor: Interface = .{ .name = "wl_compositor", .version = 6, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wl_compositor_requests: [2]Message = [
+    .{ .name = "create_surface", .signature = "n", .types = null },
+    .{ .name = "create_region", .signature = "n", .types = null },
+];
+WL_COMPOSITOR_CREATE_SURFACE := 0;
+WL_COMPOSITOR_CREATE_REGION := 1;
+
+static wl_shm_pool: Interface = .{ .name = "wl_shm_pool", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static wl_shm_pool_requests: [3]Message = [
+    .{ .name = "create_buffer", .signature = "niiiiu", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "resize", .signature = "i", .types = null },
+];
+WL_SHM_POOL_CREATE_BUFFER := 0;
+WL_SHM_POOL_DESTROY := 1;
+WL_SHM_POOL_RESIZE := 2;
+
+static wl_shm: Interface = .{ .name = "wl_shm", .version = 1, .method_count = 1, .methods = null, .event_count = 1, .events = null };
+static wl_shm_requests: [1]Message = [
+    .{ .name = "create_pool", .signature = "nhi", .types = null },
+];
+static wl_shm_events: [1]Message = [
+    .{ .name = "format", .signature = "u", .types = null },
+];
+WL_SHM_CREATE_POOL := 0;
+WL_SHM_FORMAT_EVENT := 0;
+
+static wl_buffer: Interface = .{ .name = "wl_buffer", .version = 1, .method_count = 1, .methods = null, .event_count = 1, .events = null };
+static wl_buffer_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static wl_buffer_events: [1]Message = [
+    .{ .name = "release", .signature = "", .types = null },
+];
+WL_BUFFER_DESTROY := 0;
+WL_BUFFER_RELEASE_EVENT := 0;
+
+static wl_data_offer: Interface = .{ .name = "wl_data_offer", .version = 3, .method_count = 5, .methods = null, .event_count = 3, .events = null };
+static wl_data_offer_requests: [5]Message = [
+    .{ .name = "accept", .signature = "u?s", .types = null },
+    .{ .name = "receive", .signature = "sh", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "finish", .signature = "3", .types = null },
+    .{ .name = "set_actions", .signature = "3uu", .types = null },
+];
+static wl_data_offer_events: [3]Message = [
+    .{ .name = "offer", .signature = "s", .types = null },
+    .{ .name = "source_actions", .signature = "3u", .types = null },
+    .{ .name = "action", .signature = "3u", .types = null },
+];
+WL_DATA_OFFER_ACCEPT := 0;
+WL_DATA_OFFER_RECEIVE := 1;
+WL_DATA_OFFER_DESTROY := 2;
+WL_DATA_OFFER_FINISH := 3;
+WL_DATA_OFFER_SET_ACTIONS := 4;
+WL_DATA_OFFER_OFFER_EVENT := 0;
+WL_DATA_OFFER_SOURCE_ACTIONS_EVENT := 1;
+WL_DATA_OFFER_ACTION_EVENT := 2;
+
+static wl_data_source: Interface = .{ .name = "wl_data_source", .version = 3, .method_count = 3, .methods = null, .event_count = 6, .events = null };
+static wl_data_source_requests: [3]Message = [
+    .{ .name = "offer", .signature = "s", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_actions", .signature = "3u", .types = null },
+];
+static wl_data_source_events: [6]Message = [
+    .{ .name = "target", .signature = "?s", .types = null },
+    .{ .name = "send", .signature = "sh", .types = null },
+    .{ .name = "cancelled", .signature = "", .types = null },
+    .{ .name = "dnd_drop_performed", .signature = "3", .types = null },
+    .{ .name = "dnd_finished", .signature = "3", .types = null },
+    .{ .name = "action", .signature = "3u", .types = null },
+];
+WL_DATA_SOURCE_OFFER := 0;
+WL_DATA_SOURCE_DESTROY := 1;
+WL_DATA_SOURCE_SET_ACTIONS := 2;
+WL_DATA_SOURCE_TARGET_EVENT := 0;
+WL_DATA_SOURCE_SEND_EVENT := 1;
+WL_DATA_SOURCE_CANCELLED_EVENT := 2;
+WL_DATA_SOURCE_DND_DROP_PERFORMED_EVENT := 3;
+WL_DATA_SOURCE_DND_FINISHED_EVENT := 4;
+WL_DATA_SOURCE_ACTION_EVENT := 5;
+
+static wl_data_device: Interface = .{ .name = "wl_data_device", .version = 3, .method_count = 3, .methods = null, .event_count = 6, .events = null };
+static wl_data_device_requests: [3]Message = [
+    .{ .name = "start_drag", .signature = "?oo?ou", .types = null },
+    .{ .name = "set_selection", .signature = "?ou", .types = null },
+    .{ .name = "release", .signature = "2", .types = null },
+];
+static wl_data_device_events: [6]Message = [
+    .{ .name = "data_offer", .signature = "n", .types = null },
+    .{ .name = "enter", .signature = "uoff?o", .types = null },
+    .{ .name = "leave", .signature = "", .types = null },
+    .{ .name = "motion", .signature = "uff", .types = null },
+    .{ .name = "drop", .signature = "", .types = null },
+    .{ .name = "selection", .signature = "?o", .types = null },
+];
+WL_DATA_DEVICE_START_DRAG := 0;
+WL_DATA_DEVICE_SET_SELECTION := 1;
+WL_DATA_DEVICE_RELEASE := 2;
+WL_DATA_DEVICE_DATA_OFFER_EVENT := 0;
+WL_DATA_DEVICE_ENTER_EVENT := 1;
+WL_DATA_DEVICE_LEAVE_EVENT := 2;
+WL_DATA_DEVICE_MOTION_EVENT := 3;
+WL_DATA_DEVICE_DROP_EVENT := 4;
+WL_DATA_DEVICE_SELECTION_EVENT := 5;
+
+static wl_data_device_manager: Interface = .{ .name = "wl_data_device_manager", .version = 3, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wl_data_device_manager_requests: [2]Message = [
+    .{ .name = "create_data_source", .signature = "n", .types = null },
+    .{ .name = "get_data_device", .signature = "no", .types = null },
+];
+WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE := 0;
+WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE := 1;
+
+static wl_shell: Interface = .{ .name = "wl_shell", .version = 1, .method_count = 1, .methods = null, .event_count = 0, .events = null };
+static wl_shell_requests: [1]Message = [
+    .{ .name = "get_shell_surface", .signature = "no", .types = null },
+];
+WL_SHELL_GET_SHELL_SURFACE := 0;
+
+static wl_shell_surface: Interface = .{ .name = "wl_shell_surface", .version = 1, .method_count = 10, .methods = null, .event_count = 3, .events = null };
+static wl_shell_surface_requests: [10]Message = [
+    .{ .name = "pong", .signature = "u", .types = null },
+    .{ .name = "move", .signature = "ou", .types = null },
+    .{ .name = "resize", .signature = "ouu", .types = null },
+    .{ .name = "set_toplevel", .signature = "", .types = null },
+    .{ .name = "set_transient", .signature = "oiiu", .types = null },
+    .{ .name = "set_fullscreen", .signature = "uu?o", .types = null },
+    .{ .name = "set_popup", .signature = "ouoiiu", .types = null },
+    .{ .name = "set_maximized", .signature = "?o", .types = null },
+    .{ .name = "set_title", .signature = "s", .types = null },
+    .{ .name = "set_class", .signature = "s", .types = null },
+];
+static wl_shell_surface_events: [3]Message = [
+    .{ .name = "ping", .signature = "u", .types = null },
+    .{ .name = "configure", .signature = "uii", .types = null },
+    .{ .name = "popup_done", .signature = "", .types = null },
+];
+WL_SHELL_SURFACE_PONG := 0;
+WL_SHELL_SURFACE_MOVE := 1;
+WL_SHELL_SURFACE_RESIZE := 2;
+WL_SHELL_SURFACE_SET_TOPLEVEL := 3;
+WL_SHELL_SURFACE_SET_TRANSIENT := 4;
+WL_SHELL_SURFACE_SET_FULLSCREEN := 5;
+WL_SHELL_SURFACE_SET_POPUP := 6;
+WL_SHELL_SURFACE_SET_MAXIMIZED := 7;
+WL_SHELL_SURFACE_SET_TITLE := 8;
+WL_SHELL_SURFACE_SET_CLASS := 9;
+WL_SHELL_SURFACE_PING_EVENT := 0;
+WL_SHELL_SURFACE_CONFIGURE_EVENT := 1;
+WL_SHELL_SURFACE_POPUP_DONE_EVENT := 2;
+
+static wl_surface: Interface = .{ .name = "wl_surface", .version = 6, .method_count = 11, .methods = null, .event_count = 4, .events = null };
+static wl_surface_requests: [11]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "attach", .signature = "?oii", .types = null },
+    .{ .name = "damage", .signature = "iiii", .types = null },
+    .{ .name = "frame", .signature = "n", .types = null },
+    .{ .name = "set_opaque_region", .signature = "?o", .types = null },
+    .{ .name = "set_input_region", .signature = "?o", .types = null },
+    .{ .name = "commit", .signature = "", .types = null },
+    .{ .name = "set_buffer_transform", .signature = "2i", .types = null },
+    .{ .name = "set_buffer_scale", .signature = "3i", .types = null },
+    .{ .name = "damage_buffer", .signature = "4iiii", .types = null },
+    .{ .name = "offset", .signature = "5ii", .types = null },
+];
+static wl_surface_events: [4]Message = [
+    .{ .name = "enter", .signature = "o", .types = null },
+    .{ .name = "leave", .signature = "o", .types = null },
+    .{ .name = "preferred_buffer_scale", .signature = "6i", .types = null },
+    .{ .name = "preferred_buffer_transform", .signature = "6u", .types = null },
+];
+WL_SURFACE_DESTROY := 0;
+WL_SURFACE_ATTACH := 1;
+WL_SURFACE_DAMAGE := 2;
+WL_SURFACE_FRAME := 3;
+WL_SURFACE_SET_OPAQUE_REGION := 4;
+WL_SURFACE_SET_INPUT_REGION := 5;
+WL_SURFACE_COMMIT := 6;
+WL_SURFACE_SET_BUFFER_TRANSFORM := 7;
+WL_SURFACE_SET_BUFFER_SCALE := 8;
+WL_SURFACE_DAMAGE_BUFFER := 9;
+WL_SURFACE_OFFSET := 10;
+WL_SURFACE_ENTER_EVENT := 0;
+WL_SURFACE_LEAVE_EVENT := 1;
+WL_SURFACE_PREFERRED_BUFFER_SCALE_EVENT := 2;
+WL_SURFACE_PREFERRED_BUFFER_TRANSFORM_EVENT := 3;
+
+static wl_seat: Interface = .{ .name = "wl_seat", .version = 9, .method_count = 4, .methods = null, .event_count = 2, .events = null };
+static wl_seat_requests: [4]Message = [
+    .{ .name = "get_pointer", .signature = "n", .types = null },
+    .{ .name = "get_keyboard", .signature = "n", .types = null },
+    .{ .name = "get_touch", .signature = "n", .types = null },
+    .{ .name = "release", .signature = "5", .types = null },
+];
+static wl_seat_events: [2]Message = [
+    .{ .name = "capabilities", .signature = "u", .types = null },
+    .{ .name = "name", .signature = "2s", .types = null },
+];
+WL_SEAT_GET_POINTER := 0;
+WL_SEAT_GET_KEYBOARD := 1;
+WL_SEAT_GET_TOUCH := 2;
+WL_SEAT_RELEASE := 3;
+WL_SEAT_CAPABILITIES_EVENT := 0;
+WL_SEAT_NAME_EVENT := 1;
+
+static wl_pointer: Interface = .{ .name = "wl_pointer", .version = 9, .method_count = 2, .methods = null, .event_count = 11, .events = null };
+static wl_pointer_requests: [2]Message = [
+    .{ .name = "set_cursor", .signature = "u?oii", .types = null },
+    .{ .name = "release", .signature = "3", .types = null },
+];
+static wl_pointer_events: [11]Message = [
+    .{ .name = "enter", .signature = "uoff", .types = null },
+    .{ .name = "leave", .signature = "uo", .types = null },
+    .{ .name = "motion", .signature = "uff", .types = null },
+    .{ .name = "button", .signature = "uuuu", .types = null },
+    .{ .name = "axis", .signature = "uuf", .types = null },
+    .{ .name = "frame", .signature = "5", .types = null },
+    .{ .name = "axis_source", .signature = "5u", .types = null },
+    .{ .name = "axis_stop", .signature = "5uu", .types = null },
+    .{ .name = "axis_discrete", .signature = "5ui", .types = null },
+    .{ .name = "axis_value120", .signature = "8ui", .types = null },
+    .{ .name = "axis_relative_direction", .signature = "9uu", .types = null },
+];
+WL_POINTER_SET_CURSOR := 0;
+WL_POINTER_RELEASE := 1;
+WL_POINTER_ENTER_EVENT := 0;
+WL_POINTER_LEAVE_EVENT := 1;
+WL_POINTER_MOTION_EVENT := 2;
+WL_POINTER_BUTTON_EVENT := 3;
+WL_POINTER_AXIS_EVENT := 4;
+WL_POINTER_FRAME_EVENT := 5;
+WL_POINTER_AXIS_SOURCE_EVENT := 6;
+WL_POINTER_AXIS_STOP_EVENT := 7;
+WL_POINTER_AXIS_DISCRETE_EVENT := 8;
+WL_POINTER_AXIS_VALUE120_EVENT := 9;
+WL_POINTER_AXIS_RELATIVE_DIRECTION_EVENT := 10;
+
+static wl_keyboard: Interface = .{ .name = "wl_keyboard", .version = 9, .method_count = 1, .methods = null, .event_count = 6, .events = null };
+static wl_keyboard_requests: [1]Message = [
+    .{ .name = "release", .signature = "3", .types = null },
+];
+static wl_keyboard_events: [6]Message = [
+    .{ .name = "keymap", .signature = "uhu", .types = null },
+    .{ .name = "enter", .signature = "uoa", .types = null },
+    .{ .name = "leave", .signature = "uo", .types = null },
+    .{ .name = "key", .signature = "uuuu", .types = null },
+    .{ .name = "modifiers", .signature = "uuuuu", .types = null },
+    .{ .name = "repeat_info", .signature = "4ii", .types = null },
+];
+WL_KEYBOARD_RELEASE := 0;
+WL_KEYBOARD_KEYMAP_EVENT := 0;
+WL_KEYBOARD_ENTER_EVENT := 1;
+WL_KEYBOARD_LEAVE_EVENT := 2;
+WL_KEYBOARD_KEY_EVENT := 3;
+WL_KEYBOARD_MODIFIERS_EVENT := 4;
+WL_KEYBOARD_REPEAT_INFO_EVENT := 5;
+
+static wl_touch: Interface = .{ .name = "wl_touch", .version = 9, .method_count = 1, .methods = null, .event_count = 7, .events = null };
+static wl_touch_requests: [1]Message = [
+    .{ .name = "release", .signature = "3", .types = null },
+];
+static wl_touch_events: [7]Message = [
+    .{ .name = "down", .signature = "uuoiff", .types = null },
+    .{ .name = "up", .signature = "uui", .types = null },
+    .{ .name = "motion", .signature = "uiff", .types = null },
+    .{ .name = "frame", .signature = "", .types = null },
+    .{ .name = "cancel", .signature = "", .types = null },
+    .{ .name = "shape", .signature = "6iff", .types = null },
+    .{ .name = "orientation", .signature = "6if", .types = null },
+];
+WL_TOUCH_RELEASE := 0;
+WL_TOUCH_DOWN_EVENT := 0;
+WL_TOUCH_UP_EVENT := 1;
+WL_TOUCH_MOTION_EVENT := 2;
+WL_TOUCH_FRAME_EVENT := 3;
+WL_TOUCH_CANCEL_EVENT := 4;
+WL_TOUCH_SHAPE_EVENT := 5;
+WL_TOUCH_ORIENTATION_EVENT := 6;
+
+static wl_output: Interface = .{ .name = "wl_output", .version = 4, .method_count = 1, .methods = null, .event_count = 6, .events = null };
+static wl_output_requests: [1]Message = [
+    .{ .name = "release", .signature = "3", .types = null },
+];
+static wl_output_events: [6]Message = [
+    .{ .name = "geometry", .signature = "iiiiissi", .types = null },
+    .{ .name = "mode", .signature = "uiii", .types = null },
+    .{ .name = "done", .signature = "2", .types = null },
+    .{ .name = "scale", .signature = "2i", .types = null },
+    .{ .name = "name", .signature = "4s", .types = null },
+    .{ .name = "description", .signature = "4s", .types = null },
+];
+WL_OUTPUT_RELEASE := 0;
+WL_OUTPUT_GEOMETRY_EVENT := 0;
+WL_OUTPUT_MODE_EVENT := 1;
+WL_OUTPUT_DONE_EVENT := 2;
+WL_OUTPUT_SCALE_EVENT := 3;
+WL_OUTPUT_NAME_EVENT := 4;
+WL_OUTPUT_DESCRIPTION_EVENT := 5;
+
+static wl_region: Interface = .{ .name = "wl_region", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static wl_region_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "add", .signature = "iiii", .types = null },
+    .{ .name = "subtract", .signature = "iiii", .types = null },
+];
+WL_REGION_DESTROY := 0;
+WL_REGION_ADD := 1;
+WL_REGION_SUBTRACT := 2;
+
+static wl_subcompositor: Interface = .{ .name = "wl_subcompositor", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static wl_subcompositor_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_subsurface", .signature = "noo", .types = null },
+];
+WL_SUBCOMPOSITOR_DESTROY := 0;
+WL_SUBCOMPOSITOR_GET_SUBSURFACE := 1;
+
+static wl_subsurface: Interface = .{ .name = "wl_subsurface", .version = 1, .method_count = 6, .methods = null, .event_count = 0, .events = null };
+static wl_subsurface_requests: [6]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_position", .signature = "ii", .types = null },
+    .{ .name = "place_above", .signature = "o", .types = null },
+    .{ .name = "place_below", .signature = "o", .types = null },
+    .{ .name = "set_sync", .signature = "", .types = null },
+    .{ .name = "set_desync", .signature = "", .types = null },
+];
+WL_SUBSURFACE_DESTROY := 0;
+WL_SUBSURFACE_SET_POSITION := 1;
+WL_SUBSURFACE_PLACE_ABOVE := 2;
+WL_SUBSURFACE_PLACE_BELOW := 3;
+WL_SUBSURFACE_SET_SYNC := 4;
+WL_SUBSURFACE_SET_DESYNC := 5;
+
+static xdg_activation_v1: Interface = .{ .name = "xdg_activation_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static xdg_activation_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_activation_token", .signature = "n", .types = null },
+    .{ .name = "activate", .signature = "so", .types = null },
+];
+XDG_ACTIVATION_V1_DESTROY := 0;
+XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN := 1;
+XDG_ACTIVATION_V1_ACTIVATE := 2;
+
+static xdg_activation_token_v1: Interface = .{ .name = "xdg_activation_token_v1", .version = 1, .method_count = 5, .methods = null, .event_count = 1, .events = null };
+static xdg_activation_token_v1_requests: [5]Message = [
+    .{ .name = "set_serial", .signature = "uo", .types = null },
+    .{ .name = "set_app_id", .signature = "s", .types = null },
+    .{ .name = "set_surface", .signature = "o", .types = null },
+    .{ .name = "commit", .signature = "", .types = null },
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static xdg_activation_token_v1_events: [1]Message = [
+    .{ .name = "done", .signature = "s", .types = null },
+];
+XDG_ACTIVATION_TOKEN_V1_SET_SERIAL := 0;
+XDG_ACTIVATION_TOKEN_V1_SET_APP_ID := 1;
+XDG_ACTIVATION_TOKEN_V1_SET_SURFACE := 2;
+XDG_ACTIVATION_TOKEN_V1_COMMIT := 3;
+XDG_ACTIVATION_TOKEN_V1_DESTROY := 4;
+XDG_ACTIVATION_TOKEN_V1_DONE_EVENT := 0;
+
+static zxdg_decoration_manager_v1: Interface = .{ .name = "zxdg_decoration_manager_v1", .version = 1, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static zxdg_decoration_manager_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_toplevel_decoration", .signature = "no", .types = null },
+];
+ZXDG_DECORATION_MANAGER_V1_DESTROY := 0;
+ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION := 1;
+
+static zxdg_toplevel_decoration_v1: Interface = .{ .name = "zxdg_toplevel_decoration_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 1, .events = null };
+static zxdg_toplevel_decoration_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_mode", .signature = "u", .types = null },
+    .{ .name = "unset_mode", .signature = "", .types = null },
+];
+static zxdg_toplevel_decoration_v1_events: [1]Message = [
+    .{ .name = "configure", .signature = "u", .types = null },
+];
+ZXDG_TOPLEVEL_DECORATION_V1_DESTROY := 0;
+ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE := 1;
+ZXDG_TOPLEVEL_DECORATION_V1_UNSET_MODE := 2;
+ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE_EVENT := 0;
+
+static zxdg_output_manager_v1: Interface = .{ .name = "zxdg_output_manager_v1", .version = 3, .method_count = 2, .methods = null, .event_count = 0, .events = null };
+static zxdg_output_manager_v1_requests: [2]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_xdg_output", .signature = "no", .types = null },
+];
+ZXDG_OUTPUT_MANAGER_V1_DESTROY := 0;
+ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT := 1;
+
+static zxdg_output_v1: Interface = .{ .name = "zxdg_output_v1", .version = 3, .method_count = 1, .methods = null, .event_count = 5, .events = null };
+static zxdg_output_v1_requests: [1]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+];
+static zxdg_output_v1_events: [5]Message = [
+    .{ .name = "logical_position", .signature = "ii", .types = null },
+    .{ .name = "logical_size", .signature = "ii", .types = null },
+    .{ .name = "done", .signature = "", .types = null },
+    .{ .name = "name", .signature = "2s", .types = null },
+    .{ .name = "description", .signature = "2s", .types = null },
+];
+ZXDG_OUTPUT_V1_DESTROY := 0;
+ZXDG_OUTPUT_V1_LOGICAL_POSITION_EVENT := 0;
+ZXDG_OUTPUT_V1_LOGICAL_SIZE_EVENT := 1;
+ZXDG_OUTPUT_V1_DONE_EVENT := 2;
+ZXDG_OUTPUT_V1_NAME_EVENT := 3;
+ZXDG_OUTPUT_V1_DESCRIPTION_EVENT := 4;
+
+static xdg_wm_base: Interface = .{ .name = "xdg_wm_base", .version = 7, .method_count = 4, .methods = null, .event_count = 1, .events = null };
+static xdg_wm_base_requests: [4]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "create_positioner", .signature = "n", .types = null },
+    .{ .name = "get_xdg_surface", .signature = "no", .types = null },
+    .{ .name = "pong", .signature = "u", .types = null },
+];
+static xdg_wm_base_events: [1]Message = [
+    .{ .name = "ping", .signature = "u", .types = null },
+];
+XDG_WM_BASE_DESTROY := 0;
+XDG_WM_BASE_CREATE_POSITIONER := 1;
+XDG_WM_BASE_GET_XDG_SURFACE := 2;
+XDG_WM_BASE_PONG := 3;
+XDG_WM_BASE_PING_EVENT := 0;
+
+static xdg_positioner: Interface = .{ .name = "xdg_positioner", .version = 7, .method_count = 10, .methods = null, .event_count = 0, .events = null };
+static xdg_positioner_requests: [10]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_size", .signature = "ii", .types = null },
+    .{ .name = "set_anchor_rect", .signature = "iiii", .types = null },
+    .{ .name = "set_anchor", .signature = "u", .types = null },
+    .{ .name = "set_gravity", .signature = "u", .types = null },
+    .{ .name = "set_constraint_adjustment", .signature = "u", .types = null },
+    .{ .name = "set_offset", .signature = "ii", .types = null },
+    .{ .name = "set_reactive", .signature = "3", .types = null },
+    .{ .name = "set_parent_size", .signature = "3ii", .types = null },
+    .{ .name = "set_parent_configure", .signature = "3u", .types = null },
+];
+XDG_POSITIONER_DESTROY := 0;
+XDG_POSITIONER_SET_SIZE := 1;
+XDG_POSITIONER_SET_ANCHOR_RECT := 2;
+XDG_POSITIONER_SET_ANCHOR := 3;
+XDG_POSITIONER_SET_GRAVITY := 4;
+XDG_POSITIONER_SET_CONSTRAINT_ADJUSTMENT := 5;
+XDG_POSITIONER_SET_OFFSET := 6;
+XDG_POSITIONER_SET_REACTIVE := 7;
+XDG_POSITIONER_SET_PARENT_SIZE := 8;
+XDG_POSITIONER_SET_PARENT_CONFIGURE := 9;
+
+static xdg_surface: Interface = .{ .name = "xdg_surface", .version = 7, .method_count = 5, .methods = null, .event_count = 1, .events = null };
+static xdg_surface_requests: [5]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "get_toplevel", .signature = "n", .types = null },
+    .{ .name = "get_popup", .signature = "n?oo", .types = null },
+    .{ .name = "set_window_geometry", .signature = "iiii", .types = null },
+    .{ .name = "ack_configure", .signature = "u", .types = null },
+];
+static xdg_surface_events: [1]Message = [
+    .{ .name = "configure", .signature = "u", .types = null },
+];
+XDG_SURFACE_DESTROY := 0;
+XDG_SURFACE_GET_TOPLEVEL := 1;
+XDG_SURFACE_GET_POPUP := 2;
+XDG_SURFACE_SET_WINDOW_GEOMETRY := 3;
+XDG_SURFACE_ACK_CONFIGURE := 4;
+XDG_SURFACE_CONFIGURE_EVENT := 0;
+
+static xdg_toplevel: Interface = .{ .name = "xdg_toplevel", .version = 7, .method_count = 14, .methods = null, .event_count = 4, .events = null };
+static xdg_toplevel_requests: [14]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_parent", .signature = "?o", .types = null },
+    .{ .name = "set_title", .signature = "s", .types = null },
+    .{ .name = "set_app_id", .signature = "s", .types = null },
+    .{ .name = "show_window_menu", .signature = "ouii", .types = null },
+    .{ .name = "move", .signature = "ou", .types = null },
+    .{ .name = "resize", .signature = "ouu", .types = null },
+    .{ .name = "set_max_size", .signature = "ii", .types = null },
+    .{ .name = "set_min_size", .signature = "ii", .types = null },
+    .{ .name = "set_maximized", .signature = "", .types = null },
+    .{ .name = "unset_maximized", .signature = "", .types = null },
+    .{ .name = "set_fullscreen", .signature = "?o", .types = null },
+    .{ .name = "unset_fullscreen", .signature = "", .types = null },
+    .{ .name = "set_minimized", .signature = "", .types = null },
+];
+static xdg_toplevel_events: [4]Message = [
+    .{ .name = "configure", .signature = "iia", .types = null },
+    .{ .name = "close", .signature = "", .types = null },
+    .{ .name = "configure_bounds", .signature = "4ii", .types = null },
+    .{ .name = "wm_capabilities", .signature = "5a", .types = null },
+];
+XDG_TOPLEVEL_DESTROY := 0;
+XDG_TOPLEVEL_SET_PARENT := 1;
+XDG_TOPLEVEL_SET_TITLE := 2;
+XDG_TOPLEVEL_SET_APP_ID := 3;
+XDG_TOPLEVEL_SHOW_WINDOW_MENU := 4;
+XDG_TOPLEVEL_MOVE := 5;
+XDG_TOPLEVEL_RESIZE := 6;
+XDG_TOPLEVEL_SET_MAX_SIZE := 7;
+XDG_TOPLEVEL_SET_MIN_SIZE := 8;
+XDG_TOPLEVEL_SET_MAXIMIZED := 9;
+XDG_TOPLEVEL_UNSET_MAXIMIZED := 10;
+XDG_TOPLEVEL_SET_FULLSCREEN := 11;
+XDG_TOPLEVEL_UNSET_FULLSCREEN := 12;
+XDG_TOPLEVEL_SET_MINIMIZED := 13;
+XDG_TOPLEVEL_CONFIGURE_EVENT := 0;
+XDG_TOPLEVEL_CLOSE_EVENT := 1;
+XDG_TOPLEVEL_CONFIGURE_BOUNDS_EVENT := 2;
+XDG_TOPLEVEL_WM_CAPABILITIES_EVENT := 3;
+
+static xdg_popup: Interface = .{ .name = "xdg_popup", .version = 7, .method_count = 3, .methods = null, .event_count = 3, .events = null };
+static xdg_popup_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "grab", .signature = "ou", .types = null },
+    .{ .name = "reposition", .signature = "3ou", .types = null },
+];
+static xdg_popup_events: [3]Message = [
+    .{ .name = "configure", .signature = "iiii", .types = null },
+    .{ .name = "popup_done", .signature = "", .types = null },
+    .{ .name = "repositioned", .signature = "3u", .types = null },
+];
+XDG_POPUP_DESTROY := 0;
+XDG_POPUP_GRAB := 1;
+XDG_POPUP_REPOSITION := 2;
+XDG_POPUP_CONFIGURE_EVENT := 0;
+XDG_POPUP_POPUP_DONE_EVENT := 1;
+XDG_POPUP_REPOSITIONED_EVENT := 2;
+
+static xdg_toplevel_icon_manager_v1: Interface = .{ .name = "xdg_toplevel_icon_manager_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 2, .events = null };
+static xdg_toplevel_icon_manager_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "create_icon", .signature = "n", .types = null },
+    .{ .name = "set_icon", .signature = "o?o", .types = null },
+];
+static xdg_toplevel_icon_manager_v1_events: [2]Message = [
+    .{ .name = "icon_size", .signature = "i", .types = null },
+    .{ .name = "done", .signature = "", .types = null },
+];
+XDG_TOPLEVEL_ICON_MANAGER_V1_DESTROY := 0;
+XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON := 1;
+XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON := 2;
+XDG_TOPLEVEL_ICON_MANAGER_V1_ICON_SIZE_EVENT := 0;
+XDG_TOPLEVEL_ICON_MANAGER_V1_DONE_EVENT := 1;
+
+static xdg_toplevel_icon_v1: Interface = .{ .name = "xdg_toplevel_icon_v1", .version = 1, .method_count = 3, .methods = null, .event_count = 0, .events = null };
+static xdg_toplevel_icon_v1_requests: [3]Message = [
+    .{ .name = "destroy", .signature = "", .types = null },
+    .{ .name = "set_name", .signature = "s", .types = null },
+    .{ .name = "add_buffer", .signature = "oi", .types = null },
+];
+XDG_TOPLEVEL_ICON_V1_DESTROY := 0;
+XDG_TOPLEVEL_ICON_V1_SET_NAME := 1;
+XDG_TOPLEVEL_ICON_V1_ADD_BUFFER := 2;
+
+// Points the tables at each other.
+link := proc() {
+    wp_cursor_shape_manager_v1.methods = wp_cursor_shape_manager_v1_requests&[..].ptr;
+    wp_cursor_shape_manager_v1_requests[0].types = types&[0..].ptr;
+    wp_cursor_shape_manager_v1_requests[1].types = types&[0..].ptr;
+    types[0] = wp_cursor_shape_device_v1&;
+    types[1] = wl_pointer&;
+    wp_cursor_shape_manager_v1_requests[2].types = types&[2..].ptr;
+    types[2] = wp_cursor_shape_device_v1&;
+    types[3] = zwp_tablet_tool_v2&;
+    wp_cursor_shape_device_v1.methods = wp_cursor_shape_device_v1_requests&[..].ptr;
+    wp_cursor_shape_device_v1_requests[0].types = types&[4..].ptr;
+    wp_cursor_shape_device_v1_requests[1].types = types&[4..].ptr;
+    wp_fractional_scale_manager_v1.methods = wp_fractional_scale_manager_v1_requests&[..].ptr;
+    wp_fractional_scale_manager_v1_requests[0].types = types&[6..].ptr;
+    wp_fractional_scale_manager_v1_requests[1].types = types&[6..].ptr;
+    types[6] = wp_fractional_scale_v1&;
+    types[7] = wl_surface&;
+    wp_fractional_scale_v1.methods = wp_fractional_scale_v1_requests&[..].ptr;
+    wp_fractional_scale_v1_requests[0].types = types&[8..].ptr;
+    wp_fractional_scale_v1.events = wp_fractional_scale_v1_events&[..].ptr;
+    wp_fractional_scale_v1_events[0].types = types&[8..].ptr;
+    zwp_idle_inhibit_manager_v1.methods = zwp_idle_inhibit_manager_v1_requests&[..].ptr;
+    zwp_idle_inhibit_manager_v1_requests[0].types = types&[9..].ptr;
+    zwp_idle_inhibit_manager_v1_requests[1].types = types&[9..].ptr;
+    types[9] = zwp_idle_inhibitor_v1&;
+    types[10] = wl_surface&;
+    zwp_idle_inhibitor_v1.methods = zwp_idle_inhibitor_v1_requests&[..].ptr;
+    zwp_idle_inhibitor_v1_requests[0].types = types&[11..].ptr;
+    zwp_pointer_constraints_v1.methods = zwp_pointer_constraints_v1_requests&[..].ptr;
+    zwp_pointer_constraints_v1_requests[0].types = types&[11..].ptr;
+    zwp_pointer_constraints_v1_requests[1].types = types&[11..].ptr;
+    types[11] = zwp_locked_pointer_v1&;
+    types[12] = wl_surface&;
+    types[13] = wl_pointer&;
+    types[14] = wl_region&;
+    zwp_pointer_constraints_v1_requests[2].types = types&[16..].ptr;
+    types[16] = zwp_confined_pointer_v1&;
+    types[17] = wl_surface&;
+    types[18] = wl_pointer&;
+    types[19] = wl_region&;
+    zwp_locked_pointer_v1.methods = zwp_locked_pointer_v1_requests&[..].ptr;
+    zwp_locked_pointer_v1_requests[0].types = types&[21..].ptr;
+    zwp_locked_pointer_v1_requests[1].types = types&[21..].ptr;
+    zwp_locked_pointer_v1_requests[2].types = types&[23..].ptr;
+    types[23] = wl_region&;
+    zwp_locked_pointer_v1.events = zwp_locked_pointer_v1_events&[..].ptr;
+    zwp_locked_pointer_v1_events[0].types = types&[24..].ptr;
+    zwp_locked_pointer_v1_events[1].types = types&[24..].ptr;
+    zwp_confined_pointer_v1.methods = zwp_confined_pointer_v1_requests&[..].ptr;
+    zwp_confined_pointer_v1_requests[0].types = types&[24..].ptr;
+    zwp_confined_pointer_v1_requests[1].types = types&[24..].ptr;
+    types[24] = wl_region&;
+    zwp_confined_pointer_v1.events = zwp_confined_pointer_v1_events&[..].ptr;
+    zwp_confined_pointer_v1_events[0].types = types&[25..].ptr;
+    zwp_confined_pointer_v1_events[1].types = types&[25..].ptr;
+    wp_pointer_warp_v1.methods = wp_pointer_warp_v1_requests&[..].ptr;
+    wp_pointer_warp_v1_requests[0].types = types&[25..].ptr;
+    wp_pointer_warp_v1_requests[1].types = types&[25..].ptr;
+    types[25] = wl_surface&;
+    types[26] = wl_pointer&;
+    zwp_primary_selection_device_manager_v1.methods = zwp_primary_selection_device_manager_v1_requests&[..].ptr;
+    zwp_primary_selection_device_manager_v1_requests[0].types = types&[30..].ptr;
+    types[30] = zwp_primary_selection_source_v1&;
+    zwp_primary_selection_device_manager_v1_requests[1].types = types&[31..].ptr;
+    types[31] = zwp_primary_selection_device_v1&;
+    types[32] = wl_seat&;
+    zwp_primary_selection_device_manager_v1_requests[2].types = types&[33..].ptr;
+    zwp_primary_selection_device_v1.methods = zwp_primary_selection_device_v1_requests&[..].ptr;
+    zwp_primary_selection_device_v1_requests[0].types = types&[33..].ptr;
+    types[33] = zwp_primary_selection_source_v1&;
+    zwp_primary_selection_device_v1_requests[1].types = types&[35..].ptr;
+    zwp_primary_selection_device_v1.events = zwp_primary_selection_device_v1_events&[..].ptr;
+    zwp_primary_selection_device_v1_events[0].types = types&[35..].ptr;
+    types[35] = zwp_primary_selection_offer_v1&;
+    zwp_primary_selection_device_v1_events[1].types = types&[36..].ptr;
+    types[36] = zwp_primary_selection_offer_v1&;
+    zwp_primary_selection_offer_v1.methods = zwp_primary_selection_offer_v1_requests&[..].ptr;
+    zwp_primary_selection_offer_v1_requests[0].types = types&[37..].ptr;
+    zwp_primary_selection_offer_v1_requests[1].types = types&[39..].ptr;
+    zwp_primary_selection_offer_v1.events = zwp_primary_selection_offer_v1_events&[..].ptr;
+    zwp_primary_selection_offer_v1_events[0].types = types&[39..].ptr;
+    zwp_primary_selection_source_v1.methods = zwp_primary_selection_source_v1_requests&[..].ptr;
+    zwp_primary_selection_source_v1_requests[0].types = types&[40..].ptr;
+    zwp_primary_selection_source_v1_requests[1].types = types&[41..].ptr;
+    zwp_primary_selection_source_v1.events = zwp_primary_selection_source_v1_events&[..].ptr;
+    zwp_primary_selection_source_v1_events[0].types = types&[41..].ptr;
+    zwp_primary_selection_source_v1_events[1].types = types&[43..].ptr;
+    zwp_relative_pointer_manager_v1.methods = zwp_relative_pointer_manager_v1_requests&[..].ptr;
+    zwp_relative_pointer_manager_v1_requests[0].types = types&[43..].ptr;
+    zwp_relative_pointer_manager_v1_requests[1].types = types&[43..].ptr;
+    types[43] = zwp_relative_pointer_v1&;
+    types[44] = wl_pointer&;
+    zwp_relative_pointer_v1.methods = zwp_relative_pointer_v1_requests&[..].ptr;
+    zwp_relative_pointer_v1_requests[0].types = types&[45..].ptr;
+    zwp_relative_pointer_v1.events = zwp_relative_pointer_v1_events&[..].ptr;
+    zwp_relative_pointer_v1_events[0].types = types&[45..].ptr;
+    zwp_tablet_manager_v2.methods = zwp_tablet_manager_v2_requests&[..].ptr;
+    zwp_tablet_manager_v2_requests[0].types = types&[51..].ptr;
+    types[51] = zwp_tablet_seat_v2&;
+    types[52] = wl_seat&;
+    zwp_tablet_manager_v2_requests[1].types = types&[53..].ptr;
+    zwp_tablet_seat_v2.methods = zwp_tablet_seat_v2_requests&[..].ptr;
+    zwp_tablet_seat_v2_requests[0].types = types&[53..].ptr;
+    zwp_tablet_seat_v2.events = zwp_tablet_seat_v2_events&[..].ptr;
+    zwp_tablet_seat_v2_events[0].types = types&[53..].ptr;
+    types[53] = zwp_tablet_v2&;
+    zwp_tablet_seat_v2_events[1].types = types&[54..].ptr;
+    types[54] = zwp_tablet_tool_v2&;
+    zwp_tablet_seat_v2_events[2].types = types&[55..].ptr;
+    types[55] = zwp_tablet_pad_v2&;
+    zwp_tablet_tool_v2.methods = zwp_tablet_tool_v2_requests&[..].ptr;
+    zwp_tablet_tool_v2_requests[0].types = types&[56..].ptr;
+    types[57] = wl_surface&;
+    zwp_tablet_tool_v2_requests[1].types = types&[60..].ptr;
+    zwp_tablet_tool_v2.events = zwp_tablet_tool_v2_events&[..].ptr;
+    zwp_tablet_tool_v2_events[0].types = types&[60..].ptr;
+    zwp_tablet_tool_v2_events[1].types = types&[61..].ptr;
+    zwp_tablet_tool_v2_events[2].types = types&[63..].ptr;
+    zwp_tablet_tool_v2_events[3].types = types&[65..].ptr;
+    zwp_tablet_tool_v2_events[4].types = types&[66..].ptr;
+    zwp_tablet_tool_v2_events[5].types = types&[66..].ptr;
+    zwp_tablet_tool_v2_events[6].types = types&[66..].ptr;
+    types[67] = zwp_tablet_v2&;
+    types[68] = wl_surface&;
+    zwp_tablet_tool_v2_events[7].types = types&[69..].ptr;
+    zwp_tablet_tool_v2_events[8].types = types&[69..].ptr;
+    zwp_tablet_tool_v2_events[9].types = types&[70..].ptr;
+    zwp_tablet_tool_v2_events[10].types = types&[70..].ptr;
+    zwp_tablet_tool_v2_events[11].types = types&[72..].ptr;
+    zwp_tablet_tool_v2_events[12].types = types&[73..].ptr;
+    zwp_tablet_tool_v2_events[13].types = types&[74..].ptr;
+    zwp_tablet_tool_v2_events[14].types = types&[76..].ptr;
+    zwp_tablet_tool_v2_events[15].types = types&[77..].ptr;
+    zwp_tablet_tool_v2_events[16].types = types&[78..].ptr;
+    zwp_tablet_tool_v2_events[17].types = types&[80..].ptr;
+    zwp_tablet_tool_v2_events[18].types = types&[83..].ptr;
+    zwp_tablet_v2.methods = zwp_tablet_v2_requests&[..].ptr;
+    zwp_tablet_v2_requests[0].types = types&[84..].ptr;
+    zwp_tablet_v2.events = zwp_tablet_v2_events&[..].ptr;
+    zwp_tablet_v2_events[0].types = types&[84..].ptr;
+    zwp_tablet_v2_events[1].types = types&[85..].ptr;
+    zwp_tablet_v2_events[2].types = types&[87..].ptr;
+    zwp_tablet_v2_events[3].types = types&[88..].ptr;
+    zwp_tablet_v2_events[4].types = types&[88..].ptr;
+    zwp_tablet_v2_events[5].types = types&[88..].ptr;
+    zwp_tablet_pad_ring_v2.methods = zwp_tablet_pad_ring_v2_requests&[..].ptr;
+    zwp_tablet_pad_ring_v2_requests[0].types = types&[89..].ptr;
+    zwp_tablet_pad_ring_v2_requests[1].types = types&[91..].ptr;
+    zwp_tablet_pad_ring_v2.events = zwp_tablet_pad_ring_v2_events&[..].ptr;
+    zwp_tablet_pad_ring_v2_events[0].types = types&[91..].ptr;
+    zwp_tablet_pad_ring_v2_events[1].types = types&[92..].ptr;
+    zwp_tablet_pad_ring_v2_events[2].types = types&[93..].ptr;
+    zwp_tablet_pad_ring_v2_events[3].types = types&[93..].ptr;
+    zwp_tablet_pad_strip_v2.methods = zwp_tablet_pad_strip_v2_requests&[..].ptr;
+    zwp_tablet_pad_strip_v2_requests[0].types = types&[94..].ptr;
+    zwp_tablet_pad_strip_v2_requests[1].types = types&[96..].ptr;
+    zwp_tablet_pad_strip_v2.events = zwp_tablet_pad_strip_v2_events&[..].ptr;
+    zwp_tablet_pad_strip_v2_events[0].types = types&[96..].ptr;
+    zwp_tablet_pad_strip_v2_events[1].types = types&[97..].ptr;
+    zwp_tablet_pad_strip_v2_events[2].types = types&[98..].ptr;
+    zwp_tablet_pad_strip_v2_events[3].types = types&[98..].ptr;
+    zwp_tablet_pad_group_v2.methods = zwp_tablet_pad_group_v2_requests&[..].ptr;
+    zwp_tablet_pad_group_v2_requests[0].types = types&[99..].ptr;
+    zwp_tablet_pad_group_v2.events = zwp_tablet_pad_group_v2_events&[..].ptr;
+    zwp_tablet_pad_group_v2_events[0].types = types&[99..].ptr;
+    zwp_tablet_pad_group_v2_events[1].types = types&[100..].ptr;
+    types[100] = zwp_tablet_pad_ring_v2&;
+    zwp_tablet_pad_group_v2_events[2].types = types&[101..].ptr;
+    types[101] = zwp_tablet_pad_strip_v2&;
+    zwp_tablet_pad_group_v2_events[3].types = types&[102..].ptr;
+    zwp_tablet_pad_group_v2_events[4].types = types&[103..].ptr;
+    zwp_tablet_pad_group_v2_events[5].types = types&[103..].ptr;
+    zwp_tablet_pad_group_v2_events[6].types = types&[106..].ptr;
+    types[106] = zwp_tablet_pad_dial_v2&;
+    zwp_tablet_pad_v2.methods = zwp_tablet_pad_v2_requests&[..].ptr;
+    zwp_tablet_pad_v2_requests[0].types = types&[107..].ptr;
+    zwp_tablet_pad_v2_requests[1].types = types&[110..].ptr;
+    zwp_tablet_pad_v2.events = zwp_tablet_pad_v2_events&[..].ptr;
+    zwp_tablet_pad_v2_events[0].types = types&[110..].ptr;
+    types[110] = zwp_tablet_pad_group_v2&;
+    zwp_tablet_pad_v2_events[1].types = types&[111..].ptr;
+    zwp_tablet_pad_v2_events[2].types = types&[112..].ptr;
+    zwp_tablet_pad_v2_events[3].types = types&[113..].ptr;
+    zwp_tablet_pad_v2_events[4].types = types&[113..].ptr;
+    zwp_tablet_pad_v2_events[5].types = types&[116..].ptr;
+    types[117] = zwp_tablet_v2&;
+    types[118] = wl_surface&;
+    zwp_tablet_pad_v2_events[6].types = types&[119..].ptr;
+    types[120] = wl_surface&;
+    zwp_tablet_pad_v2_events[7].types = types&[121..].ptr;
+    zwp_tablet_pad_dial_v2.methods = zwp_tablet_pad_dial_v2_requests&[..].ptr;
+    zwp_tablet_pad_dial_v2_requests[0].types = types&[121..].ptr;
+    zwp_tablet_pad_dial_v2_requests[1].types = types&[123..].ptr;
+    zwp_tablet_pad_dial_v2.events = zwp_tablet_pad_dial_v2_events&[..].ptr;
+    zwp_tablet_pad_dial_v2_events[0].types = types&[123..].ptr;
+    zwp_tablet_pad_dial_v2_events[1].types = types&[124..].ptr;
+    zwp_text_input_v3.methods = zwp_text_input_v3_requests&[..].ptr;
+    zwp_text_input_v3_requests[0].types = types&[125..].ptr;
+    zwp_text_input_v3_requests[1].types = types&[125..].ptr;
+    zwp_text_input_v3_requests[2].types = types&[125..].ptr;
+    zwp_text_input_v3_requests[3].types = types&[125..].ptr;
+    zwp_text_input_v3_requests[4].types = types&[128..].ptr;
+    zwp_text_input_v3_requests[5].types = types&[129..].ptr;
+    zwp_text_input_v3_requests[6].types = types&[131..].ptr;
+    zwp_text_input_v3_requests[7].types = types&[135..].ptr;
+    zwp_text_input_v3.events = zwp_text_input_v3_events&[..].ptr;
+    zwp_text_input_v3_events[0].types = types&[135..].ptr;
+    types[135] = wl_surface&;
+    zwp_text_input_v3_events[1].types = types&[136..].ptr;
+    types[136] = wl_surface&;
+    zwp_text_input_v3_events[2].types = types&[137..].ptr;
+    zwp_text_input_v3_events[3].types = types&[140..].ptr;
+    zwp_text_input_v3_events[4].types = types&[141..].ptr;
+    zwp_text_input_v3_events[5].types = types&[143..].ptr;
+    zwp_text_input_manager_v3.methods = zwp_text_input_manager_v3_requests&[..].ptr;
+    zwp_text_input_manager_v3_requests[0].types = types&[144..].ptr;
+    zwp_text_input_manager_v3_requests[1].types = types&[144..].ptr;
+    types[144] = zwp_text_input_v3&;
+    types[145] = wl_seat&;
+    wp_viewporter.methods = wp_viewporter_requests&[..].ptr;
+    wp_viewporter_requests[0].types = types&[146..].ptr;
+    wp_viewporter_requests[1].types = types&[146..].ptr;
+    types[146] = wp_viewport&;
+    types[147] = wl_surface&;
+    wp_viewport.methods = wp_viewport_requests&[..].ptr;
+    wp_viewport_requests[0].types = types&[148..].ptr;
+    wp_viewport_requests[1].types = types&[148..].ptr;
+    wp_viewport_requests[2].types = types&[152..].ptr;
+    wl_display.methods = wl_display_requests&[..].ptr;
+    wl_display_requests[0].types = types&[154..].ptr;
+    types[154] = wl_callback&;
+    wl_display_requests[1].types = types&[155..].ptr;
+    types[155] = wl_registry&;
+    wl_display.events = wl_display_events&[..].ptr;
+    wl_display_events[0].types = types&[156..].ptr;
+    wl_display_events[1].types = types&[159..].ptr;
+    wl_registry.methods = wl_registry_requests&[..].ptr;
+    wl_registry_requests[0].types = types&[160..].ptr;
+    wl_registry.events = wl_registry_events&[..].ptr;
+    wl_registry_events[0].types = types&[164..].ptr;
+    wl_registry_events[1].types = types&[167..].ptr;
+    wl_callback.events = wl_callback_events&[..].ptr;
+    wl_callback_events[0].types = types&[168..].ptr;
+    wl_compositor.methods = wl_compositor_requests&[..].ptr;
+    wl_compositor_requests[0].types = types&[169..].ptr;
+    types[169] = wl_surface&;
+    wl_compositor_requests[1].types = types&[170..].ptr;
+    types[170] = wl_region&;
+    wl_shm_pool.methods = wl_shm_pool_requests&[..].ptr;
+    wl_shm_pool_requests[0].types = types&[171..].ptr;
+    types[171] = wl_buffer&;
+    wl_shm_pool_requests[1].types = types&[177..].ptr;
+    wl_shm_pool_requests[2].types = types&[177..].ptr;
+    wl_shm.methods = wl_shm_requests&[..].ptr;
+    wl_shm_requests[0].types = types&[178..].ptr;
+    types[178] = wl_shm_pool&;
+    wl_shm.events = wl_shm_events&[..].ptr;
+    wl_shm_events[0].types = types&[181..].ptr;
+    wl_buffer.methods = wl_buffer_requests&[..].ptr;
+    wl_buffer_requests[0].types = types&[182..].ptr;
+    wl_buffer.events = wl_buffer_events&[..].ptr;
+    wl_buffer_events[0].types = types&[182..].ptr;
+    wl_data_offer.methods = wl_data_offer_requests&[..].ptr;
+    wl_data_offer_requests[0].types = types&[182..].ptr;
+    wl_data_offer_requests[1].types = types&[184..].ptr;
+    wl_data_offer_requests[2].types = types&[186..].ptr;
+    wl_data_offer_requests[3].types = types&[186..].ptr;
+    wl_data_offer_requests[4].types = types&[186..].ptr;
+    wl_data_offer.events = wl_data_offer_events&[..].ptr;
+    wl_data_offer_events[0].types = types&[188..].ptr;
+    wl_data_offer_events[1].types = types&[189..].ptr;
+    wl_data_offer_events[2].types = types&[190..].ptr;
+    wl_data_source.methods = wl_data_source_requests&[..].ptr;
+    wl_data_source_requests[0].types = types&[191..].ptr;
+    wl_data_source_requests[1].types = types&[192..].ptr;
+    wl_data_source_requests[2].types = types&[192..].ptr;
+    wl_data_source.events = wl_data_source_events&[..].ptr;
+    wl_data_source_events[0].types = types&[193..].ptr;
+    wl_data_source_events[1].types = types&[194..].ptr;
+    wl_data_source_events[2].types = types&[196..].ptr;
+    wl_data_source_events[3].types = types&[196..].ptr;
+    wl_data_source_events[4].types = types&[196..].ptr;
+    wl_data_source_events[5].types = types&[196..].ptr;
+    wl_data_device.methods = wl_data_device_requests&[..].ptr;
+    wl_data_device_requests[0].types = types&[197..].ptr;
+    types[197] = wl_data_source&;
+    types[198] = wl_surface&;
+    types[199] = wl_surface&;
+    wl_data_device_requests[1].types = types&[201..].ptr;
+    types[201] = wl_data_source&;
+    wl_data_device_requests[2].types = types&[203..].ptr;
+    wl_data_device.events = wl_data_device_events&[..].ptr;
+    wl_data_device_events[0].types = types&[203..].ptr;
+    types[203] = wl_data_offer&;
+    wl_data_device_events[1].types = types&[204..].ptr;
+    types[205] = wl_surface&;
+    types[208] = wl_data_offer&;
+    wl_data_device_events[2].types = types&[209..].ptr;
+    wl_data_device_events[3].types = types&[209..].ptr;
+    wl_data_device_events[4].types = types&[212..].ptr;
+    wl_data_device_events[5].types = types&[212..].ptr;
+    types[212] = wl_data_offer&;
+    wl_data_device_manager.methods = wl_data_device_manager_requests&[..].ptr;
+    wl_data_device_manager_requests[0].types = types&[213..].ptr;
+    types[213] = wl_data_source&;
+    wl_data_device_manager_requests[1].types = types&[214..].ptr;
+    types[214] = wl_data_device&;
+    types[215] = wl_seat&;
+    wl_shell.methods = wl_shell_requests&[..].ptr;
+    wl_shell_requests[0].types = types&[216..].ptr;
+    types[216] = wl_shell_surface&;
+    types[217] = wl_surface&;
+    wl_shell_surface.methods = wl_shell_surface_requests&[..].ptr;
+    wl_shell_surface_requests[0].types = types&[218..].ptr;
+    wl_shell_surface_requests[1].types = types&[219..].ptr;
+    types[219] = wl_seat&;
+    wl_shell_surface_requests[2].types = types&[221..].ptr;
+    types[221] = wl_seat&;
+    wl_shell_surface_requests[3].types = types&[224..].ptr;
+    wl_shell_surface_requests[4].types = types&[224..].ptr;
+    types[224] = wl_surface&;
+    wl_shell_surface_requests[5].types = types&[228..].ptr;
+    types[230] = wl_output&;
+    wl_shell_surface_requests[6].types = types&[231..].ptr;
+    types[231] = wl_seat&;
+    types[233] = wl_surface&;
+    wl_shell_surface_requests[7].types = types&[237..].ptr;
+    types[237] = wl_output&;
+    wl_shell_surface_requests[8].types = types&[238..].ptr;
+    wl_shell_surface_requests[9].types = types&[239..].ptr;
+    wl_shell_surface.events = wl_shell_surface_events&[..].ptr;
+    wl_shell_surface_events[0].types = types&[240..].ptr;
+    wl_shell_surface_events[1].types = types&[241..].ptr;
+    wl_shell_surface_events[2].types = types&[244..].ptr;
+    wl_surface.methods = wl_surface_requests&[..].ptr;
+    wl_surface_requests[0].types = types&[244..].ptr;
+    wl_surface_requests[1].types = types&[244..].ptr;
+    types[244] = wl_buffer&;
+    wl_surface_requests[2].types = types&[247..].ptr;
+    wl_surface_requests[3].types = types&[251..].ptr;
+    types[251] = wl_callback&;
+    wl_surface_requests[4].types = types&[252..].ptr;
+    types[252] = wl_region&;
+    wl_surface_requests[5].types = types&[253..].ptr;
+    types[253] = wl_region&;
+    wl_surface_requests[6].types = types&[254..].ptr;
+    wl_surface_requests[7].types = types&[254..].ptr;
+    wl_surface_requests[8].types = types&[255..].ptr;
+    wl_surface_requests[9].types = types&[256..].ptr;
+    wl_surface_requests[10].types = types&[260..].ptr;
+    wl_surface.events = wl_surface_events&[..].ptr;
+    wl_surface_events[0].types = types&[262..].ptr;
+    types[262] = wl_output&;
+    wl_surface_events[1].types = types&[263..].ptr;
+    types[263] = wl_output&;
+    wl_surface_events[2].types = types&[264..].ptr;
+    wl_surface_events[3].types = types&[265..].ptr;
+    wl_seat.methods = wl_seat_requests&[..].ptr;
+    wl_seat_requests[0].types = types&[266..].ptr;
+    types[266] = wl_pointer&;
+    wl_seat_requests[1].types = types&[267..].ptr;
+    types[267] = wl_keyboard&;
+    wl_seat_requests[2].types = types&[268..].ptr;
+    types[268] = wl_touch&;
+    wl_seat_requests[3].types = types&[269..].ptr;
+    wl_seat.events = wl_seat_events&[..].ptr;
+    wl_seat_events[0].types = types&[269..].ptr;
+    wl_seat_events[1].types = types&[270..].ptr;
+    wl_pointer.methods = wl_pointer_requests&[..].ptr;
+    wl_pointer_requests[0].types = types&[271..].ptr;
+    types[272] = wl_surface&;
+    wl_pointer_requests[1].types = types&[275..].ptr;
+    wl_pointer.events = wl_pointer_events&[..].ptr;
+    wl_pointer_events[0].types = types&[275..].ptr;
+    types[276] = wl_surface&;
+    wl_pointer_events[1].types = types&[279..].ptr;
+    types[280] = wl_surface&;
+    wl_pointer_events[2].types = types&[281..].ptr;
+    wl_pointer_events[3].types = types&[284..].ptr;
+    wl_pointer_events[4].types = types&[288..].ptr;
+    wl_pointer_events[5].types = types&[291..].ptr;
+    wl_pointer_events[6].types = types&[291..].ptr;
+    wl_pointer_events[7].types = types&[292..].ptr;
+    wl_pointer_events[8].types = types&[294..].ptr;
+    wl_pointer_events[9].types = types&[296..].ptr;
+    wl_pointer_events[10].types = types&[298..].ptr;
+    wl_keyboard.methods = wl_keyboard_requests&[..].ptr;
+    wl_keyboard_requests[0].types = types&[300..].ptr;
+    wl_keyboard.events = wl_keyboard_events&[..].ptr;
+    wl_keyboard_events[0].types = types&[300..].ptr;
+    wl_keyboard_events[1].types = types&[303..].ptr;
+    types[304] = wl_surface&;
+    wl_keyboard_events[2].types = types&[306..].ptr;
+    types[307] = wl_surface&;
+    wl_keyboard_events[3].types = types&[308..].ptr;
+    wl_keyboard_events[4].types = types&[312..].ptr;
+    wl_keyboard_events[5].types = types&[317..].ptr;
+    wl_touch.methods = wl_touch_requests&[..].ptr;
+    wl_touch_requests[0].types = types&[319..].ptr;
+    wl_touch.events = wl_touch_events&[..].ptr;
+    wl_touch_events[0].types = types&[319..].ptr;
+    types[321] = wl_surface&;
+    wl_touch_events[1].types = types&[325..].ptr;
+    wl_touch_events[2].types = types&[328..].ptr;
+    wl_touch_events[3].types = types&[332..].ptr;
+    wl_touch_events[4].types = types&[332..].ptr;
+    wl_touch_events[5].types = types&[332..].ptr;
+    wl_touch_events[6].types = types&[335..].ptr;
+    wl_output.methods = wl_output_requests&[..].ptr;
+    wl_output_requests[0].types = types&[337..].ptr;
+    wl_output.events = wl_output_events&[..].ptr;
+    wl_output_events[0].types = types&[337..].ptr;
+    wl_output_events[1].types = types&[345..].ptr;
+    wl_output_events[2].types = types&[349..].ptr;
+    wl_output_events[3].types = types&[349..].ptr;
+    wl_output_events[4].types = types&[350..].ptr;
+    wl_output_events[5].types = types&[351..].ptr;
+    wl_region.methods = wl_region_requests&[..].ptr;
+    wl_region_requests[0].types = types&[352..].ptr;
+    wl_region_requests[1].types = types&[352..].ptr;
+    wl_region_requests[2].types = types&[356..].ptr;
+    wl_subcompositor.methods = wl_subcompositor_requests&[..].ptr;
+    wl_subcompositor_requests[0].types = types&[360..].ptr;
+    wl_subcompositor_requests[1].types = types&[360..].ptr;
+    types[360] = wl_subsurface&;
+    types[361] = wl_surface&;
+    types[362] = wl_surface&;
+    wl_subsurface.methods = wl_subsurface_requests&[..].ptr;
+    wl_subsurface_requests[0].types = types&[363..].ptr;
+    wl_subsurface_requests[1].types = types&[363..].ptr;
+    wl_subsurface_requests[2].types = types&[365..].ptr;
+    types[365] = wl_surface&;
+    wl_subsurface_requests[3].types = types&[366..].ptr;
+    types[366] = wl_surface&;
+    wl_subsurface_requests[4].types = types&[367..].ptr;
+    wl_subsurface_requests[5].types = types&[367..].ptr;
+    xdg_activation_v1.methods = xdg_activation_v1_requests&[..].ptr;
+    xdg_activation_v1_requests[0].types = types&[367..].ptr;
+    xdg_activation_v1_requests[1].types = types&[367..].ptr;
+    types[367] = xdg_activation_token_v1&;
+    xdg_activation_v1_requests[2].types = types&[368..].ptr;
+    types[369] = wl_surface&;
+    xdg_activation_token_v1.methods = xdg_activation_token_v1_requests&[..].ptr;
+    xdg_activation_token_v1_requests[0].types = types&[370..].ptr;
+    types[371] = wl_seat&;
+    xdg_activation_token_v1_requests[1].types = types&[372..].ptr;
+    xdg_activation_token_v1_requests[2].types = types&[373..].ptr;
+    types[373] = wl_surface&;
+    xdg_activation_token_v1_requests[3].types = types&[374..].ptr;
+    xdg_activation_token_v1_requests[4].types = types&[374..].ptr;
+    xdg_activation_token_v1.events = xdg_activation_token_v1_events&[..].ptr;
+    xdg_activation_token_v1_events[0].types = types&[374..].ptr;
+    zxdg_decoration_manager_v1.methods = zxdg_decoration_manager_v1_requests&[..].ptr;
+    zxdg_decoration_manager_v1_requests[0].types = types&[375..].ptr;
+    zxdg_decoration_manager_v1_requests[1].types = types&[375..].ptr;
+    types[375] = zxdg_toplevel_decoration_v1&;
+    types[376] = xdg_toplevel&;
+    zxdg_toplevel_decoration_v1.methods = zxdg_toplevel_decoration_v1_requests&[..].ptr;
+    zxdg_toplevel_decoration_v1_requests[0].types = types&[377..].ptr;
+    zxdg_toplevel_decoration_v1_requests[1].types = types&[377..].ptr;
+    zxdg_toplevel_decoration_v1_requests[2].types = types&[378..].ptr;
+    zxdg_toplevel_decoration_v1.events = zxdg_toplevel_decoration_v1_events&[..].ptr;
+    zxdg_toplevel_decoration_v1_events[0].types = types&[378..].ptr;
+    zxdg_output_manager_v1.methods = zxdg_output_manager_v1_requests&[..].ptr;
+    zxdg_output_manager_v1_requests[0].types = types&[379..].ptr;
+    zxdg_output_manager_v1_requests[1].types = types&[379..].ptr;
+    types[379] = zxdg_output_v1&;
+    types[380] = wl_output&;
+    zxdg_output_v1.methods = zxdg_output_v1_requests&[..].ptr;
+    zxdg_output_v1_requests[0].types = types&[381..].ptr;
+    zxdg_output_v1.events = zxdg_output_v1_events&[..].ptr;
+    zxdg_output_v1_events[0].types = types&[381..].ptr;
+    zxdg_output_v1_events[1].types = types&[383..].ptr;
+    zxdg_output_v1_events[2].types = types&[385..].ptr;
+    zxdg_output_v1_events[3].types = types&[385..].ptr;
+    zxdg_output_v1_events[4].types = types&[386..].ptr;
+    xdg_wm_base.methods = xdg_wm_base_requests&[..].ptr;
+    xdg_wm_base_requests[0].types = types&[387..].ptr;
+    xdg_wm_base_requests[1].types = types&[387..].ptr;
+    types[387] = xdg_positioner&;
+    xdg_wm_base_requests[2].types = types&[388..].ptr;
+    types[388] = xdg_surface&;
+    types[389] = wl_surface&;
+    xdg_wm_base_requests[3].types = types&[390..].ptr;
+    xdg_wm_base.events = xdg_wm_base_events&[..].ptr;
+    xdg_wm_base_events[0].types = types&[391..].ptr;
+    xdg_positioner.methods = xdg_positioner_requests&[..].ptr;
+    xdg_positioner_requests[0].types = types&[392..].ptr;
+    xdg_positioner_requests[1].types = types&[392..].ptr;
+    xdg_positioner_requests[2].types = types&[394..].ptr;
+    xdg_positioner_requests[3].types = types&[398..].ptr;
+    xdg_positioner_requests[4].types = types&[399..].ptr;
+    xdg_positioner_requests[5].types = types&[400..].ptr;
+    xdg_positioner_requests[6].types = types&[401..].ptr;
+    xdg_positioner_requests[7].types = types&[403..].ptr;
+    xdg_positioner_requests[8].types = types&[403..].ptr;
+    xdg_positioner_requests[9].types = types&[405..].ptr;
+    xdg_surface.methods = xdg_surface_requests&[..].ptr;
+    xdg_surface_requests[0].types = types&[406..].ptr;
+    xdg_surface_requests[1].types = types&[406..].ptr;
+    types[406] = xdg_toplevel&;
+    xdg_surface_requests[2].types = types&[407..].ptr;
+    types[407] = xdg_popup&;
+    types[408] = xdg_surface&;
+    types[409] = xdg_positioner&;
+    xdg_surface_requests[3].types = types&[410..].ptr;
+    xdg_surface_requests[4].types = types&[414..].ptr;
+    xdg_surface.events = xdg_surface_events&[..].ptr;
+    xdg_surface_events[0].types = types&[415..].ptr;
+    xdg_toplevel.methods = xdg_toplevel_requests&[..].ptr;
+    xdg_toplevel_requests[0].types = types&[416..].ptr;
+    xdg_toplevel_requests[1].types = types&[416..].ptr;
+    types[416] = xdg_toplevel&;
+    xdg_toplevel_requests[2].types = types&[417..].ptr;
+    xdg_toplevel_requests[3].types = types&[418..].ptr;
+    xdg_toplevel_requests[4].types = types&[419..].ptr;
+    types[419] = wl_seat&;
+    xdg_toplevel_requests[5].types = types&[423..].ptr;
+    types[423] = wl_seat&;
+    xdg_toplevel_requests[6].types = types&[425..].ptr;
+    types[425] = wl_seat&;
+    xdg_toplevel_requests[7].types = types&[428..].ptr;
+    xdg_toplevel_requests[8].types = types&[430..].ptr;
+    xdg_toplevel_requests[9].types = types&[432..].ptr;
+    xdg_toplevel_requests[10].types = types&[432..].ptr;
+    xdg_toplevel_requests[11].types = types&[432..].ptr;
+    types[432] = wl_output&;
+    xdg_toplevel_requests[12].types = types&[433..].ptr;
+    xdg_toplevel_requests[13].types = types&[433..].ptr;
+    xdg_toplevel.events = xdg_toplevel_events&[..].ptr;
+    xdg_toplevel_events[0].types = types&[433..].ptr;
+    xdg_toplevel_events[1].types = types&[436..].ptr;
+    xdg_toplevel_events[2].types = types&[436..].ptr;
+    xdg_toplevel_events[3].types = types&[438..].ptr;
+    xdg_popup.methods = xdg_popup_requests&[..].ptr;
+    xdg_popup_requests[0].types = types&[439..].ptr;
+    xdg_popup_requests[1].types = types&[439..].ptr;
+    types[439] = wl_seat&;
+    xdg_popup_requests[2].types = types&[441..].ptr;
+    types[441] = xdg_positioner&;
+    xdg_popup.events = xdg_popup_events&[..].ptr;
+    xdg_popup_events[0].types = types&[443..].ptr;
+    xdg_popup_events[1].types = types&[447..].ptr;
+    xdg_popup_events[2].types = types&[447..].ptr;
+    xdg_toplevel_icon_manager_v1.methods = xdg_toplevel_icon_manager_v1_requests&[..].ptr;
+    xdg_toplevel_icon_manager_v1_requests[0].types = types&[448..].ptr;
+    xdg_toplevel_icon_manager_v1_requests[1].types = types&[448..].ptr;
+    types[448] = xdg_toplevel_icon_v1&;
+    xdg_toplevel_icon_manager_v1_requests[2].types = types&[449..].ptr;
+    types[449] = xdg_toplevel&;
+    types[450] = xdg_toplevel_icon_v1&;
+    xdg_toplevel_icon_manager_v1.events = xdg_toplevel_icon_manager_v1_events&[..].ptr;
+    xdg_toplevel_icon_manager_v1_events[0].types = types&[451..].ptr;
+    xdg_toplevel_icon_manager_v1_events[1].types = types&[452..].ptr;
+    xdg_toplevel_icon_v1.methods = xdg_toplevel_icon_v1_requests&[..].ptr;
+    xdg_toplevel_icon_v1_requests[0].types = types&[452..].ptr;
+    xdg_toplevel_icon_v1_requests[1].types = types&[452..].ptr;
+    xdg_toplevel_icon_v1_requests[2].types = types&[453..].ptr;
+    types[453] = wl_buffer&;
+};

@@ -1,0 +1,820 @@
+// Wayland's keymaps: the compositor sends its keyboard layout as an XKB
+// keymap, the text `xkbcomp` and libxkbcommon write (keycodes, key
+// types, compat, symbols). Read here in Nox, as much of it as typing
+// needs: each key's characters by group and level, the key types that
+// choose a level from the modifiers, and which real modifiers the virtual
+// ones (LevelThree, NumLock...) are. No libxkbcommon.
+std := import("std.nox");
+using std.prelude;
+keysyms := import("keysyms.nox");
+
+export {
+    Keymap,
+    MAX_KEYS,
+    upper,
+}
+
+MAX_KEYS := 256;        // XKB keycodes (Linux's key numbers + 8)
+GROUPS := 4;            // layouts at once
+LEVELS := 8;
+MAX_TYPES := 48;
+MAX_VMODS := 16;
+
+// The real modifiers, as bits: Wayland's masks and the types' maps.
+SHIFT: u32 = 1;
+LOCK: u32 = 2;
+CONTROL: u32 = 4;
+MOD1: u32 = 8;
+
+Entry := struct { mods: u32 = 0, vmods: u32 = 0, level: u8 = 0 };
+
+KeyType := struct {
+    name: [32]u8 = [0].repeat(32),
+    name_len: usize = 0,
+    mods: u32 = 0,                  // the modifiers it looks at (real)
+    vmods: u32 = 0,                 // and virtual ones, made real once the keymap is read
+    entries: [16]Entry = [Entry{ }].repeat(16),
+    count: usize = 0,
+    levels: u8 = 1,
+};
+
+Interpret := struct { sym: [32]u8 = [0].repeat(32), sym_len: usize = 0, vmod: u8 = 0 };
+
+Keymap := struct {
+    chars: [MAX_KEYS][GROUPS][LEVELS]u32 = undefined,     // the character each level types (0: none)
+    types: [MAX_KEYS][GROUPS]u8 = undefined,              // index into key_types (255: none given)
+    levels: [MAX_KEYS][GROUPS]u8 = undefined,
+    groups: [MAX_KEYS]u8 = undefined,                     // groups the key has
+    keypad: [MAX_KEYS]bool = undefined,                   // has keypad keysyms (KP_...)
+    modmap: [MAX_KEYS]u8 = undefined,                     // real modifiers the key is (modifier_map)
+    key_vmods: [MAX_KEYS]u32 = undefined,                 // virtual ones (from compat's interprets)
+    key_types: [MAX_TYPES]KeyType = undefined,
+    type_count: usize = 0,
+    vmod_names: [MAX_VMODS][16]u8 = undefined,
+    vmod_lens: [MAX_VMODS]usize = undefined,
+    vmod_count: usize = 0,
+    vmod_real: [MAX_VMODS]u32 = undefined,                // the real modifiers each virtual one is
+    names: [MAX_KEYS][8]u8 = undefined,                   // keycodes by name (<AC01>)
+    name_lens: [MAX_KEYS]u8 = undefined,
+    aliases: [64][2][8]u8 = undefined,
+    alias_lens: [64][2]u8 = undefined,
+    alias_count: usize = 0,
+    interprets: [32]Interpret = undefined,
+    interpret_count: usize = 0,
+    group_count: u8 = 1,
+};
+
+// ---- reading the text
+
+Token := union {
+    word: *[]u8,            // a name, a keysym, a number
+    key: *[]u8,             // <AC01>, without the angle brackets
+    string: *[]u8,
+    punct: u8,
+    end:,
+};
+
+Lexer := struct { text: *[]u8, at: usize = 0 };
+
+word_byte := proc(b: u8) -> bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_';
+};
+
+Lexer.next := proc(this: *mut Self) -> Token {
+    t := this*.text;
+    while this*.at < t.len {
+        b := t[this*.at]*;
+        if b == ' ' or b == '\t' or b == '\n' or b == '\r' { this*.at += 1; continue }
+        if b == '/' and this*.at + 1 < t.len and t[this*.at + 1]* == '/' or b == '#' {
+            while this*.at < t.len and t[this*.at]* != '\n' { this*.at += 1 }
+            continue;
+        }
+        break;
+    }
+    if this*.at >= t.len { return .end }
+    b := t[this*.at]*;
+    start := this*.at;
+    if b == '<' {
+        end := start + 1;
+        while end < t.len and t[end]* != '>' { end += 1 }
+        this*.at = std.math.min(end + 1, t.len);
+        return .{ .key = t[start + 1..end] };
+    }
+    if b == '"' {
+        end := start + 1;
+        while end < t.len and t[end]* != '"' {
+            if t[end]* == '\\' { end += 1 }
+            end += 1;
+        }
+        this*.at = std.math.min(end + 1, t.len);
+        return .{ .string = t[start + 1..std.math.min(end, t.len)] };
+    }
+    if word_byte(b) {
+        end := start;
+        while end < t.len and word_byte(t[end]*) { end += 1 }
+        this*.at = end;
+        return .{ .word = t[start..end] };
+    }
+    this*.at += 1;
+    return .{ .punct = b };
+};
+
+// Skips to the end of the statement this one started (its `;`, past any
+// braces).
+Lexer.skip_statement := proc(this: *mut Self) {
+    depth: usize = 0;
+    while true {
+        switch this.next() {
+            .end do { return }
+            .punct => p: do {
+                if p == '{' or p == '[' or p == '(' { depth += 1 }
+                if (p == '}' or p == ']' or p == ')') and depth > 0 { depth -= 1 }
+                if p == ';' and depth == 0 { return }
+            }
+            else { }
+        }
+    }
+};
+
+is_punct := proc(t: Token, p: u8) -> bool {
+    switch t {
+        .punct => q: do { return q == p }
+        else { return false }
+    }
+};
+
+number := proc(s: *[]u8) -> ?u32 {
+    if s.len == 0 { return null }
+    n: u32 = 0;
+    if s.len > 2 and s[0]* == '0' and (s[1]* == 'x' or s[1]* == 'X') {
+        for b: in s[2..] {
+            d: u32 = 0;
+            if b* >= '0' and b* <= '9' { d = u32.from(b* - '0') }
+            else if b* >= 'a' and b* <= 'f' { d = u32.from(b* - 'a') + 10 }
+            else if b* >= 'A' and b* <= 'F' { d = u32.from(b* - 'A') + 10 }
+            else { return null }
+            n = u32.wrapping.add(u32.wrapping.mul(n, 16), d);
+        }
+        return n;
+    }
+    for b: in s {
+        if b* < '0' or b* > '9' { return null }
+        n = u32.wrapping.add(u32.wrapping.mul(n, 10), u32.from(b* - 48));
+    }
+    return n;
+};
+
+// ---- keysyms
+
+// The character a keysym name types (0: none).
+char_of := proc(name: *[]u8) -> u32 {
+    if name.len >= 2 and name[0]* == 'U' {
+        hex := name[1..];
+        ok := true;
+        for b: in hex { if !((b* >= '0' and b* <= '9') or (b* >= 'a' and b* <= 'f') or (b* >= 'A' and b* <= 'F')) { ok = false } }
+        if ok {
+            text: [16]u8 = undefined;
+            text[0] = '0';
+            text[1] = 'x';
+            n := std.math.min(hex.len, 14);
+            std.mem.copy(text mut&[2..2 + n], hex[0..n]);
+            return number(text&[0..2 + n])? orelse 0;
+        }
+    }
+    if name.starts_with("0x"&) {
+        sym := number(name)? orelse return 0;
+        if sym >= 0x01000100 and sym <= 0x0110ffff { return sym - 0x01000000 }
+        if (sym >= 0x20 and sym <= 0x7e) or (sym >= 0xa0 and sym <= 0xff) { return sym }
+        return 0;
+    }
+    if name.starts_with("KP_"&) {
+        rest := name[3..];
+        if rest.len == 1 and rest[0]* >= '0' and rest[0]* <= '9' { return u32.from(rest[0]*) }
+        if rest.eq("Space"&) { return ' ' }
+        if rest.eq("Equal"&) { return '=' }
+        if rest.eq("Multiply"&) { return '*' }
+        if rest.eq("Add"&) { return '+' }
+        if rest.eq("Separator"&) { return ',' }
+        if rest.eq("Subtract"&) { return '-' }
+        if rest.eq("Decimal"&) { return '.' }
+        if rest.eq("Divide"&) { return '/' }
+        return 0;
+    }
+    // the table, by name
+    lo: usize = 0;
+    hi: usize = keysyms.KEYSYMS.len;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        e := keysyms.KEYSYMS[mid];
+        switch e.name.order(name) {
+            .less do { lo = mid + 1 }
+            .greater do { hi = mid }
+            .equal do { return e.code }
+        }
+    }
+    return 0;
+};
+
+// A letter's capital (itself when it has none): what Caps Lock types.
+upper := proc(c: u32) -> u32 {
+    if c >= 'a' and c <= 'z' { return c - 32 }
+    if c >= 0xe0 and c <= 0xfe and c != 0xf7 { return c - 32 }
+    if c == 0xff { return 0x178 }
+    if c >= 0x100 and c <= 0x17f {
+        if (c >= 0x139 and c <= 0x148) or (c >= 0x179 and c <= 0x17e) {
+            return c - 1 if c & 1 == 0 else c;
+        }
+        if c == 0x131 or c == 0x138 or c == 0x149 or c == 0x17f { return c }
+        return c - 1 if c & 1 == 1 else c;
+    }
+    if c >= 0x3b1 and c <= 0x3c9 and c != 0x3c2 { return c - 32 }
+    if c >= 0x430 and c <= 0x44f { return c - 32 }
+    if c >= 0x450 and c <= 0x45f { return c - 80 }
+    if c >= 0x561 and c <= 0x586 { return c - 48 }
+    return c;
+};
+
+lower := proc(c: u32) -> u32 {
+    if c >= 'A' and c <= 'Z' { return c + 32 }
+    if c >= 0xc0 and c <= 0xde and c != 0xd7 { return c + 32 }
+    if c >= 0x100 and c <= 0x17f and upper(c + 1) == c and c + 1 != c { return c + 1 if upper(c + 1) == c else c }
+    if c >= 0x391 and c <= 0x3a9 { return c + 32 }
+    if c >= 0x410 and c <= 0x42f { return c + 32 }
+    if c >= 0x400 and c <= 0x40f { return c + 80 }
+    if c >= 0x531 and c <= 0x556 { return c + 48 }
+    return c;
+};
+
+// ---- the keymap
+
+Keymap.clear := proc(this: *mut Self) {
+    for k: in 0..MAX_KEYS {
+        for g: in 0..GROUPS {
+            for l: in 0..LEVELS { this*.chars[k][g][l] = 0 }
+            this*.types[k][g] = 255;
+            this*.levels[k][g] = 0;
+        }
+        this*.groups[k] = 0;
+        this*.keypad[k] = false;
+        this*.modmap[k] = 0;
+        this*.key_vmods[k] = 0;
+        this*.name_lens[k] = 0;
+    }
+    for v: in 0..MAX_VMODS { this*.vmod_real[v] = 0; this*.vmod_lens[v] = 0 }
+    this*.type_count = 0;
+    this*.vmod_count = 0;
+    this*.alias_count = 0;
+    this*.interpret_count = 0;
+    this*.group_count = 1;
+};
+
+Keymap.vmod_index := proc(this: *mut Self, name: *[]u8, add: bool) -> ?usize {
+    for i: in 0..this*.vmod_count {
+        if this*.vmod_names[i]&[0..this*.vmod_lens[i]].eq(name) { return i }
+    }
+    if !add or this*.vmod_count == MAX_VMODS or name.len > 16 { return null }
+    i := this*.vmod_count;
+    std.mem.copy(this*.vmod_names[i] mut&[0..name.len], name);
+    this*.vmod_lens[i] = name.len;
+    this*.vmod_count += 1;
+    return i;
+};
+
+// A modifier name's bits: [real, virtual].
+Keymap.mod_bits := proc(this: *mut Self, name: *[]u8) -> [2]u32 {
+    if name.eq("Shift"&) { return [SHIFT, 0] }
+    if name.eq("Lock"&) { return [LOCK, 0] }
+    if name.eq("Control"&) { return [CONTROL, 0] }
+    if name.eq("Mod1"&) { return [MOD1, 0] }
+    if name.eq("Mod2"&) { return [16, 0] }
+    if name.eq("Mod3"&) { return [32, 0] }
+    if name.eq("Mod4"&) { return [64, 0] }
+    if name.eq("Mod5"&) { return [128, 0] }
+    if name.eq("None"&) { return [0, 0] }
+    if name.eq("all"&) or name.eq("All"&) { return [0xff, 0xffff] }
+    if this.vmod_index(name, false)? => v: { return [0, u32.from(1) << u5.truncate(v)] }
+    return [0, 0];
+};
+
+// `Shift+LevelThree` up to the token after it.
+Keymap.read_mods := proc(this: *mut Self, lx: *mut Lexer, stop: u8) -> [2]u32 {
+    bits := [u32.from(0), u32.from(0)];
+    while true {
+        t := lx.next();
+        switch t {
+            .word => w: do {
+                m := this.mod_bits(w);
+                bits[0] |= m[0];
+                bits[1] |= m[1];
+            }
+            .punct => p: do {
+                if p == stop or p == ';' { return bits }
+            }
+            .end do { return bits }
+            else { }
+        }
+    }
+    return bits;
+};
+
+Keymap.keycode := proc(this: *Self, name: *[]u8) -> ?usize {
+    for k: in 0..MAX_KEYS {
+        n := usize.from(this*.name_lens[k]);
+        if n > 0 and this*.names[k]&[0..n].eq(name) { return k }
+    }
+    for i: in 0..this*.alias_count {
+        if this*.aliases[i][0]&[0..usize.from(this*.alias_lens[i][0])].eq(name) {
+            return this.keycode(this*.aliases[i][1]&[0..usize.from(this*.alias_lens[i][1])]);
+        }
+    }
+    return null;
+};
+
+Keymap.read_keycodes := proc(this: *mut Self, lx: *mut Lexer) {
+    while true {
+        t := lx.next();
+        switch t {
+            .end do { return }
+            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .key => name: do {
+                _ = lx.next();          // =
+                n := lx.next();
+                code: ?u32 = null;
+                if n.word => w: { code = number(w) }
+                _ = lx.next();          // ;
+                if code? => k: {
+                    if k < MAX_KEYS and name.len <= 8 {
+                        std.mem.copy(this*.names[k] mut&[0..name.len], name);
+                        this*.name_lens[k] = u8.from(name.len);
+                    }
+                }
+            }
+            .word => w: do {
+                if w.eq("alias"&) {
+                    a := lx.next();
+                    _ = lx.next();
+                    b := lx.next();
+                    _ = lx.next();
+                    if a.key => x: { if b.key => y: {
+                        if this*.alias_count < 64 and x.len <= 8 and y.len <= 8 {
+                            i := this*.alias_count;
+                            std.mem.copy(this*.aliases[i][0] mut&[0..x.len], x);
+                            std.mem.copy(this*.aliases[i][1] mut&[0..y.len], y);
+                            this*.alias_lens[i] = [u8.from(x.len), u8.from(y.len)];
+                            this*.alias_count += 1;
+                        }
+                    } }
+                } else {
+                    lx.skip_statement();
+                }
+            }
+            else { lx.skip_statement() }
+        }
+    }
+};
+
+Keymap.read_virtual := proc(this: *mut Self, lx: *mut Lexer) {
+    while true {
+        t := lx.next();
+        switch t {
+            .word => w: do { _ = this.vmod_index(w, true) }
+            .punct => p: do { if p == ';' { return } }
+            .end do { return }
+            else { }
+        }
+    }
+};
+
+level_of := proc(t: Token) -> u8 {
+    if t.word => w: {
+        digits := w[5..] if w.starts_with("Level"&) or w.starts_with("level"&) else w;
+        n := number(digits)? orelse return 1;
+        return u8.from(std.math.clamp(n, 1, LEVELS));
+    }
+    return 1;
+};
+
+Keymap.read_types := proc(this: *mut Self, lx: *mut Lexer) {
+    while true {
+        t := lx.next();
+        switch t {
+            .end do { return }
+            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .word => w: do {
+                if w.eq("virtual_modifiers"&) {
+                    this.read_virtual(lx);
+                } else if w.eq("type"&) {
+                    name := lx.next();
+                    _ = lx.next();      // {
+                    kt := KeyType{ };
+                    if name.string => s: {
+                        n := std.math.min(s.len, 32);
+                        std.mem.copy(kt.name mut&[0..n], s[0..n]);
+                        kt.name_len = n;
+                    }
+                    while true {
+                        f := lx.next();
+                        if is_punct(f, '}') { _ = lx.next(); break }
+                        if f == .end { return }
+                        if f.word => fw: {
+                            if fw.eq("modifiers"&) {
+                                _ = lx.next();
+                                m := this.read_mods(lx, ';');
+                                kt.mods = m[0];
+                                kt.vmods = m[1];
+                            } else if fw.eq("map"&) {
+                                _ = lx.next();      // [
+                                m := this.read_mods(lx, ']');
+                                _ = lx.next();      // =
+                                level := level_of(lx.next());
+                                _ = lx.next();      // ;
+                                if kt.count < 16 {
+                                    kt.entries[kt.count] = .{ .mods = m[0], .vmods = m[1], .level = level };
+                                    kt.count += 1;
+                                }
+                                kt.levels = std.math.max(kt.levels, level);
+                            } else if fw.eq("level_name"&) {
+                                _ = lx.next();
+                                level := level_of(lx.next());
+                                kt.levels = std.math.max(kt.levels, level);
+                                lx.skip_statement();
+                            } else {
+                                lx.skip_statement();
+                            }
+                        }
+                    }
+                    if this*.type_count < MAX_TYPES {
+                        this*.key_types[this*.type_count] = kt;
+                        this*.type_count += 1;
+                    }
+                } else {
+                    lx.skip_statement();
+                }
+            }
+            else { lx.skip_statement() }
+        }
+    }
+};
+
+Keymap.read_compat := proc(this: *mut Self, lx: *mut Lexer) {
+    while true {
+        t := lx.next();
+        switch t {
+            .end do { return }
+            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .word => w: do {
+                if w.eq("virtual_modifiers"&) {
+                    this.read_virtual(lx);
+                } else if w.eq("interpret"&) {
+                    sym := lx.next();
+                    it := Interpret{ };
+                    if sym.word => s: {
+                        n := std.math.min(s.len, 32);
+                        std.mem.copy(it.sym mut&[0..n], s[0..n]);
+                        it.sym_len = n;
+                    }
+                    // to the body
+                    while true {
+                        f := lx.next();
+                        if is_punct(f, '{') or f == .end { break }
+                    }
+                    vmod: ?usize = null;
+                    depth: usize = 1;
+                    while depth > 0 {
+                        f := lx.next();
+                        switch f {
+                            .end do { return }
+                            .punct => p: do {
+                                if p == '{' { depth += 1 }
+                                if p == '}' { depth -= 1 }
+                            }
+                            .word => fw: do {
+                                if fw.eq("virtualModifier"&) or fw.eq("virtualmodifier"&) {
+                                    _ = lx.next();
+                                    if lx.next().word => v: { vmod = this.vmod_index(v, false) }
+                                }
+                            }
+                            else { }
+                        }
+                    }
+                    _ = lx.next();      // ;
+                    if vmod? => v: {
+                        if it.sym_len > 0 and !it.sym&[0..it.sym_len].eq("Any"&) and this*.interpret_count < 32 {
+                            it.vmod = u8.from(v);
+                            this*.interprets[this*.interpret_count] = it;
+                            this*.interpret_count += 1;
+                        }
+                    }
+                } else {
+                    lx.skip_statement();
+                }
+            }
+            else { lx.skip_statement() }
+        }
+    }
+};
+
+Keymap.type_named := proc(this: *Self, name: *[]u8) -> ?u8 {
+    for i: in 0..this*.type_count {
+        kt := this*.key_types[i]&;
+        if kt*.name&[0..kt*.name_len].eq(name) { return u8.from(i) }
+    }
+    return null;
+};
+
+group_of := proc(t: Token) -> usize {
+    if t.word => w: {
+        digits := w[5..] if w.starts_with("Group"&) or w.starts_with("group"&) else w;
+        n := number(digits)? orelse return 0;
+        return usize.from(std.math.clamp(n, 1, GROUPS)) - 1;
+    }
+    return 0;
+};
+
+// `[ a, A, ae ]`: a group's levels, the `[` already read.
+Keymap.read_levels := proc(this: *mut Self, lx: *mut Lexer, key: usize, group: usize) {
+    level: usize = 0;
+    first: *[]u8 = ""&;
+    while true {
+        t := lx.next();
+        switch t {
+            .end do { return }
+            .punct => p: do {
+                if p == ']' { break }
+                if p == '{' {           // several keysyms on one level: only the first types
+                    while !is_punct(lx.next(), '}') { }
+                }
+            }
+            .word => w: do {
+                if w.starts_with("KP_"&) { this*.keypad[key] = true }
+                if level < LEVELS {
+                    this*.chars[key][group][level] = char_of(w);
+                    if level == 0 { first = w }
+                }
+                level += 1;
+            }
+            else { }
+        }
+    }
+    this*.levels[key][group] = u8.from(std.math.min(level, LEVELS));
+    this*.groups[key] = std.math.max(this*.groups[key], u8.from(group + 1));
+    this*.group_count = std.math.max(this*.group_count, u8.from(group + 1));
+    // what compat's interprets say the key is (its first keysym, first group)
+    if group == 0 and first.len > 0 {
+        for it: in this*.interprets&[0..this*.interpret_count] {
+            if it*.sym&[0..it*.sym_len].eq(first) {
+                this*.key_vmods[key] |= u32.from(1) << u5.truncate(it*.vmod);
+            }
+        }
+    }
+};
+
+Keymap.read_symbols := proc(this: *mut Self, lx: *mut Lexer) {
+    while true {
+        t := lx.next();
+        switch t {
+            .end do { return }
+            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .word => w: do {
+                if w.eq("key"&) {
+                    this.read_key_body(lx);
+                } else if w.eq("modifier_map"&) {
+                    m := this.mod_bits(word_or_empty(lx.next()));
+                    _ = lx.next();      // {
+                    while true {
+                        e := lx.next();
+                        if is_punct(e, '}') or e == .end { break }
+                        if e.key => kn: {
+                            if this.keycode(kn)? => k: { this*.modmap[k] |= u8.truncate(m[0]) }
+                        }
+                    }
+                    _ = lx.next();      // ;
+                } else {
+                    lx.skip_statement();
+                }
+            }
+            else { lx.skip_statement() }
+        }
+    }
+};
+
+word_or_empty := proc(t: Token) -> *[]u8 {
+    if t.word => w: { return w }
+    return ""&;
+};
+
+// `key <AC01> { [ a, A ] };` or `{ type= "T", symbols[Group1]= [ ... ], ... };`
+Keymap.read_key_body := proc(this: *mut Self, lx: *mut Lexer) {
+    name := lx.next();
+    found: ?usize = null;
+    if name.key => n: { found = this.keycode(n) }
+    _ = lx.next();      // {
+    key := found? orelse MAX_KEYS;
+    explicit: [GROUPS]u8 = [255].repeat(GROUPS);
+    all_type: u8 = 255;
+    depth: usize = 1;
+    group_next: usize = 0;
+    while depth > 0 {
+        t := lx.next();
+        switch t {
+            .end do { return }
+            .punct => p: do {
+                if p == '[' {
+                    if key < MAX_KEYS { this.read_levels(lx, key, group_next) } else { while !is_punct(lx.next(), ']') { } }
+                    group_next += 1;
+                }
+                if p == '{' { depth += 1 }
+                if p == '}' { depth -= 1 }
+            }
+            .word => w: do {
+                if w.eq("type"&) {
+                    next := lx.next();
+                    group: ?usize = null;
+                    if is_punct(next, '[') {
+                        group = group_of(lx.next());
+                        _ = lx.next();      // ]
+                        _ = lx.next();      // =
+                    }
+                    if lx.next().string => s: {
+                        if this.type_named(s)? => ti: {
+                            if group? => g: { explicit[g] = ti } else { all_type = ti }
+                        }
+                    }
+                } else if w.eq("symbols"&) {
+                    _ = lx.next();          // [
+                    g := group_of(lx.next());
+                    _ = lx.next();          // ]
+                    _ = lx.next();          // =
+                    _ = lx.next();          // [
+                    if key < MAX_KEYS and g < GROUPS { this.read_levels(lx, key, g) } else { while !is_punct(lx.next(), ']') { } }
+                } else if w.eq("actions"&) {
+                    // [ SetMods(...), ... ]: not read
+                    _ = lx.next();
+                    _ = lx.next();
+                    _ = lx.next();
+                    _ = lx.next();
+                    _ = lx.next();          // [
+                    d: usize = 1;
+                    while d > 0 {
+                        a := lx.next();
+                        if a == .end { return }
+                        if is_punct(a, '[') { d += 1 }
+                        if is_punct(a, ']') { d -= 1 }
+                    }
+                } else if w.eq("virtualMods"&) or w.eq("virtualmods"&) or w.eq("vmods"&) {
+                    _ = lx.next();          // =
+                    m := this.read_mods_list(lx);
+                    if key < MAX_KEYS { this*.key_vmods[key] |= m }
+                }
+            }
+            else { }
+        }
+    }
+    _ = lx.next();      // ;
+    if key >= MAX_KEYS { return }
+    for g: in 0..GROUPS {
+        ti := explicit[g] if explicit[g] != 255 else all_type;
+        this*.types[key][g] = ti;
+    }
+};
+
+// `LevelThree+NumLock` up to a `,` or the key's end: virtual bits.
+Keymap.read_mods_list := proc(this: *mut Self, lx: *mut Lexer) -> u32 {
+    bits: u32 = 0;
+    while true {
+        save := lx*.at;
+        t := lx.next();
+        switch t {
+            .word => w: do { bits |= this.mod_bits(w)[1] }
+            .punct => p: do {
+                if p == '+' { continue }
+                if p == '}' { lx*.at = save }
+                return bits;
+            }
+            else { return bits }
+        }
+    }
+    return bits;
+};
+
+// The type a key has when the keymap names none, as XKB guesses it.
+Keymap.guess_type := proc(this: *Self, key: usize, group: usize) -> ?u8 {
+    n := this*.levels[key][group];
+    c := this*.chars[key][group]&;
+    alpha := proc(lo: u32, hi: u32) -> bool { return lo != 0 and upper(lo) == hi and lower(hi) == lo and lo != hi };
+    if n <= 1 { return this.type_named("ONE_LEVEL"&) }
+    if this*.keypad[key] {
+        return this.type_named("KEYPAD"&) if n <= 2 else this.type_named("FOUR_LEVEL_KEYPAD"&);
+    }
+    if n == 2 {
+        if alpha(c[0]*, c[1]*) { return this.type_named("ALPHABETIC"&) }
+        return this.type_named("TWO_LEVEL"&);
+    }
+    if alpha(c[0]*, c[1]*) {
+        if alpha(c[2]*, c[3]*) { return this.type_named("FOUR_LEVEL_ALPHABETIC"&) }
+        return this.type_named("FOUR_LEVEL_SEMIALPHABETIC"&);
+    }
+    return this.type_named("FOUR_LEVEL"&);
+};
+
+// Reads a keymap's text; false when it isn't one.
+Keymap.read := proc(this: *mut Self, text: *[]u8) -> bool {
+    this.clear();
+    lx := Lexer{ .text = text };
+    sections: usize = 0;
+    while true {
+        t := lx mut&.next();
+        if t == .end { break }
+        if t.word => w: {
+            if w.eq("xkb_keymap"&) {
+                while !is_punct(lx mut&.next(), '{') { if lx.at >= text.len { break } }
+                continue;
+            }
+            section := 0 if w.eq("xkb_keycodes"&) else 1 if w.eq("xkb_types"&) else 2 if w.eq("xkb_compatibility"&) or w.eq("xkb_compat"&) or w.eq("xkb_compatibility_map"&) else 3 if w.eq("xkb_symbols"&) else 4;
+            if section == 4 {
+                if w.starts_with("xkb_"&) { lx mut&.skip_statement() }
+                continue;
+            }
+            // to the section's body
+            while true {
+                b := lx mut&.next();
+                if is_punct(b, '{') or b == .end { break }
+            }
+            switch section {
+                0 do { this.read_keycodes(lx mut&) }
+                1 do { this.read_types(lx mut&) }
+                2 do { this.read_compat(lx mut&) }
+                else { this.read_symbols(lx mut&) }
+            }
+            sections += 1;
+        }
+    }
+    // the virtual modifiers' real ones: those of the keys that are them
+    for k: in 0..MAX_KEYS {
+        if this*.key_vmods[k] == 0 or this*.modmap[k] == 0 { continue }
+        for v: in 0..this*.vmod_count {
+            if this*.key_vmods[k] & (u32.from(1) << u5.truncate(v)) != 0 { this*.vmod_real[v] |= u32.from(this*.modmap[k]) }
+        }
+    }
+    // types: virtual modifiers made real
+    for i: in 0..this*.type_count {
+        kt := this*.key_types[i] mut&;
+        kt*.mods |= this.real(kt*.vmods);
+        for e: in kt*.entries mut&[0..kt*.count] {
+            e*.mods |= this.real(e*.vmods);
+        }
+    }
+    // keys without a type named: as XKB guesses
+    for k: in 0..MAX_KEYS {
+        for g: in 0..usize.from(this*.groups[k]) {
+            if this*.types[k][g] == 255 {
+                this*.types[k][g] = this.guess_type(k, g)? orelse 255;
+            }
+        }
+    }
+    return sections >= 2;
+};
+
+Keymap.real := proc(this: *Self, vmods: u32) -> u32 {
+    bits: u32 = 0;
+    for v: in 0..this*.vmod_count {
+        if vmods & (u32.from(1) << u5.truncate(v)) != 0 { bits |= this*.vmod_real[v] }
+    }
+    return bits;
+};
+
+// Wayland's modifier mask (the keymap's modifier indices: the eight real
+// ones, then the virtual ones in their order) as real modifiers.
+Keymap.real_mask := proc(this: *Self, mask: u32) -> u32 {
+    return (mask & 0xff) | this.real(mask >> 8);
+};
+
+// The character key `code` (XKB's keycode: Linux's + 8) types with these
+// modifiers (Wayland's mask) in this group; 0 when none.
+Keymap.char := proc(this: *Self, code: u32, mods: u32, group: u32) -> u32 {
+    if code >= MAX_KEYS { return 0 }
+    k := usize.from(code);
+    groups := usize.from(this*.groups[k]);
+    if groups == 0 { return 0 }
+    g := usize.from(group) % groups;
+    real := this.real_mask(mods);
+    level: usize = 0;
+    consumed: u32 = 0;
+    ti := this*.types[k][g];
+    if ti != 255 {
+        kt := this*.key_types[usize.from(ti)]&;
+        consumed = kt*.mods;
+        m := real & kt*.mods;
+        for e: in kt*.entries&[0..kt*.count] {
+            if e*.mods == m and e*.level > 0 {
+                level = usize.from(e*.level) - 1;
+                break;
+            }
+        }
+    }
+    if level >= usize.from(this*.levels[k][g]) { level = 0 }
+    ch := this*.chars[k][g][level];
+    // Caps Lock where the type doesn't use it: capitals
+    if real & LOCK != 0 and consumed & LOCK == 0 { ch = upper(ch) }
+    return ch;
+};

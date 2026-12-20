@@ -1,0 +1,336 @@
+// Window frames media draws itself, for desktops that leave them to the
+// program (GNOME and Weston on Wayland): a title bar with the title and
+// close / maximize / minimize buttons, rounded top corners, and a soft
+// shadow around the window where the pointer resizes it.
+//
+// Positions are in the compositor's units, from the top left of the
+// window's own area: the title bar is the band from -BAR to 0 above it,
+// the shadow EDGE wide around both. `paint` draws any rectangle of that
+// (premultiplied ARGB, as wl_shm's ARGB8888 wants); `part_at` says what
+// the pointer is over.
+std := import("std.nox");
+using std.prelude;
+text := import("../text.nox");
+
+export {
+    BAR,
+    EDGE,
+    Part,
+    Hit,
+    Look,
+    Fonts,
+    part_at,
+    paint,
+}
+
+BAR := 34;              // the title bar's height
+EDGE := 12;             // the shadow around (where the pointer resizes)
+GRIP: f32 = 18.0;       // how far into a side a corner's grip reaches
+RADIUS: f32 = 10.0;     // the title bar's top corners
+TITLE_SIZE: f32 = 14.0; // the title's text
+
+Part := union.open(u8) {
+    none: = 0,              // the window's own area, or nothing
+    title: = 1,             // drag to move, double click to maximize
+    close: = 2,
+    maximize: = 3,
+    minimize: = 4,
+    edge: = 5,              // drag to resize (`Hit.edges`)
+};
+
+// What the pointer is over. `edges` as xdg_toplevel's resize edges:
+// 1 top, 2 bottom, 4 left, 8 right, added up at the corners.
+Hit := struct {
+    part: Part = .none,
+    edges: u32 = 0,
+};
+
+// How the frame looks now.
+Look := struct {
+    active: bool = true,            // the window has the focus
+    maximized: bool = false,        // no shadow, square corners, no resizing
+    resizable: bool = true,         // a maximize button
+    hover: Part = .none,
+    pressed: Part = .none,
+};
+
+// ---- what the pointer is over
+
+// The button `i` from the right of the bar: close, maximize, minimize.
+button := proc(look: Look, i: usize) -> Part {
+    if i == 0 { return .close }
+    if i == 1 and look.resizable { return .maximize }
+    if (i == 1 and !look.resizable) or i == 2 { return .minimize }
+    return .none;
+};
+
+buttons := proc(look: Look) -> usize {
+    return 3 if look.resizable else 2;
+};
+
+// What's at (x, y) for a window `w` by `h` (its own area) with this look.
+part_at := proc(look: Look, w: f32, h: f32, x: f32, y: f32) -> Hit {
+    top := -f32.from(BAR);
+    if x < 0.0 or x >= w or y < top or y >= h {
+        if !look.resizable or look.maximized { return .{ } }
+        edges: u32 = 0;
+        if y < top + GRIP - f32.from(EDGE) { edges |= 1 }
+        if y >= h - GRIP + f32.from(EDGE) { edges |= 2 }
+        if x < GRIP - f32.from(EDGE) { edges |= 4 }
+        if x >= w - GRIP + f32.from(EDGE) { edges |= 8 }
+        if edges == 0 { return .{ } }
+        return .{ .part = .edge, .edges = edges };
+    }
+    if y >= 0.0 { return .{ } }
+    bar := f32.from(BAR);
+    from_right := w - x;
+    i := usize.from(from_right / bar);
+    if i < buttons(look) { return .{ .part = button(look, i) } }
+    return .{ .part = .title };
+};
+
+// ---- the title's font: the system's sans serif, where it's found
+
+FONT_PATHS: [.]*str = [
+    "/usr/share/fonts/truetype/cantarell/Cantarell-Bold.otf"&,
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"&,
+    "/usr/share/fonts/noto/NotoSans-Bold.ttf"&,
+    "/usr/share/fonts/google-noto/NotoSans-Bold.ttf"&,
+    "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf"&,
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"&,
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"&,
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"&,
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf"&,
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"&,
+    "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf"&,
+    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf"&,
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"&,
+];
+
+// The title's font, read the first time it's needed (no title text when
+// none of the usual files is there).
+Fonts := struct {
+    tried: bool = false,
+    bytes: ?*mut []u8 = null,
+    font: text.Font = undefined,            // when `bytes` holds it
+};
+
+Fonts.get := proc(this: *mut Self, a: Allocator) -> ?*text.Font {
+    if !this*.tried {
+        this*.tried = true;
+        for path: in FONT_PATHS& {
+            bytes := std.fs.read_file(std.Stream.blocking(), a, path*).ok orelse continue;
+            if text.Font.parse(bytes).ok => font: {
+                this*.bytes = bytes;
+                this*.font = font;
+                break;
+            }
+            a.free(bytes);
+        }
+    }
+    if this*.bytes == null { return null }
+    return this*.font&;
+};
+
+Fonts.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.bytes? => b: { a.free(b) }
+    this* = .{ };
+};
+
+// ---- drawing
+
+Colors := struct {
+    bar: u32,
+    ink: u32,
+};
+
+colors := proc(look: Look) -> Colors {
+    if look.active { return .{ .bar = 0xebebeb, .ink = 0x2e3436 } }
+    return .{ .bar = 0xf6f6f6, .ink = 0x929595 };
+};
+
+clamp01 := proc(v: f32) -> f32 {
+    return std.math.clamp(v, 0.0, 1.0);
+};
+
+// How far (x, y) is outside the window with its title bar (below 0:
+// inside), the bar's top corners round by `r`.
+outside := proc(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    top := -f32.from(BAR);
+    if y < top + r {
+        if x < r { return std.math.hypot(x - r, y - (top + r)) - r }
+        if x > w - r { return std.math.hypot(x - (w - r), y - (top + r)) - r }
+    }
+    qx := std.math.max(-x, x - w);
+    qy := std.math.max(top - y, y - h);
+    away := std.math.hypot(std.math.max(qx, 0.0), std.math.max(qy, 0.0));
+    return away + std.math.min(std.math.max(qx, qy), 0.0);
+};
+
+// `color` (0xRRGGBB) at `cover` (0 to 1) over a premultiplied pixel.
+over := proc(pixel: u32, color: u32, cover: f32) -> u32 {
+    if cover <= 0.0 { return pixel }
+    keep := 1.0 - cover;
+    mix := proc(under: u32, top: u32, keep: f32, cover: f32) -> u32 {
+        return u32.from(f32.from(under) * keep + f32.from(top) * cover + 0.5);
+    };
+    a := mix(pixel >> 24, 255, keep, cover);
+    r := mix((pixel >> 16) & 255, (color >> 16) & 255, keep, cover);
+    g := mix((pixel >> 8) & 255, (color >> 8) & 255, keep, cover);
+    b := mix(pixel & 255, color & 255, keep, cover);
+    return (a << 24) | (r << 16) | (g << 8) | b;
+};
+
+// A pixel's distance (in units) to the segment from a to b.
+to_segment := proc(x: f32, y: f32, ax: f32, ay: f32, b_x: f32, b_y: f32) -> f32 {
+    dx := b_x - ax;
+    dy := b_y - ay;
+    t := clamp01(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy));
+    return std.math.hypot(x - (ax + t * dx), y - (ay + t * dy));
+};
+
+// The lines of a button's sign around (cx, cy): up to four segments.
+Sign := struct {
+    lines: [4][4]f32 = undefined,
+    count: usize = 0,
+};
+
+Sign.add := proc(this: *mut Self, ax: f32, ay: f32, b_x: f32, b_y: f32) {
+    this*.lines[this*.count] = [ax, ay, b_x, b_y];
+    this*.count += 1;
+};
+
+sign_of := proc(part: Part, maximized: bool, cx: f32, cy: f32) -> Sign {
+    s := Sign{ };
+    switch part {
+        .close do {
+            s mut&.add(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5);
+            s mut&.add(cx - 4.5, cy + 4.5, cx + 4.5, cy - 4.5);
+        }
+        .maximize do {
+            if maximized {
+                // two windows, one behind the other
+                s mut&.add(cx - 5.0, cy - 2.5, cx + 2.5, cy - 2.5);
+                s mut&.add(cx - 5.0, cy + 5.0, cx + 2.5, cy + 5.0);
+                s mut&.add(cx - 2.5, cy - 5.0, cx + 5.0, cy - 5.0);
+                s mut&.add(cx + 5.0, cy - 5.0, cx + 5.0, cy + 2.5);
+            } else {
+                s mut&.add(cx - 5.0, cy - 5.0, cx + 5.0, cy - 5.0);
+                s mut&.add(cx - 5.0, cy + 5.0, cx + 5.0, cy + 5.0);
+                s mut&.add(cx - 5.0, cy - 5.0, cx - 5.0, cy + 5.0);
+                s mut&.add(cx + 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
+            }
+        }
+        .minimize do { s mut&.add(cx - 5.0, cy + 4.5, cx + 5.0, cy + 4.5) }
+        else { }
+    }
+    return s;
+};
+
+// Draws the part of the frame at (x, y) to (x + pw / k, y + ph / k) into
+// `pixels` (pw by ph, rows from the top), `k` pixels to a unit, for a
+// window `w` by `h` (its own area, without the bar).
+paint := proc(a: Allocator, pixels: *mut []u32, pw: u32, ph: u32, k: f32, x: f32, y: f32, w: f32, h: f32, look: Look, title: *[]u8, fonts: *mut Fonts) {
+    c := colors(look);
+    r := 0.0 if look.maximized else RADIUS;
+    edge := f32.from(EDGE);
+    shadow := 0.0 if look.maximized else (0.28 if look.active else 0.16);
+    for py: in 0..usize.from(ph) {
+        gy := y + (f32.from(py) + 0.5) / k;
+        row := py * usize.from(pw);
+        for px: in 0..usize.from(pw) {
+            gx := x + (f32.from(px) + 0.5) / k;
+            d := outside(gx, gy, w, h, r);
+            cover := clamp01(0.5 - d * k);
+            // the shadow (black: only alpha), then the bar over it
+            pixel: u32 = 0;
+            if d > 0.0 and d < edge and shadow > 0.0 {
+                fade := 1.0 - d / edge;
+                alpha := shadow * fade * fade;
+                if d * k < 1.0 { alpha = std.math.max(alpha, 0.2) }       // a fine line round the window
+                pixel = u32.from(alpha * 255.0 + 0.5) << 24;
+            }
+            if gy < 0.0 { pixel = over(pixel, c.bar, cover) }
+            pixels[row + px]* = pixel;
+        }
+    }
+    bar := f32.from(BAR);
+    if y >= 0.0 or y + f32.from(ph) / k <= -bar { return }          // no title bar here
+    // the buttons: a round shade when the pointer is on them, and their signs
+    for i: in 0..buttons(look) {
+        part := button(look, i);
+        cx := w - bar * (f32.from(i) + 0.5);
+        cy := -bar / 2.0;
+        shade: f32 = 0.0;
+        if look.pressed == part and look.hover == part {
+            shade = 0.2;
+        } else if look.hover == part or look.pressed == part {
+            shade = 0.1;
+        }
+        sign := sign_of(part, look.maximized, cx, cy);
+        left := usize.from(std.math.max((cx - bar / 2.0 - x) * k, 0.0));
+        right := std.math.min(usize.from(std.math.max((cx + bar / 2.0 - x) * k, 0.0)), usize.from(pw));
+        bottom := std.math.min(usize.from(std.math.max((0.0 - y) * k, 0.0)), usize.from(ph));
+        top := usize.from(std.math.max((-bar - y) * k, 0.0));
+        for py: in top..bottom {
+            gy := y + (f32.from(py) + 0.5) / k;
+            for px: in left..right {
+                gx := x + (f32.from(px) + 0.5) / k;
+                at := py * usize.from(pw) + px;
+                if shade > 0.0 {
+                    round := clamp01((12.0 - std.math.hypot(gx - cx, gy - cy)) * k + 0.5);
+                    pixels[at]* = over(pixels[at]*, 0x000000, round * shade);
+                }
+                near: f32 = 100.0;
+                for j: in 0..sign.count {
+                    l := sign.lines[j];
+                    near = std.math.min(near, to_segment(gx, gy, l[0], l[1], l[2], l[3]));
+                }
+                ink := clamp01((0.6 - near) * k + 0.5);
+                pixels[at]* = over(pixels[at]*, c.ink, ink);
+            }
+        }
+    }
+    // the title, in the middle (left when it doesn't fit), cut before the buttons
+    font := fonts.get(a)? orelse return;
+    size := TITLE_SIZE * k;
+    room := (w - bar * f32.from(buttons(look)) - 12.0) * k;
+    wide := text.width(font, size, title);
+    pen := (w * k - wide) / 2.0;
+    if pen + wide > room { pen = 12.0 * k }
+    m := text.metrics(font, size);
+    baseline := (-bar / 2.0 - y) * k + (m.ascent - m.descent) / 2.0;
+    scale := font.scale(size);
+    limit := i32.from(room);
+    origin := -x * k;
+    prev: u32 = 0;
+    i: usize = 0;
+    while i < title.len {
+        (code:, n:) = text.next_char(title, i);
+        i += n;
+        g := font.glyph_index(code);
+        if prev != 0 { pen += font.kerning(prev, g) * scale }
+        prev = g;
+        if std.math.floor(pen) > f32.from(limit) { break }
+        outline := font.outline(a, g).ok orelse continue;
+        defer outline mut&.drop(a);
+        shift := pen - std.math.floor(pen);
+        if text.rasterize(a, outline&, scale, shift).ok => bitmap: {
+            defer bitmap mut&.drop(a);
+            left := i32.from(std.math.floor(pen + origin)) + bitmap.left;
+            top := i32.from(std.math.floor(baseline)) + bitmap.top;
+            for b_y: in 0..bitmap.height {
+                py := top + i32.from(b_y);
+                if py < 0 or py >= i32.from(ph) { continue }
+                for b_x: in 0..bitmap.width {
+                    px := left + i32.from(b_x);
+                    if px < 0 or px >= i32.from(pw) or px - i32.from(origin) >= limit { continue }
+                    cover := f32.from(bitmap.pixels[usize.from(b_y * bitmap.width + b_x)]*) / 255.0;
+                    at := usize.from(py) * usize.from(pw) + usize.from(px);
+                    pixels[at]* = over(pixels[at]*, c.ink, cover);
+                }
+            }
+        }
+        pen += font.advance(g) * scale;
+    }
+};

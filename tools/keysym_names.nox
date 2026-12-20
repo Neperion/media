@@ -1,0 +1,65 @@
+// Writes platform/keysyms.nox from libxkbcommon's keysym header: each
+// keysym name that types a character, with the character (the header's
+// `/* U+.... */` notes), sorted by name, for reading Wayland's keymaps.
+//
+//     nox run tools/keysym_names.nox -- platform/keysyms.nox /usr/include/xkbcommon/xkbcommon-keysyms.h
+std := import("std.nox");
+using std.prelude;
+
+Entry := struct { name: *[]u8, code: u32 };
+
+hex := proc(s: *[]u8) -> u32 {
+    n: u32 = 0;
+    for b: in s {
+        d := u32.from(b*);
+        if b* >= '0' and b* <= '9' { n = n * 16 + d - '0' }
+        else if b* >= 'a' and b* <= 'f' { n = n * 16 + d - 'a' + 10 }
+        else if b* >= 'A' and b* <= 'F' { n = n * 16 + d - 'A' + 10 }
+        else { break }
+    }
+    return n;
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    args := std.process.args();
+    if args.len < 3 {
+        println("nox run tools/keysym_names.nox -- OUT.nox xkbcommon-keysyms.h");
+        return 2;
+    }
+    text := std.fs.read_file(std.Stream.blocking(), a, args[2]*).ok orelse return 1;
+    list: List(Entry) = .{ };
+    prefix := "#define XKB_KEY_"&;
+    start: usize = 0;
+    for i: in 0..text.len {
+        if text[i]* != '\n' { continue }
+        line := text[start..i];
+        start = i + 1;
+        if !line.starts_with(prefix) { continue }
+        rest := line[prefix.len..];
+        end: usize = 0;
+        while end < rest.len and rest[end]* != ' ' and rest[end]* != '\t' { end += 1 }
+        name := rest[0..end];
+        u := rest.index_of("/* U+"&)? orelse continue;
+        code := hex(rest[u + 5..]);
+        if name.starts_with("KP_"&) { continue }
+        if code < 0x20 or (code >= 0x7f and code < 0xa0) { continue }   // control characters: keys, not text       // the keypad: its own keys, told by keymap.nox
+        _ = list mut&.append(a, .{ .name = name, .code = code });
+    }
+    std.sort.sort_by(list.elems, proc(x: Entry, y: Entry) -> bool { return x.name.order(y.name) == .less });
+    o: String = .{ };
+    _ = o mut&.print(a, "// Made by tools/keysym_names.nox from libxkbcommon's xkbcommon-keysyms.h:\n// don't change it by hand. Each keysym name that types a character, and\n// the character, sorted by name.\nexport { Keysym, KEYSYMS }\n\nKeysym := struct { name: *str, code: u32 };\n\nKEYSYMS: [.]Keysym = [\n");
+    previous: *[]u8 = ""&;
+    for e: in list.elems {
+        if e*.name.eq(previous) { continue }
+        previous = e*.name;
+        _ = o mut&.print(a, f"    .\{ .name = \"{e*.name#s}\"&, .code = {e*.code#x#} },\n");
+    }
+    _ = o mut&.print(a, "];\n");
+    if !std.fs.write_file(std.Stream.blocking(), args[1]*, o.text).ok {
+        println("can't write it");
+        return 1;
+    }
+    println(f"{list.elems.len} names");
+    return 0;
+};

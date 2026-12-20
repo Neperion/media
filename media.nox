@@ -39,7 +39,7 @@ text := import("text.nox");
 web := builtin.target.arch == .wasm32;
 windows := builtin.target.os == .windows;
 // this target's backend
-backend := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/x11.nox");
+backend := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/linux.nox");
 sound_backend := import("platform/web.nox" if web else "platform/wasapi.nox" if windows else "platform/alsa.nox");
 clock := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/clock.nox");
 

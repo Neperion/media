@@ -1,0 +1,152 @@
+// The Wayland backend (platform/wayland.nox) against a real compositor,
+// and the frame media draws where the compositor draws none
+// (platform/decor.nox): what the pointer is over on it, and its pixels.
+//
+// The window part needs a compositor: a headless Weston does (CI runs
+// `weston --backend=headless`); without WAYLAND_DISPLAY only the frame's
+// checks run.
+//
+//     nox run tests/wayland_test.nox
+std := import("std.nox");
+using std.prelude;
+wayland := import("../platform/wayland.nox");
+decor := import("../platform/decor.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+// ---- the frame, alone
+
+test_parts := proc() {
+    look := decor.Look{ };
+    at := proc(look: decor.Look, x: f32, y: f32) -> decor.Hit { return decor.part_at(look, 300.0, 200.0, x, y) };
+    check(at(look, 150.0, -10.0).part == .title, "the bar's middle is the title");
+    check(at(look, 295.0, -10.0).part == .close, "close at the right");
+    check(at(look, 300.0 - 34.0 - 5.0, -10.0).part == .maximize, "maximize next");
+    check(at(look, 300.0 - 68.0 - 5.0, -10.0).part == .minimize, "then minimize");
+    check(at(look, 150.0, 100.0).part == .none, "the window's own area");
+    left := at(look, -5.0, 100.0);
+    check(left.part == .edge and left.edges == 4, f"the left side resizes left ({left.edges})");
+    corner := at(look, -5.0, -40.0);
+    check(corner.part == .edge and corner.edges == 5, f"the top left corner ({corner.edges})");
+    bottom := at(look, 150.0, 205.0);
+    check(bottom.part == .edge and bottom.edges == 2, f"the bottom ({bottom.edges})");
+    check(at(look, 305.0, 205.0).edges == 10, "the bottom right corner");
+    check(at(look, 150.0, -40.0).edges == 1, "above the bar: the top");
+    big := decor.Look{ .maximized = true };
+    check(at(big, -5.0, 100.0).part == .none, "maximized: no resizing");
+    fixed := decor.Look{ .resizable = false };
+    check(at(fixed, 300.0 - 34.0 - 5.0, -10.0).part == .minimize, "not resizable: no maximize button");
+    check(at(fixed, -5.0, 100.0).part == .none, "not resizable: no edges");
+};
+
+test_paint := proc() {
+    a := std.heap.allocator;
+    fonts := decor.Fonts{ };
+    defer fonts mut&.drop(a);
+    // the title bar's piece of a 300 by 200 window, at scale 1 and 2
+    for k_: in 1..3 {
+        k := i32.from(k_);
+        e := decor.EDGE;
+        b := decor.BAR;
+        pw := u32.from((300 + 2 * e) * k);
+        ph := u32.from((b + e) * k);
+        pixels := a.alloc(u32, usize.from(pw) * usize.from(ph)).ok orelse return;
+        defer a.free(pixels);
+        decor.paint(a, pixels, pw, ph, f32.from(k), -f32.from(e), -f32.from(b + e), 300.0, 200.0, .{ }, "Test"&, fonts mut&);
+        pixel := proc(pixels: *[]u32, pw: u32, k: i32, x: i32, y: i32) -> u32 {
+            // (x, y) in units from the piece's top left
+            return pixels[usize.from(y * k) * usize.from(pw) + usize.from(x * k)]*;
+        };
+        check(pixel(pixels, pw, k, 40, 30) == 0xffebebeb, f"the bar's colour at scale {k}: {pixel(pixels, pw, k, 40, 30)#x}");
+        check(pixel(pixels, pw, k, 0, 0) == 0, f"nothing in the far corner at scale {k}");
+        shade := pixel(pixels, pw, k, 160, 6);
+        check(shade >> 24 > 0 and shade >> 24 < 255 and shade & 0xffffff == 0, f"a shadow above the bar at scale {k}: {shade#x}");
+        // the round corner: clear outside it, the bar inside
+        check(pixel(pixels, pw, k, 12, 12) >> 24 < 255, f"the top left corner is round at scale {k}");
+        // the close button's cross darkens the bar where it is
+        cx := 300 + e - b / 2;
+        cy := e + b / 2;
+        check(pixel(pixels, pw, k, cx, cy) & 0xff < 0xc0, f"the close sign at scale {k}");
+        // the title: darker pixels round the middle, when a font was found
+        if fonts mut&.get(a) != null {
+            dark: usize = 0;
+            for y: in usize.from(e * k)..usize.from(ph) {
+                for x: in usize.from(140 * k)..usize.from(200 * k) {
+                    if pixels[y * usize.from(pw) + x]* & 0xff < 0x80 { dark += 1 }
+                }
+            }
+            check(dark > usize.from(20 * k * k), f"the title drawn at scale {k} ({dark} dark pixels)");
+        }
+    }
+};
+
+// ---- a window on a compositor
+
+test_window := proc() {
+    if std.os.getenv("WAYLAND_DISPLAY"&) == null {
+        println("no WAYLAND_DISPLAY: the window's checks skipped"&);
+        return;
+    }
+    a := std.heap.allocator;
+    win: wayland.Window = undefined;
+    switch wayland.Window.open(.{ .title = "wayland test"&, .size = [320, 200] }) {
+        .ok => w: do { win = w }
+        .err => why: do {
+            check(false, f"open: {why.describe()}");
+            return;
+        }
+    }
+    defer win mut&.close();
+    s := win.s;
+    check(win&.size()[0] == 320 and win&.size()[1] == 200, f"the size asked: {win&.size()[0]} x {win&.size()[1]}");
+    pixels := a.alloc(u32, 400 * 300).ok orelse return;
+    defer a.free(pixels);
+    for i: in 0..5 {
+        for j: in 0..pixels.len { pixels[j]* = 0xff000000 | u32.from(i) * 40 }
+        win mut&.present(pixels, 320, 200);
+    }
+    // no xdg-decoration in Weston: media's frame round the window
+    check(s*.framed, "framed where the compositor draws no frame");
+    check(s*.pieces[0].size[0] == 320 + 2 * u32.from(decor.EDGE) and s*.pieces[0].size[1] == u32.from(decor.BAR + decor.EDGE), "the title bar's piece's size");
+    check(s*.pieces[2].place[0] == 320, "the right side's place");
+    win&.set_title("Größe"&);
+    check(s*.title_len == "Größe".len, "the title kept for the bar");
+    // the clipboard: what this window copied comes back (where there's a
+    // seat: a headless Weston has none)
+    if s*.data_device != null {
+        check(win mut&.set_clipboard("hello ünï"&) == .ok, "set_clipboard");
+        if win mut&.clipboard(a).ok => got: {
+            if got? => text: {
+                check(text.eq("hello ünï"&), f"the clipboard: {text}");
+                a.free(text);
+            } else {
+                check(false, "the clipboard is empty");
+            }
+        }
+    }
+    // resizing moves the frame's pieces
+    win mut&.resize(400, 300);
+    check(win&.size()[0] == 400 and win&.size()[1] == 300, "resized");
+    check(s*.pieces[2].place[0] == 400 and s*.pieces[3].place[1] == 300, "the frame follows");
+    win mut&.present(pixels, 400, 300);
+    win mut&.set_borderless(true);
+    check(!s*.framed, "borderless: no frame");
+    win mut&.set_borderless(false);
+    check(s*.framed, "and back");
+    win mut&.present(pixels, 400, 300);
+};
+
+main := proc() {
+    test_parts();
+    test_paint();
+    test_window();
+    println(f"{failed} failed");
+    if failed > 0 { std.exit(1) }
+};

@@ -1,0 +1,221 @@
+// Writes platform/wayland/protocol.nox from Wayland protocol files: the
+// interface tables libwayland-client reads (each request's and event's
+// name, signature and the interfaces of its objects), as
+// wayland-scanner's `private-code` would make them, and the opcodes.
+//
+//     nox run tools/wayland_protocols.nox -- platform/wayland/protocol.nox platform/wayland/*.xml
+//
+// A static can't hold another static's address, so the tables point at
+// each other once `link()` has run (the Wayland backend calls it first).
+std := import("std.nox");
+using std.prelude;
+
+Arg := struct {
+    kind: *[]u8,        // int uint fixed string object new_id array fd
+    iface: *[]u8,       // the interface of an object or new_id, or empty
+    nullable: bool,
+};
+
+Message := struct {
+    name: *[]u8,
+    since: u32,
+    args: List(Arg) = .{ },
+};
+
+Interface := struct {
+    name: *[]u8,
+    version: u32,
+    requests: List(Message) = .{ },
+    events: List(Message) = .{ },
+};
+
+// The value of `name="..."` in a tag's text, or empty.
+attr := proc(tag: *[]u8, name: *str) -> *[]u8 {
+    i: usize = 0;
+    while i + name.len + 2 <= tag.len {
+        if tag[i..i + name.len].eq(name) and tag[i + name.len]* == '=' and tag[i + name.len + 1]* == '"' and (i == 0 or tag[i - 1]* == ' ' or tag[i - 1]* == '\n' or tag[i - 1]* == '\t') {
+            start := i + name.len + 2;
+            end := start;
+            while end < tag.len and tag[end]* != '"' { end += 1 }
+            return tag[start..end];
+        }
+        i += 1;
+    }
+    return tag[0..0];
+};
+
+known := proc(all: *List(Interface), name: *[]u8) -> bool {
+    for x: in all*.elems { if x*.name.eq(name) { return true } }
+    return false;
+};
+
+number := proc(s: *[]u8, otherwise: u32) -> u32 {
+    if s.len == 0 { return otherwise }
+    n: u32 = 0;
+    for b: in s { n = n * 10 + u32.from(b* - '0') }
+    return n;
+};
+
+// Every interface of one file, appended to `out`.
+read := proc(a: Allocator, text: *[]u8, out: *mut List(Interface)) {
+    i: usize = 0;
+    in_request := false;
+    while i < text.len {
+        if text[i]* != '<' { i += 1; continue }
+        if text[i..].starts_with("<!--"&) {
+            while i + 3 <= text.len and !text[i..i + 3].eq("-->"&) { i += 1 }
+            continue;
+        }
+        end := i;
+        while end < text.len and text[end]* != '>' { end += 1 }
+        tag := text[i + 1..end];
+        i = end + 1;
+        word: usize = 0;
+        while word < tag.len and tag[word]* != ' ' and tag[word]* != '\n' and tag[word]* != '/' { word += 1 }
+        kind := tag[0..word];
+        if kind.eq("interface"&) {
+            _ = out.append(a, .{ .name = attr(tag, "name"&), .version = number(attr(tag, "version"&), 1) });
+        } else if kind.eq("request"&) or kind.eq("event"&) {
+            in_request = kind.eq("request"&);
+            last := out*.elems[out*.elems.len - 1];
+            m := Message{ .name = attr(tag, "name"&), .since = number(attr(tag, "since"&), 1) };
+            if in_request { _ = last*.requests mut&.append(a, m) } else { _ = last*.events mut&.append(a, m) }
+        } else if kind.eq("arg"&) {
+            last := out*.elems[out*.elems.len - 1];
+            list := last*.requests mut& if in_request else last*.events mut&;
+            m := list*.elems[list*.elems.len - 1];
+            _ = m*.args mut&.append(a, .{ .kind = attr(tag, "type"&), .iface = attr(tag, "interface"&), .nullable = attr(tag, "allow-null"&).eq("true"&) });
+        }
+    }
+};
+
+letter := proc(kind: *[]u8) -> u8 {
+    if kind.eq("int"&) { return 'i' }
+    if kind.eq("uint"&) { return 'u' }
+    if kind.eq("fixed"&) { return 'f' }
+    if kind.eq("string"&) { return 's' }
+    if kind.eq("object"&) { return 'o' }
+    if kind.eq("new_id"&) { return 'n' }
+    if kind.eq("array"&) { return 'a' }
+    return 'h';
+};
+
+// "2?sun": the version it came in, then each argument (an interface-less
+// new_id is a name, a version and the id).
+signature := proc(a: Allocator, m: *Message) -> String {
+    s: String = .{ };
+    if m*.since > 1 { _ = s mut&.print(a, f"{m*.since}") }
+    for g: in m*.args.elems {
+        if g*.nullable { _ = s mut&.print(a, "?") }
+        if g*.kind.eq("new_id"&) and g*.iface.len == 0 { _ = s mut&.print(a, "su") }
+        _ = s mut&.print(a, f"{[letter(g*.kind)]#s}");
+    }
+    return s;
+};
+
+upper := proc(a: Allocator, s: *[]u8) -> String {
+    out: String = .{ };
+    for b: in s { _ = out mut&.print(a, f"{[b* - 32 if b* >= 'a' and b* <= 'z' else b*]#s}") }
+    return out;
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    args := std.process.args();
+    if args.len < 3 {
+        println("nox run tools/wayland_protocols.nox -- OUT.nox FILE.xml...");
+        return 2;
+    }
+    all: List(Interface) = .{ };
+    names: List(*[]u8) = .{ };
+    for i: in 2..args.len {
+        if std.fs.read_file(std.Stream.blocking(), a, args[i]*).ok => bytes: {
+            read(a, bytes, all mut&);
+            name := args[i]*;
+            slash := name.len;
+            while slash > 0 and name[slash - 1]* != '/' { slash -= 1 }
+            _ = names mut&.append(a, name[slash..]);
+        } else {
+            println(f"can't read {args[i]*#s}");
+            return 1;
+        }
+    }
+    o: String = .{ };
+    _ = o mut&.print(a, "// Made by tools/wayland_protocols.nox from");
+    for n: in names.elems { _ = o mut&.print(a, f" {n*#s}") }
+    _ = o mut&.print(a, "\n// (platform/wayland/): don't change it by hand.\nc := import(\"c\");\n\nexport {\n    Message,\n    Interface,\n    link,\n");
+    for x: in all.elems {
+        _ = o mut&.print(a, f"    {x*.name#s},\n");
+        for r: in x*.requests.elems {
+            u := upper(a, x*.name);
+            v := upper(a, r*.name);
+            _ = o mut&.print(a, f"    {u.text#s}_{v.text#s},\n");
+        }
+        for e: in x*.events.elems {
+            u := upper(a, x*.name);
+            v := upper(a, e*.name);
+            _ = o mut&.print(a, f"    {u.text#s}_{v.text#s}_EVENT,\n");
+        }
+    }
+    _ = o mut&.print(a, "}\n\nMessage := struct.ordered { name: c.str, signature: c.str, types: ?[*]?*Interface };\n");
+    _ = o mut&.print(a, "Interface := struct.ordered { name: c.str, version: c.int, method_count: c.int, methods: ?[*]Message, event_count: c.int, events: ?[*]Message };\n\n");
+    // one list of argument interfaces for every message
+    slots: usize = 0;
+    for x: in all.elems {
+        for r: in x*.requests.elems { slots += r*.args.elems.len + 2 }
+        for e: in x*.events.elems { slots += e*.args.elems.len + 2 }
+    }
+    _ = o mut&.print(a, f"static types: [{slots}]?*Interface = [null].repeat({slots});\n\n");
+    for x: in all.elems {
+        _ = o mut&.print(a, f"static {x*.name#s}: Interface = .\{ .name = \"{x*.name#s}\", .version = {x*.version}, .method_count = {x*.requests.elems.len}, .methods = null, .event_count = {x*.events.elems.len}, .events = null };\n");
+        for list: in [x*.requests.elems, x*.events.elems], which: usize in 0.. {
+            if list.len == 0 { continue }
+            side := "requests"& if which == 0 else "events"&;
+            _ = o mut&.print(a, f"static {x*.name#s}_{side#s}: [{list.len}]Message = [\n");
+            for m: in list {
+                sig := signature(a, m);
+                _ = o mut&.print(a, f"    .\{ .name = \"{m*.name#s}\", .signature = \"{sig.text#s}\", .types = null },\n");
+            }
+            _ = o mut&.print(a, "];\n");
+        }
+        for list: in [x*.requests.elems, x*.events.elems], which: usize in 0.. {
+            for m: in list, k: usize in 0.. {
+                u := upper(a, x*.name);
+                v := upper(a, m*.name);
+                suffix := ""& if which == 0 else "_EVENT"&;
+                _ = o mut&.print(a, f"{u.text#s}_{v.text#s}{suffix#s} := {k};\n");
+            }
+        }
+        _ = o mut&.print(a, "\n");
+    }
+    _ = o mut&.print(a, "// Points the tables at each other.\nlink := proc() {\n");
+    slot: usize = 0;
+    for x: in all.elems {
+        for list: in [x*.requests.elems, x*.events.elems], which: usize in 0.. {
+            if list.len == 0 { continue }
+            side := "requests"& if which == 0 else "events"&;
+            field := "methods"& if which == 0 else "events"&;
+            _ = o mut&.print(a, f"    {x*.name#s}.{field#s} = {x*.name#s}_{side#s}&[..].ptr;\n");
+            for m: in list, k: usize in 0.. {
+                _ = o mut&.print(a, f"    {x*.name#s}_{side#s}[{k}].types = types&[{slot}..].ptr;\n");
+                for g: in m*.args.elems {
+                    if g*.kind.eq("new_id"&) and g*.iface.len == 0 {
+                        slot += 3;
+                        continue;
+                    }
+                    if g*.iface.len > 0 and known(all&, g*.iface) {
+                        _ = o mut&.print(a, f"    types[{slot}] = {g*.iface#s}&;\n");
+                    }
+                    slot += 1;
+                }
+            }
+        }
+    }
+    _ = o mut&.print(a, "};\n");
+    if !std.fs.write_file(std.Stream.blocking(), args[1]*, o.text).ok {
+        println(f"can't write {args[1]*#s}");
+        return 1;
+    }
+    println(f"{all.elems.len} interfaces, {slots} type slots");
+    return 0;
+};
