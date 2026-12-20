@@ -11,6 +11,11 @@ export {
     KeyEvent,
     MouseMove,
     MouseButton,
+    PointerSource,
+    FingerEvent,
+    FingerPhase,
+    PenEvent,
+    PenPhase,
     Clicks,
     Wheel,
     Cursor,
@@ -166,7 +171,17 @@ MouseMove := struct {
     y: f32,
     dx: f32,
     dy: f32,
+    source: PointerSource = .mouse,
 };
+
+// What moved or pressed the mouse: the mouse (a touchpad too), or a
+// finger or a pen acting as it: the first finger down on a touch screen
+// moves the pointer and holds the left button, a pen's tip is the left
+// button and its first barrel button the right one, so programs made for
+// a mouse work by touch. Programs that take `.finger` or `.pen` events
+// themselves leave the others out. (Where the system can't tell, as for
+// X11's pens, `.mouse`.)
+PointerSource := union { mouse:, finger:, pen: };
 
 MouseButton := struct {
     button: Button,
@@ -176,7 +191,40 @@ MouseButton := struct {
     // presses only: 2 for a double click, 3 for a triple (and on), as
     // the system counts them (its double-click time and distance); 1 else
     clicks: u8 = 1,
+    source: PointerSource = .mouse,
 };
+
+// A finger on a touch screen. `id` is the finger's from its `.down` to
+// its `.up` (or `.cancelled`: the system took the touch, for a gesture);
+// `x`, `y` in pixels of the drawable area, as the mouse's; `pressure`
+// from 0 to 1 (1 where the screen doesn't tell).
+FingerEvent := struct {
+    id: u32,
+    phase: FingerPhase,
+    x: f32,
+    y: f32,
+    pressure: f32 = 1.0,
+};
+
+FingerPhase := union { down:, moved:, up:, cancelled: };
+
+// A pen (a stylus) on a tablet or a pen screen. `.near` when it comes
+// within reach of the surface above the window, `.away` when it leaves,
+// `.down` / `.up` for its tip, `.moved` while near (touching or not),
+// `.button` when a barrel button changed.
+PenEvent := struct {
+    phase: PenPhase,
+    x: f32,
+    y: f32,
+    pressure: f32 = 0.0,                // the tip's, from 0 (not touching) to 1
+    tilt: [2]f32 = [0.0, 0.0],          // degrees from upright toward +x (right) and +y (down), -90 to 90
+    twist: f32 = 0.0,                   // degrees round its own axis, 0 to 360, where the pen tells
+    eraser: bool = false,               // its other end (or an eraser tool)
+    buttons: u8 = 0,                    // barrel buttons held: bit 0 the first, bit 1 the second
+    id: u32 = 0,                        // which pen (several on one tablet, where the system tells)
+};
+
+PenPhase := union { near:, away:, down:, up:, moved:, button: };
 
 // Counts quick presses of a button in the same place, for backends whose
 // system doesn't: each press within `time` seconds and `distance` pixels
@@ -682,6 +730,8 @@ Event := union {
     dismissed:,
     woken:,                 // `Window.wake` was called (from any thread)
     fd_ready: i32,          // a file `Window.watch_fd` watches can be read (Linux)
+    finger: FingerEvent,    // a finger on a touch screen came down, moved or lifted
+    pen: PenEvent,          // a pen came near, touched, moved, pressed a button, or left
 };
 
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):

@@ -222,6 +222,44 @@ for e: in menu mut&.poll(events mut&[..]) {
   opener (a modal dialog covers its opener with a sheet that takes the
   presses).
 
+### Touch screens and pens
+
+```nox
+switch e {
+    .finger => f: do { paint(f.id, f.x, f.y) }          // .down, .moved, .up, .cancelled
+    .pen => p: do {
+        if p.phase == .down or (p.phase == .moved and p.pressure > 0.0) {
+            stroke(p.x, p.y, p.pressure, p.tilt, p.eraser);
+        }
+    }
+    .button => b: do { if b.source == .mouse { click(b.x, b.y) } }
+    else { }
+}
+```
+
+- `.finger`: a finger on a touch screen (`id` its own from down to up,
+  `x`, `y` in pixels of the drawable area, `pressure` 0 to 1 where the
+  screen tells, else 1). `.cancelled`: the system took the touch (a
+  gesture).
+- `.pen`: a pen near the window (`.near`, `.away`), its tip (`.down`,
+  `.up`), its moves while near, its barrel buttons (`.button`), with
+  `pressure` (0 to 1), `tilt` (degrees toward x and y), `twist` (degrees),
+  `eraser` (its other end) and `id` (which pen).
+- The first finger down and the pen also act as the mouse (the left
+  button; a pen's first barrel button is the right one), so programs made
+  for a mouse work by touch. `MouseMove.source` and `MouseButton.source`
+  (`.mouse`, `.finger`, `.pen`) say which: a program that takes fingers
+  and pens itself leaves the others out.
+- X11: XInput 2.2, spoken by media itself (`platform/xi2.nox`): touches on
+  the window, pens are pointer devices with an "Abs Pressure" valuator
+  (tilt from "Abs Tilt X/Y"; an eraser by its device's name); XInput 2 has
+  no proximity, so a pen is near from its first event to the pointer
+  leaving the window, there's no twist, and its mouse events are marked
+  `.mouse`. Wayland: `wl_touch` (no pressure) and tablet-v2 (every
+  tool's axes, the eraser as its own tool type). Windows: `WM_POINTER`
+  (Windows 8), the mouse's messages Windows makes of them marked by their
+  extra info. A page: Pointer Events' touch and pen pointers.
+
 ### The desktop: its look, power, languages and more
 
 ```nox
@@ -1083,6 +1121,7 @@ headless Chrome and keeps a picture of it.
 - `examples/clipboard.nox`: copy and paste from the command line.
 - `examples/windows.nox`: several windows: another one (N), a modal dialog (D), a
   popup menu (right click) and a tooltip (rest on the blue square).
+- `examples/touch.nox`: draw with fingers and pens (pressure, eraser); their events printed.
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
@@ -1090,6 +1129,8 @@ headless Chrome and keeps a picture of it.
   encoders write read back (PNG in each colour layout, TGA, ICO and CUR
   hot spots, HDR within RGBE's precision) (`tests/make_images.py` makes
   them; `--check` has Pillow read back what the test wrote).
+- `tests/xi2_test.nox`: XInput 2's device list and device events, as bytes made in the test
+  (a pen, its eraser, a mouse; a pen's motion with valuators, a touch).
 - `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
   against the samples Python's `wave` module reads (the `.f32` files), Ogg
   Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)
@@ -1143,7 +1184,8 @@ headless Chrome and keeps a picture of it.
 - `tests/wayland_test.nox`: the frame media draws (what the pointer is
   over on it, its pixels at scale 1 and 2), and a window on a running
   compositor (a headless Weston in CI): size, frame, title, clipboard,
-  resizing, borderless.
+  resizing, borderless; touches and a pen fed to its handlers as the
+  compositor's events would say them.
 - `tests/system_test.nox`: the battery from made-up power supplies
   (`tests/power/`), locales as languages, the portal's look from a
   ReadAll reply, the taskbar progress signal, drag areas, app ids, key

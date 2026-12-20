@@ -14,6 +14,7 @@ keymap := import("keymap.nox");
 xcursor := import("xcursor.nox");
 ibus := import("ibus.nox");
 waker := import("waker.nox");
+xi2 := import("xi2.nox");
 sndwatch := import("sndwatch.nox");
 portal := import("portal.nox");
 system := import("system.nox");
@@ -206,6 +207,7 @@ ProtocolRequest := struct.ordered { count: usize, ext: *mut Extension, opcode: u
 static render_extension: Extension = .{ .name = "RENDER", .global_id = 0 };
 static randr_extension: Extension = .{ .name = "RANDR", .global_id = 0 };
 static xfixes_extension: Extension = .{ .name = "XFIXES", .global_id = 0 };
+static xi_extension: Extension = .{ .name = "XInputExtension", .global_id = 0 };
 static screensaver_extension: Extension = .{ .name = "MIT-SCREEN-SAVER", .global_id = 0 };
 
 KEY_PRESS: u8 = 2;
@@ -286,6 +288,13 @@ Atoms := struct {
     text_plain: u32,
 };
 
+// A finger on a touch screen, from its begin to its end.
+Finger := struct {
+    id: u32 = 0,
+    used: bool = false,
+    at: [2]f32 = [0.0, 0.0],
+};
+
 Window := struct {
     conn: *mut Connection,
     screen: *mut Screen,
@@ -352,6 +361,15 @@ Window := struct {
     text_on: ?types.TextInput = .{ },   // null: input methods off (Window.text_input)
     ime: ibus.Ime = .{ },
     waker: waker.Waker = .{ },      // `wake` and `watch_fd`
+    // XInput 2.2: touch screens and pens
+    xi_opcode: u8 = 0,              // its major opcode (0: none, or older than 2.2)
+    pens: [xi2.MAX_PENS]xi2.Pen = [xi2.Pen{ }].repeat(xi2.MAX_PENS),
+    pen_count: usize = 0,
+    pen_near: bool = false,
+    pen_touching: bool = false,
+    pen_buttons: u8 = 0,
+    fingers: [10]Finger = [Finger{ }].repeat(10),
+    touch_mouse: ?u32 = null,       // the finger acting as the mouse
     sound_watch: sndwatch.SoundWatch = .{ },
     ime_keys: [256]bool = [false].repeat(256),  // presses the input method took (their releases are its too)
     pads: pads.Pads = .{ },
@@ -685,6 +703,7 @@ Window.create := proc(conn: *mut Connection, screen: *mut Screen, options: Windo
     if opener == null {
         this mut&.watch_screens();
         this mut&.watch_clipboard();
+        this mut&.watch_xi();
     }
     _ = this.waker mut&.ready();
     _ = xcb_flush(conn);
@@ -1920,6 +1939,195 @@ Window.argb := proc(this: *mut Self) -> ?u32 {
     return null;
 };
 
+// ---- touch screens and pens (XInput 2.2)
+
+// XInput 2.2: touches on the window (the X server then stops making
+// pointer events of them: the first finger is made the mouse here), the
+// pens' own events (their pointer events still come as the mouse's), and
+// the devices coming and going (pens looked for again).
+Window.watch_xi := proc(this: *mut Self) {
+    conn := this*.conn;
+    e := xcb_get_extension_data(conn, xi_extension mut&)? orelse return;
+    if e*.present == 0 { return }
+    version: [2]u32 = [0, 2 | 2 << 16];          // XIQueryVersion 2.2
+    reply := xcb_wait_for_reply(conn, request(conn, xi_extension mut&, 47, version mut&[0..], false), null)? orelse return;
+    bytes := ([*]u8).from(reply)[0..12];
+    major := u16.from(bytes[8]*) | u16.from(bytes[9]*) << 8;
+    minor := u16.from(bytes[10]*) | u16.from(bytes[11]*) << 8;
+    free(([*mut]u8).from(reply));
+    if major < 2 or (major == 2 and minor < 2) { return }
+    this*.xi_opcode = e*.major_opcode;
+    words: [5]u32 = undefined;
+    root_devices := [xi2.ALL_DEVICES];
+    root_masks := [u32.from(1) << 11];          // HierarchyChanged
+    n := xi2.select_words(words mut&[0..], this*.screen*.root, root_devices&[0..], root_masks&[0..]);
+    _ = request(conn, xi_extension mut&, 46, words mut&[0..n], true);
+    this.scan_pens();
+};
+
+// The pens there are, and the window's XInput selections for them and
+// for touches.
+Window.scan_pens := proc(this: *mut Self) {
+    conn := this*.conn;
+    atoms := xi2.Atoms{ .pressure = intern(conn, "Abs Pressure"&), .tilt_x = intern(conn, "Abs Tilt X"&), .tilt_y = intern(conn, "Abs Tilt Y"&) };
+    ask: [2]u32 = [0, u32.from(xi2.ALL_DEVICES)];     // XIQueryDevice
+    this*.pen_count = 0;
+    if xcb_wait_for_reply(conn, request(conn, xi_extension mut&, 48, ask mut&[0..], false), null)? => reply: {
+        length := ([*]u32).from(reply)[1]*;
+        this*.pen_count = xi2.read_devices(([*]u8).from(reply)[0..32 + usize.from(length) * 4], atoms, this*.pens mut&);
+        free(([*mut]u8).from(reply));
+    }
+    devices: [1 + xi2.MAX_PENS]u16 = undefined;
+    masks: [1 + xi2.MAX_PENS]u32 = undefined;
+    devices[0] = xi2.ALL_MASTER_DEVICES;
+    masks[0] = u32.from(1) << 18 | u32.from(1) << 19 | u32.from(1) << 20;       // TouchBegin, Update, End
+    for i: in 0..this*.pen_count {
+        devices[1 + i] = this*.pens[i].id;
+        masks[1 + i] = u32.from(1) << 4 | u32.from(1) << 5 | u32.from(1) << 6;  // ButtonPress, Release, Motion
+    }
+    words: [3 + 2 * (1 + xi2.MAX_PENS)]u32 = undefined;
+    n := xi2.select_words(words mut&[0..], this*.id, devices&[0..1 + this*.pen_count], masks&[0..1 + this*.pen_count]);
+    _ = request(conn, xi_extension mut&, 46, words mut&[0..n], true);
+};
+
+// An XInput event: its first event (the rest come after it).
+Window.xi_event := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
+    length := ([*]u32).from(raw)[1]*;
+    bytes := ([*]u8).from(raw)[0..36 + usize.from(length) * 4];
+    kind := u16.from(bytes[8]*) | u16.from(bytes[9]*) << 8;
+    if kind == xi2.HIERARCHY_CHANGED {
+        this.scan_pens();
+        return null;
+    }
+    e := xi2.read_event(bytes)? orelse return null;
+    if e.window != this*.id { return null }
+    got: [4]Event = undefined;
+    n: usize = 0;
+    if kind == xi2.TOUCH_BEGIN or kind == xi2.TOUCH_UPDATE or kind == xi2.TOUCH_END {
+        n = this.touch_event(e, got mut&);
+    } else {
+        for i: in 0..this*.pen_count {
+            pen := this*.pens[i];
+            if pen.id == e.device { n = this.pen_event(pen&, e, got mut&) }
+        }
+    }
+    if n == 0 { return null }
+    for i: in 1..n { this.later(got[i]) }
+    return got[0];
+};
+
+Window.touch_event := proc(this: *mut Self, e: xi2.DeviceEvent, got: *mut [4]Event) -> usize {
+    id := e.detail;
+    at := [e.x, e.y];
+    n: usize = 0;
+    if e.kind == xi2.TOUCH_BEGIN {
+        for f: in this*.fingers mut& {
+            if !f*.used {
+                f* = .{ .id = id, .used = true, .at = at };
+                break;
+            }
+        }
+        got[0]* = .{ .finger = .{ .id = id, .phase = .down, .x = e.x, .y = e.y } };
+        n = 1;
+        if this*.touch_mouse == null {
+            this*.touch_mouse = id;
+            dx := e.x - this*.pointer[0] if this*.pointer_known else 0.0;
+            dy := e.y - this*.pointer[1] if this*.pointer_known else 0.0;
+            this*.pointer = at;
+            this*.pointer_known = true;
+            got[1]* = .{ .motion = .{ .x = e.x, .y = e.y, .dx = dx, .dy = dy, .source = .finger } };
+            got[2]* = .{ .button = .{ .button = .left, .down = true, .x = e.x, .y = e.y, .source = .finger } };
+            n = 3;
+        }
+        return n;
+    }
+    for f: in this*.fingers mut& {
+        if !f*.used or f*.id != id { continue }
+        f*.at = at;
+        mouse := this*.touch_mouse == id;
+        if e.kind == xi2.TOUCH_UPDATE {
+            got[0]* = .{ .finger = .{ .id = id, .phase = .moved, .x = e.x, .y = e.y } };
+            n = 1;
+            if mouse {
+                got[1]* = .{ .motion = .{ .x = e.x, .y = e.y, .dx = e.x - this*.pointer[0], .dy = e.y - this*.pointer[1], .source = .finger } };
+                this*.pointer = at;
+                n = 2;
+            }
+        } else {
+            f*.used = false;
+            got[0]* = .{ .finger = .{ .id = id, .phase = .up, .x = e.x, .y = e.y, .pressure = 0.0 } };
+            n = 1;
+            if mouse {
+                this*.touch_mouse = null;
+                got[1]* = .{ .button = .{ .button = .left, .down = false, .x = e.x, .y = e.y, .source = .finger } };
+                n = 2;
+            }
+        }
+    }
+    return n;
+};
+
+// A valuator's value from 0 to 1 over its range (`fallback` when the
+// event doesn't say it).
+share_of := proc(e: xi2.DeviceEvent, r: xi2.Range, fallback: f32) -> f32 {
+    if r.index < 0 or r.index >= 32 { return fallback }
+    if e.has >> u5.truncate(u32.bitcast(r.index)) & 1 == 0 { return fallback }
+    span := r.max - r.min;
+    if span <= 0.0 { return fallback }
+    return f32.from(std.math.clamp((e.values[usize.from(r.index)] - r.min) / span, 0.0, 1.0));
+};
+
+// A tilt valuator in degrees: the range's middle upright, its ends 60
+// degrees over (Wacom's -64..63), unless the range is degrees already.
+tilt_of := proc(e: xi2.DeviceEvent, r: xi2.Range, fallback: f32) -> f32 {
+    if r.index < 0 or r.index >= 32 { return fallback }
+    if e.has >> u5.truncate(u32.bitcast(r.index)) & 1 == 0 { return fallback }
+    v := e.values[usize.from(r.index)];
+    if r.min >= -90.0 and r.max <= 90.0 and r.max - r.min > 128.0 { return f32.from(v) }
+    middle := (r.min + r.max) / 2.0;
+    half := (r.max - r.min) / 2.0;
+    if half <= 0.0 { return fallback }
+    return f32.from(std.math.clamp((v - middle) / half * 60.0, -90.0, 90.0));
+};
+
+// A pen's event. X has no proximity events in XInput 2: the pen is near
+// from its first event to the pointer leaving the window.
+Window.pen_event := proc(this: *mut Self, pen: *xi2.Pen, e: xi2.DeviceEvent, got: *mut [4]Event) -> usize {
+    base := types.PenEvent{ .phase = .moved, .x = e.x, .y = e.y, .eraser = pen*.eraser, .buttons = this*.pen_buttons, .id = u32.from(pen*.id),
+        .pressure = share_of(e, pen*.pressure, 0.0),
+        .tilt = [tilt_of(e, pen*.tilt_x, 0.0), tilt_of(e, pen*.tilt_y, 0.0)] };
+    n: usize = 0;
+    if !this*.pen_near {
+        this*.pen_near = true;
+        near := base;
+        near.phase = .near;
+        got[n]* = .{ .pen = near };
+        n += 1;
+    }
+    if e.kind == xi2.MOTION {
+        if !this*.pen_touching { base.pressure = 0.0 }
+        got[n]* = .{ .pen = base };
+        return n + 1;
+    }
+    down := e.kind == xi2.BUTTON_PRESS;
+    switch e.detail {
+        1 do {                              // the tip
+            this*.pen_touching = down;
+            base.phase = .down if down else .up;
+            if !down { base.pressure = 0.0 }
+        }
+        2, 3 do {                           // the barrel buttons
+            bit: u8 = 1 if e.detail == 2 else 2;
+            if down { this*.pen_buttons |= bit } else { this*.pen_buttons &= ~bit }
+            base.buttons = this*.pen_buttons;
+            base.phase = .button;
+        }
+        else { return n }
+    }
+    got[n]* = .{ .pen = base };
+    return n + 1;
+};
+
 // Sends RENDER request `minor` (its words, the first one the header that
 // libxcb fills in); returns its sequence number.
 render := proc(conn: *mut Connection, minor: u8, words: *mut []u32, void: bool) -> c.uint {
@@ -2417,6 +2625,10 @@ Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
         if kind == LEAVE_NOTIFY and !this*.captured {
             this*.pointer_known = false;    // where it comes back in moves it by 0
         }
+        if kind == LEAVE_NOTIFY and this*.pen_near {
+            this*.pen_near = false;
+            this.later(.{ .pen = .{ .phase = .away, .x = f32.from(e.event_x), .y = f32.from(e.event_y), .id = 0 } });
+        }
         return Event{ .pointer_inside = kind == ENTER_NOTIFY };
     }
     if kind == MOTION_NOTIFY {
@@ -2468,6 +2680,9 @@ Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
             return null;
         }
         return Event{ .focus = on };
+    }
+    if kind == 35 and this*.xi_opcode != 0 and ([*]u8).from(raw)[1]* == this*.xi_opcode {
+        return this.xi_event(raw);
     }
     if this*.xfixes_event != 0 and kind == this*.xfixes_event {
         return .clipboard_changed;          // (XFixesSelectionNotify: a new owner)

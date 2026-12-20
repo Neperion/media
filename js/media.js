@@ -41,9 +41,14 @@ const BUTTON = [1, 2, 3, 4, 5];
 
 const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
     DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20,
-    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23, WOKEN = 26;
+    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23, FINGER = 24, PEN = 25, WOKEN = 26;
 // WindowKind's tags
 const DIALOG = 1, POPUP_MENU = 2, TOOLTIP = 3;
+
+// What moved or pressed the mouse (media.PointerSource), and the phases of
+// fingers and pens (media.FingerPhase, media.PenPhase).
+const FROM_MOUSE = 0, FROM_FINGER = 1, FROM_PEN = 2;
+const PEN_NEAR = 0, PEN_AWAY = 1, PEN_DOWN = 2, PEN_UP = 3, PEN_MOVED = 4, PEN_BUTTON = 5;
 
 // Gamepads, the Gamepad API's "standard" layout: its button i is
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
@@ -307,7 +312,7 @@ export class Media {
                     w?.rescale();
                     if (!w || w.events.length === 0) return 0;
                     const e = w.events.shift();
-                    const o = new Float64Array(self.memory.buffer, out >>> 0, 6);
+                    const o = new Float64Array(self.memory.buffer, out >>> 0, 10);
                     o.fill(0);
                     o.set(e);
                     return 1;
@@ -899,16 +904,47 @@ export class Media {
             handlers.push(() => t.remove());
             return t;
         };
+        // fingers and pens: their own events; the first finger and the pen
+        // act as the mouse too (marked as theirs)
+        const sourceOf = (e) => e.pointerType === "touch" ? FROM_FINGER : e.pointerType === "pen" ? FROM_PEN : FROM_MOUSE;
+        const finger = (e, phase) => {
+            const [x, y] = where(e);
+            push(FINGER, e.pointerId, phase, x, y, e.pressure > 0 ? e.pressure : phase === 0 || phase === 1 ? 1 : 0);
+        };
+        const pen = (e, phase) => {
+            const [x, y] = where(e);
+            // tip 1, barrel 2, eraser 32 (Pointer Events' buttons)
+            const eraser = (e.buttons & 32) !== 0 || e.button === 5;
+            const barrels = (e.buttons & 2 ? 1 : 0) | (e.buttons & 4 ? 2 : 0);
+            w.penButtons = barrels;
+            push(PEN, phase, x, y, e.pressure ?? 0, e.tiltX ?? 0, e.tiltY ?? 0, e.twist ?? 0, (eraser ? 1 : 0) | barrels << 1, e.pointerId);
+        };
+        const actsAsMouse = (e) => e.pointerType !== "touch" || e.isPrimary;
         on(c, "pointermove", (e) => {
+            if (e.pointerType === "touch") finger(e, 1);
+            if (e.pointerType === "pen") {
+                const barrels = (e.buttons & 2 ? 1 : 0) | (e.buttons & 4 ? 2 : 0);
+                pen(e, barrels !== (w.penButtons ?? 0) ? PEN_BUTTON : PEN_MOVED);
+            }
+            if (!actsAsMouse(e)) return;
             const [x, y] = where(e);
             // where it comes back into the canvas moves it by 0
             const fresh = !w.last && !w.locked;
             const dx = fresh ? 0 : e.movementX * devicePixelRatio, dy = fresh ? 0 : e.movementY * devicePixelRatio;
             if (dx === 0 && dy === 0 && w.last && w.last[0] === x && w.last[1] === y) return;
             w.last = [x, y];
-            push(MOTION, x, y, dx, dy);
+            push(MOTION, x, y, dx, dy, sourceOf(e));
         });
-        on(c, "pointerleave", () => { if (!w.locked) w.last = null; push(POINTER_INSIDE, 0); });
+        on(c, "pointerenter", (e) => { if (e.pointerType === "pen") pen(e, PEN_NEAR); });
+        on(c, "pointerleave", (e) => { if (e.pointerType === "pen") pen(e, PEN_AWAY); });
+        on(c, "pointercancel", (e) => {
+            if (e.pointerType === "touch") finger(e, 3);
+            if (actsAsMouse(e)) {
+                const [x, y] = where(e);
+                push(BUTTON_EVENT, 1, 0, x, y, 1, sourceOf(e));
+            }
+        });
+        on(c, "pointerleave", (e) => { if (e.pointerType === "touch") return; if (!w.locked) w.last = null; push(POINTER_INSIDE, 0); });
         on(c, "pointerenter", () => push(POINTER_INSIDE, 1));
         // files and text dragged onto the canvas: the files are read before
         // the program hears of the drop (a page sees their names, not paths)
@@ -943,6 +979,11 @@ export class Media {
         });
         on(c, "pointerdown", (e) => {
             (w.textOn ? w.input : c).focus({ preventScroll: true });
+            if (e.pointerType === "touch") finger(e, 0);
+            if (e.pointerType === "pen") pen(e, e.button === 0 || e.button === 5 ? PEN_DOWN : PEN_BUTTON);
+            c.setPointerCapture?.(e.pointerId);
+            e.preventDefault();
+            if (!actsAsMouse(e)) return;
             const [x, y] = where(e);
             // the click count: the browser's when it gives one (pointer events
             // mostly don't), else counted here (500 ms, 4 CSS pixels apart)
@@ -951,13 +992,14 @@ export class Media {
                 Math.abs(e.clientX - c0.x) <= 4 && Math.abs(e.clientY - c0.y) <= 4;
             const count = e.detail > 0 ? e.detail : again ? c0.count + 1 : 1;
             w.clicks = { button: e.button, at: e.timeStamp, x: e.clientX, y: e.clientY, count };
-            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 1, x, y, count);
-            c.setPointerCapture?.(e.pointerId);
-            e.preventDefault();
+            push(BUTTON_EVENT, BUTTON[e.button === 5 ? 0 : e.button] ?? e.button + 1, 1, x, y, count, sourceOf(e));
         });
         on(c, "pointerup", (e) => {
+            if (e.pointerType === "touch") finger(e, 2);
+            if (e.pointerType === "pen") pen(e, e.button === 0 || e.button === 5 ? PEN_UP : PEN_BUTTON);
+            if (!actsAsMouse(e)) return;
             const [x, y] = where(e);
-            push(BUTTON_EVENT, BUTTON[e.button] ?? e.button + 1, 0, x, y, 1);
+            push(BUTTON_EVENT, BUTTON[e.button === 5 ? 0 : e.button] ?? e.button + 1, 0, x, y, 1, sourceOf(e));
         });
         on(c, "contextmenu", (e) => e.preventDefault());
         on(c, "wheel", (e) => {

@@ -1,0 +1,123 @@
+// Fingers and pens: draw with them. A pen's line follows its pressure
+// (its eraser rubs out), each finger leaves dots of its own colour, the
+// mouse a thin grey line. Every finger and pen event is printed.
+//
+//     nox run examples/touch.nox       (Escape quits; C clears)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+math := std.math;
+
+W: u32 = 960;
+H: u32 = 600;
+PAPER: u32 = 0xfff4f1ea;
+COLOURS: [5]u32 = [0xffd1495b, 0xff00798c, 0xffedae49, 0xff30638e, 0xff66a182];
+
+App := struct {
+    win: media.Window,
+    pixels: [960 * 600]u32 = undefined,
+    pen_at: ?[2]f32 = null,             // where the pen's tip last touched
+    mouse_at: ?[2]f32 = null,           // where the held mouse last was
+};
+
+static app: App = undefined;
+
+App.dot := proc(this: *mut Self, x: f32, y: f32, radius: f32, colour: u32) {
+    r := math.max(radius, 0.5);
+    x0 := i32.from(math.max(x - r, 0.0));
+    y0 := i32.from(math.max(y - r, 0.0));
+    x1 := math.min(i32.from(x + r) + 1, i32.from(W));
+    y1 := math.min(i32.from(y + r) + 1, i32.from(H));
+    for py: in y0..y1 {
+        for px: in x0..x1 {
+            dx := f32.from(px) - x;
+            dy := f32.from(py) - y;
+            if dx * dx + dy * dy <= r * r { this*.pixels[usize.from(py) * usize.from(W) + usize.from(px)] = colour }
+        }
+    }
+};
+
+// A line of dots from `a` to `b`.
+App.line := proc(this: *mut Self, a: [2]f32, b: [2]f32, radius: f32, colour: u32) {
+    length := math.sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+    steps := u32.from(length / math.max(radius * 0.5, 0.5)) + 1;
+    for i: in 0..steps + 1 {
+        t := f32.from(i) / f32.from(steps);
+        this.dot(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, radius, colour);
+    }
+};
+
+App.clear := proc(this: *mut Self) {
+    for p: in this*.pixels mut& { p* = PAPER }
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    events: [64]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+                if k.down and k.key == .c { this.clear() }
+            }
+            .finger => f: do {
+                println(f"finger: {f}");
+                if f.phase == .down or f.phase == .moved {
+                    this.dot(f.x, f.y, 6.0 + 10.0 * f.pressure, COLOURS[usize.from(f.id % 5)]);
+                }
+            }
+            .pen => p: do {
+                println(f"pen: {p}");
+                at := [p.x, p.y];
+                touching := p.phase == .down or (p.phase == .moved and p.pressure > 0.0);
+                if touching {
+                    colour: u32 = PAPER if p.eraser else 0xff1d2026;
+                    base: f32 = 12.0 if p.eraser else 1.0;
+                    radius := base + 6.0 * p.pressure;
+                    this.line(this*.pen_at? orelse at, at, radius, colour);
+                    this*.pen_at = at;
+                } else {
+                    this*.pen_at = null;
+                }
+            }
+            .button => b: do {
+                // the mouse alone: fingers and pens draw above
+                if b.source == .mouse and b.button == .left { this*.mouse_at = [b.x, b.y] if b.down else null }
+            }
+            .motion => m: do {
+                if m.source == .mouse {
+                    if this*.mouse_at? => from: {
+                        this.line(from, [m.x, m.y], 1.0, 0xff8a8f99);
+                        this*.mouse_at = [m.x, m.y];
+                    }
+                }
+            }
+            else { }
+        }
+    }
+    size := this*.win&.size();
+    w := math.min(size[0], W);
+    h := math.min(size[1], H);
+    if w == W {
+        this*.win mut&.present(this*.pixels mut&[0..usize.from(W * h)], W, h);
+    }
+    return true;
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    this*.win mut&.close();
+    return false;
+};
+
+main := proc() -> i32 {
+    switch media.Window.open(.{ .title = "Fingers and pens"&, .size = [W, H], .resizable = false }) {
+        .ok => w: do { app = .{ .win = w } }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    app mut&.clear();
+    media.run(app mut&, App.step);
+    return 0;
+};

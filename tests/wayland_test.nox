@@ -143,6 +143,7 @@ test_window := proc() {
     check(s*.framed, "and back");
     win mut&.present(pixels, 400, 300);
     test_others(win mut&, pixels);
+    test_touch(win mut&);
 };
 
 // Other windows on the same connection: a second one, a modal dialog and
@@ -183,6 +184,73 @@ test_others := proc(win: *mut wayland.Window, pixels: *mut []u32) {
     check(s.blocker() == null, "the dialog's close unblocks");
     other mut&.close();
     for o: in s*.others& { check(o* == null, "every other window forgotten") }
+};
+
+fixed := proc(v: f32) -> i32 { return i32.from(v * 256.0) };
+
+// Touches and a pen, as the compositor's events would say them (Weston
+// here has neither): their events, and the mouse they act as.
+test_touch := proc(win: *mut wayland.Window) {
+    s := win*.s;
+    events: [32]types.Event = undefined;
+    _ = win.poll(events mut&[..]);
+    s*.count = 0;
+    a: [6]wayland.Argument = undefined;
+    k := s*.scale;
+    // two fingers down, the first moves, both lift
+    a[0].u = 1; a[1].u = 0; a[2].o = s*.surface; a[3].i = 7; a[4].i = fixed(10.0); a[5].i = fixed(20.0);
+    s.on_touch(0, a&[0..].ptr);
+    a[3].i = 8; a[4].i = fixed(50.0); a[5].i = fixed(60.0);
+    s.on_touch(0, a&[0..].ptr);
+    a[0].u = 0; a[1].i = 7; a[2].i = fixed(15.0); a[3].i = fixed(25.0);
+    s.on_touch(2, a&[0..].ptr);
+    a[0].u = 2; a[1].u = 0; a[2].i = 7;
+    s.on_touch(1, a&[0..].ptr);
+    a[2].i = 8;
+    s.on_touch(1, a&[0..].ptr);
+    got := s*.count;
+    check(got == 9, f"finger events and the mouse's: {got}");
+    if s.pop()? => e: { check(e == .finger and e.finger.id == 7 and e.finger.phase == .down and e.finger.x == 10.0 * k, f"the first finger: {e}") }
+    if s.pop()? => e: { check(e == .motion and e.motion.source == .finger, f"the mouse goes there: {e}") }
+    if s.pop()? => e: { check(e == .button and e.button.down and e.button.source == .finger, f"and presses: {e}") }
+    if s.pop()? => e: { check(e == .finger and e.finger.id == 8, f"the second finger, not the mouse: {e}") }
+    if s.pop()? => e: { check(e == .finger and e.finger.phase == .moved and e.finger.y == 25.0 * k, f"the first moves: {e}") }
+    if s.pop()? => e: { check(e == .motion and e.motion.dx == 5.0 * k, f"and the mouse: {e}") }
+    if s.pop()? => e: { check(e == .finger and e.finger.phase == .up and e.finger.x == 15.0 * k, f"lifted where it was: {e}") }
+    if s.pop()? => e: { check(e == .button and !e.button.down, f"the mouse's button too: {e}") }
+    if s.pop()? => e: { check(e == .finger and e.finger.id == 8 and e.finger.phase == .up, f"the second lifts: {e}") }
+    check(s*.touch_mouse == null, "no finger is the mouse");
+    // a pen: near, down with pressure and tilt, up, away (one frame each)
+    s*.tools[0] = .{ .proxy = s*.surface, .kind = 0x140, .id = 42 };
+    tool := s*.tools mut&[0];
+    a[0].u = 3; a[1].o = null; a[2].o = s*.surface;
+    s.on_tool(s*.surface?, 6, a&[0..].ptr);
+    a[0].i = fixed(30.0); a[1].i = fixed(40.0);
+    s.on_tool(s*.surface?, 10, a&[0..].ptr);
+    s.tool_frame(tool);
+    a[0].u = 4;
+    s.on_tool(s*.surface?, 8, a&[0..].ptr);
+    a[0].u = 32768;
+    s.on_tool(s*.surface?, 11, a&[0..].ptr);
+    a[0].i = fixed(-10.0); a[1].i = fixed(20.0);
+    s.on_tool(s*.surface?, 13, a&[0..].ptr);
+    s.tool_frame(tool);
+    s.on_tool(s*.surface?, 9, a&[0..].ptr);
+    s.on_tool(s*.surface?, 7, a&[0..].ptr);
+    s.tool_frame(tool);
+    phases: [9]?types.PenPhase = [.near, null, null, .moved, null, .down, null, .up, null];
+    seen: usize = 0;
+    while s.pop()? => e: {
+        if seen < phases.len {
+            if phases[seen]? => want: { check(e == .pen and e.pen.phase == want, f"pen event {seen}: {e}") }
+        }
+        if seen == 5 { check(e == .pen and e.pen.pressure > 0.49 and e.pen.pressure < 0.51 and e.pen.tilt[0] == -10.0 and e.pen.id == 42, f"pressure and tilt: {e}") }
+        if seen == 6 { check(e == .button and e.button.down and e.button.source == .pen, f"the tip is the left button: {e}") }
+        seen += 1;
+    }
+    check(seen == 10, f"the pen's events: {seen}");
+    check(!tool*.near, "the pen went away");
+    s*.tools[0] = .{ };
 };
 
 main := proc() {

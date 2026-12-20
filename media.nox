@@ -60,6 +60,11 @@ export {
     KeyEvent,
     MouseMove,
     MouseButton,
+    PointerSource,
+    FingerEvent,
+    FingerPhase,
+    PenEvent,
+    PenPhase,
     Wheel,
     Cursor,
     TextInput,
@@ -170,6 +175,11 @@ Mods := types.Mods;
 KeyEvent := types.KeyEvent;
 MouseMove := types.MouseMove;
 MouseButton := types.MouseButton;
+PointerSource := types.PointerSource;
+FingerEvent := types.FingerEvent;
+FingerPhase := types.FingerPhase;
+PenEvent := types.PenEvent;
+PenPhase := types.PenPhase;
 Wheel := types.Wheel;
 Cursor := types.Cursor;
 TextInput := types.TextInput;
