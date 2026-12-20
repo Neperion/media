@@ -88,6 +88,7 @@ export class Media {
         this.mic = null;                // { context, stream, node, rate, channels, queue }
         this.listenWanted = null;
         this.soundDevices = [];
+        this.cameras = [null];          // by id: { video, stream, state, fresh, canvas }
         this.findSoundDevices(true);
         navigator.mediaDevices?.addEventListener?.("devicechange", () => this.findSoundDevices(true));
         this.workletUrl = options.workletUrl ?? new URL("media-sound.js", import.meta.url);
@@ -324,6 +325,41 @@ export class Media {
                 media_listen_close() {
                     self.listenWanted = null;
                     self.stopListening();
+                },
+                media_cameras(out, cap) {
+                    // [name length, facing (0 unknown, 1 front, 2 back), name...] each;
+                    // names are empty until the page may use a camera
+                    const bytes = new Uint8Array(self.memory.buffer, out >>> 0, cap >>> 0);
+                    let at = 0, n = 0;
+                    for (const d of self.soundDevices.filter((d) => d.kind === "videoinput")) {
+                        const name = new TextEncoder().encode(d.label.slice(0, 120));
+                        if (at + name.length + 2 > bytes.length) break;
+                        const facing = d.getCapabilities?.().facingMode?.[0];
+                        bytes[at] = name.length;
+                        bytes[at + 1] = facing === "user" ? 1 : facing === "environment" ? 2 : 0;
+                        bytes.set(name, at + 2);
+                        at += name.length + 2;
+                        n++;
+                    }
+                    return n;
+                },
+                media_camera_open(index, width, height, fps) { return self.openCamera(index, width >>> 0, height >>> 0, fps >>> 0); },
+                media_camera_state(id) { return self.cameras[id]?.state ?? 3; },
+                media_camera_size(id, out) {
+                    const c = self.cameras[id];
+                    const o = new Uint32Array(self.memory.buffer, out >>> 0, 2);
+                    o[0] = c?.video.videoWidth ?? 0;
+                    o[1] = c?.video.videoHeight ?? 0;
+                },
+                media_camera_frame(id, out, width, height) { return self.cameraFrame(id, out >>> 0, width >>> 0, height >>> 0); },
+                media_camera_close(id) { self.closeCamera(id); },
+                media_camera_name(id, out, cap) {
+                    // the track's label: the camera's name, once allowed
+                    const label = self.cameras[id]?.stream?.getVideoTracks()[0]?.label ?? "";
+                    let name = new TextEncoder().encode(label);
+                    if (name.length > cap) name = name.subarray(0, cap);
+                    new Uint8Array(self.memory.buffer, out >>> 0, name.length).set(name);
+                    return name.length;
                 },
                 media_sound_devices(input, out, cap) {
                     // names as the browser gives them (empty until the page may
@@ -1049,6 +1085,74 @@ export class Media {
             this.soundDevices = [];
         }
         if (tell) this.tell([SOUND_DEVICES]);
+    }
+
+    // A camera: the browser asks the person first. `index` in the list of
+    // cameras, -1 for the browser's choice. States as media.CameraState:
+    // 0 starting, 1 on, 2 denied, 3 gone.
+    openCamera(index, width, height, fps) {
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        const c = { video, stream: null, state: 0, fresh: false, canvas: null, context: null, time: -1 };
+        const id = this.cameras.length;
+        this.cameras.push(c);
+        const list = this.soundDevices.filter((d) => d.kind === "videoinput");
+        const asked = { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } };
+        if (index >= 0 && list[index]?.deviceId) asked.deviceId = { exact: list[index].deviceId };
+        const start = navigator.mediaDevices?.getUserMedia?.({ video: asked, audio: false });
+        if (!start) { c.state = 3; return id; }
+        start.then((stream) => {
+            if (c.state === 3) { for (const t of stream.getTracks()) t.stop(); return; }
+            c.stream = stream;
+            for (const t of stream.getTracks()) t.addEventListener("ended", () => { c.state = 3; });
+            video.srcObject = stream;
+            const each = () => { c.fresh = true; video.requestVideoFrameCallback(each); };
+            if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(each);
+            video.play().catch(() => { });
+            this.findSoundDevices(false);      // names now
+        }).catch((e) => {
+            c.error = e?.name;
+            c.state = e?.name === "NotAllowedError" || e?.name === "SecurityError" ? 2 : 3;
+        });
+        return id;
+    }
+
+    // The newest picture into the program's memory as 0xFFRRGGBB pixels,
+    // when it is `width` x `height`; false when none came since the last.
+    cameraFrame(id, out, width, height) {
+        const c = this.cameras[id];
+        const v = c?.video;
+        if (!v || c.state >= 2 || v.readyState < 2 || v.videoWidth !== width || v.videoHeight !== height || width === 0) return false;
+        if (v.requestVideoFrameCallback) {
+            if (!c.fresh) return false;
+            c.fresh = false;
+        } else {
+            if (v.currentTime === c.time) return false;
+            c.time = v.currentTime;
+        }
+        if (!c.canvas || c.canvas.width !== width || c.canvas.height !== height) {
+            c.canvas = new OffscreenCanvas(width, height);
+            c.context = c.canvas.getContext("2d", { willReadFrequently: true });
+        }
+        c.context.drawImage(v, 0, 0);
+        const rgba = new Uint32Array(c.context.getImageData(0, 0, width, height).data.buffer);
+        const o = new Uint32Array(this.memory.buffer, out, width * height);
+        for (let i = 0; i < rgba.length; i++) {
+            const p = rgba[i];       // 0xAABBGGRR as little-endian bytes R G B A
+            o[i] = 0xff000000 | (p & 0xff) << 16 | (p & 0xff00) | (p >>> 16 & 0xff);
+        }
+        c.state = 1;
+        return true;
+    }
+
+    closeCamera(id) {
+        const c = this.cameras[id];
+        if (!c) return;
+        for (const t of c.stream?.getTracks() ?? []) t.stop();
+        c.video.srcObject = null;
+        c.state = 3;
+        this.cameras[id] = null;
     }
 
     // The microphone: the browser asks the person first (and which one).

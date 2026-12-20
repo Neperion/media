@@ -41,6 +41,7 @@ windows := builtin.target.os == .windows;
 // this target's backend
 backend := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/linux.nox");
 sound_backend := import("platform/web.nox" if web else "platform/wasapi.nox" if windows else "platform/alsa.nox");
+camera_backend := import("platform/web.nox" if web else "platform/mfcamera.nox" if windows else "platform/v4l2.nox");
 clock := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/clock.nox");
 
 export {
@@ -124,6 +125,12 @@ export {
     ClipItem,
     ClipKinds,
     TEXT_KIND,
+    Camera,
+    cameras,
+    CameraInfo,
+    CameraFacing,
+    CameraOptions,
+    CameraState,
     power,
     languages,
     seconds,
@@ -141,6 +148,16 @@ Microphone := sound_backend.Microphone;
 // null opens.
 sound_devices := sound_backend.sound_devices;
 SoundDevice := types.SoundDevice;
+// A camera: `Camera.open(options)`, then `frame(pixels)` each frame for
+// the newest picture. Linux: V4L2; Windows: Media Foundation; a page:
+// getUserMedia (the browser asks the person first).
+Camera := camera_backend.Camera;
+// The cameras there are, into `out`: the filled part.
+cameras := camera_backend.cameras;
+CameraInfo := types.CameraInfo;
+CameraFacing := types.CameraFacing;
+CameraOptions := types.CameraOptions;
+CameraState := types.CameraState;
 Files := types.Files;
 FileDialog := types.FileDialog;
 FileFilter := types.FileFilter;

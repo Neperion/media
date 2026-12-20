@@ -53,6 +53,10 @@ export {
     WindowHandle,
     SoundOptions,
     SoundDevice,
+    CameraInfo,
+    CameraFacing,
+    CameraOptions,
+    CameraState,
     DUALSENSE_SOUND,
     names_device,
     MediaError,
@@ -1010,6 +1014,46 @@ SoundDevice.set_name := proc(this: *mut Self, name: *[]u8) {
     this*.name_len = n;
 };
 
+// ---- cameras
+
+// A camera, as `media.cameras` lists them: open it with its `id`.
+CameraInfo := struct {
+    id: u32 = 0,                // Linux: /dev/video<id>; Windows and pages: its place in the system's list
+    name_bytes: [128]u8 = [0].repeat(128),
+    name_len: usize = 0,
+    facing: CameraFacing = .unknown,
+};
+
+CameraInfo.name := proc(this: *Self) -> *[]u8 {
+    return this*.name_bytes&[0..this*.name_len];
+};
+
+CameraInfo.set_name := proc(this: *mut Self, name: *[]u8) {
+    n := std.math.min(name.len, this*.name_bytes.len);
+    while n < name.len and n > 0 and name[n]* & 0xc0 == 0x80 { n -= 1 }
+    std.mem.copy(this*.name_bytes mut&[0..n], name[0..n]);
+    this*.name_len = n;
+};
+
+// Which way a camera looks, where the system says (phones, tablets).
+CameraFacing := union { unknown:, front:, back: };
+
+// What `Camera.open` asks for. The camera gives the size and rate it
+// has nearest to them: `Camera.size()` says what it gives.
+CameraOptions := struct {
+    camera: ?u32 = null,        // a CameraInfo.id; null: the first camera
+    size: [2]u32 = [640, 480],
+    fps: u32 = 30,
+};
+
+// Where an opened camera is: a page asks the person first.
+CameraState := union {
+    starting:,                  // asked for, no picture yet
+    on:,                        // pictures come (`Camera.frame`)
+    denied:,                    // the person (or the system's privacy settings) said no
+    gone:,                      // unplugged, or taken by the system
+};
+
 // A DualSense plugged in by USB is also a sound card with four channels:
 // its speaker (or headphones) on the first two, and its two haptic
 // actuators, left and right, on the third and fourth: sound played there
@@ -1043,6 +1087,7 @@ MediaError := union {
     window: *str,
     sound: *str,            // no sound device, or it refused the format
     file: *str,             // a file couldn't be read, or a dialog couldn't open
+    camera: *str,           // no such camera, or it couldn't start
     out_of_memory:,
 };
 
@@ -1052,6 +1097,7 @@ MediaError.describe := proc(self: Self) -> *str {
         .window => why: do { return why }
         .sound => why: do { return why }
         .file => why: do { return why }
+        .camera => why: do { return why }
         .out_of_memory do { return "out of memory"& }
     }
 };

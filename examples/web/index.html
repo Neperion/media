@@ -20,7 +20,9 @@
 import { load } from "./nox.js";
 import { Media } from "./media.js";
 const media = new Media(document.getElementById("app"));
-const program = await load(fetch("hello.wasm"), media.imports());
+// ?program=camera plays examples/camera.nox (built as camera.wasm)
+const name = new URLSearchParams(location.search).get("program") ?? "hello";
+const program = await load(fetch(`${name}.wasm`), media.imports());
 window.noxMedia = media;
 await media.start(program);
 </script>

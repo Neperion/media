@@ -1,0 +1,501 @@
+// Cameras on Windows: Media Foundation's source reader, which decodes
+// what the camera sends (YUY2, NV12, Motion JPEG...) and converts it to
+// RGB32 for media. A thread of the library's reads the pictures as they
+// come and keeps the newest; `frame` copies it out. Media Foundation is
+// COM: each object a pointer to a table of procedures, called by their
+// place in it (checked against MinGW's headers). The camera privacy
+// setting refusing the app shows as `.denied`.
+std := import("std.nox");
+using std.prelude;
+thread := std.thread;
+atomic := std.atomic;
+types := import("types.nox");
+frames := import("frames.nox");
+
+export {
+    Camera,
+    cameras,
+}
+
+MediaError := types.MediaError;
+CameraInfo := types.CameraInfo;
+CameraOptions := types.CameraOptions;
+CameraState := types.CameraState;
+
+Object := [*mut]u8;
+Guid := struct.ordered { a: u32, b: u16, c: u16, d: [8]u8 };
+
+SOURCE_TYPE := Guid{ .a = 0xc60ac5fe, .b = 0x252a, .c = 0x478f, .d = [0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3] };
+SOURCE_TYPE_VIDCAP := Guid{ .a = 0x8ac3587a, .b = 0x4ae7, .c = 0x42d8, .d = [0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f] };
+FRIENDLY_NAME := Guid{ .a = 0x60d0e559, .b = 0x52f8, .c = 0x4fa2, .d = [0xbb, 0xce, 0xac, 0xdb, 0x34, 0xa8, 0xec, 0x01] };
+ENABLE_VIDEO_PROCESSING := Guid{ .a = 0xfb394f3d, .b = 0xccf1, .c = 0x42ee, .d = [0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d] };
+IID_IMFMediaSource := Guid{ .a = 0x279a808d, .b = 0xaec7, .c = 0x40c8, .d = [0x9c, 0x6b, 0xa6, 0xb4, 0x92, 0xc7, 0x8a, 0x66] };
+IID_IMF2DBuffer := Guid{ .a = 0x7dc9d5f9, .b = 0x9ed9, .c = 0x44ec, .d = [0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb] };
+MT_MAJOR_TYPE := Guid{ .a = 0x48eba18e, .b = 0xf8c9, .c = 0x4687, .d = [0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f] };
+MT_SUBTYPE := Guid{ .a = 0xf7e34c9a, .b = 0x42e8, .c = 0x4714, .d = [0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5] };
+MT_FRAME_SIZE := Guid{ .a = 0x1652c33d, .b = 0xd6b2, .c = 0x4012, .d = [0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d] };
+MT_FRAME_RATE := Guid{ .a = 0xc459a2e8, .b = 0x3d2c, .c = 0x4e44, .d = [0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0] };
+MT_DEFAULT_STRIDE := Guid{ .a = 0x644b4e48, .b = 0x1e02, .c = 0x4516, .d = [0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6] };
+MEDIA_TYPE_VIDEO := Guid{ .a = 0x73646976, .b = 0x0000, .c = 0x0010, .d = [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71] };
+FORMAT_RGB32 := Guid{ .a = 0x00000016, .b = 0x0000, .c = 0x0010, .d = [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71] };
+
+MF_VERSION: u32 = 0x00020070;
+FIRST_VIDEO_STREAM: u32 = 0xfffffffc;
+READERF_ERROR: u32 = 0x1;
+READERF_ENDOFSTREAM: u32 = 0x2;
+E_ACCESSDENIED: i32 = i32.bitcast(u32.from(0x80070005));
+
+// IMFAttributes (and what derives from it)
+GET_UINT32: usize = 7;
+GET_UINT64: usize = 8;
+GET_ALLOCATED_STRING: usize = 13;
+SET_UINT32: usize = 21;
+SET_UINT64: usize = 22;
+SET_GUID: usize = 24;
+ACTIVATE_OBJECT: usize = 33;        // IMFActivate
+GET_NATIVE_MEDIA_TYPE: usize = 5;   // IMFSourceReader
+GET_CURRENT_MEDIA_TYPE: usize = 6;
+SET_CURRENT_MEDIA_TYPE: usize = 7;
+READ_SAMPLE: usize = 9;
+CONVERT_TO_CONTIGUOUS: usize = 41;  // IMFSample
+LOCK: usize = 3;                    // IMFMediaBuffer and IMF2DBuffer (Lock2D)
+UNLOCK: usize = 4;
+SHUTDOWN: usize = 12;               // IMFMediaSource
+
+extern "ole32" CoInitializeEx: proc.callconv(.winapi)(reserved: ?[*mut]u8, flags: u32) -> i32;
+extern "ole32" CoUninitialize: proc.callconv(.winapi)();
+extern "ole32" CoTaskMemFree: proc.callconv(.winapi)(p: ?[*mut]u8);
+extern "mfplat" MFStartup: proc.callconv(.winapi)(version: u32, flags: u32) -> i32;
+extern "mfplat" MFCreateAttributes: proc.callconv(.winapi)(out: *mut ?Object, size: u32) -> i32;
+extern "mfplat" MFCreateMediaType: proc.callconv(.winapi)(out: *mut ?Object) -> i32;
+extern "mf" MFEnumDeviceSources: proc.callconv(.winapi)(attributes: Object, out: *mut ?[*mut]?Object, count: *mut u32) -> i32;
+extern "mfreadwrite" MFCreateSourceReaderFromMediaSource: proc.callconv(.winapi)(source: Object, attributes: ?Object, out: *mut ?Object) -> i32;
+
+// The procedure at `index` in an object's table.
+method := proc(obj: Object, index: usize) -> usize {
+    table := (*[*]usize).from(obj)*;
+    return table[index]*;
+};
+
+release := proc(obj: ?Object) {
+    if obj? => o: {
+        f := (*proc.callconv(.C)(this: Object) -> u32).from(method(o, 2));
+        _ = f*(o);
+    }
+};
+
+query := proc(obj: Object, iid: *Guid) -> ?Object {
+    out: ?Object = null;
+    f := (*proc.callconv(.C)(this: Object, iid: *Guid, out: *mut ?Object) -> i32).from(method(obj, 0));
+    if f*(obj, iid, out mut&) < 0 { return null }
+    return out;
+};
+
+set_guid := proc(obj: Object, key: *Guid, value: *Guid) -> bool {
+    f := (*proc.callconv(.C)(this: Object, key: *Guid, value: *Guid) -> i32).from(method(obj, SET_GUID));
+    return f*(obj, key, value) >= 0;
+};
+
+set_u32 := proc(obj: Object, key: *Guid, value: u32) -> bool {
+    f := (*proc.callconv(.C)(this: Object, key: *Guid, value: u32) -> i32).from(method(obj, SET_UINT32));
+    return f*(obj, key, value) >= 0;
+};
+
+set_u64 := proc(obj: Object, key: *Guid, value: u64) -> bool {
+    f := (*proc.callconv(.C)(this: Object, key: *Guid, value: u64) -> i32).from(method(obj, SET_UINT64));
+    return f*(obj, key, value) >= 0;
+};
+
+get_u32 := proc(obj: Object, key: *Guid) -> ?u32 {
+    v: u32 = 0;
+    f := (*proc.callconv(.C)(this: Object, key: *Guid, out: *mut u32) -> i32).from(method(obj, GET_UINT32));
+    if f*(obj, key, v mut&) < 0 { return null }
+    return v;
+};
+
+get_u64 := proc(obj: Object, key: *Guid) -> ?u64 {
+    v: u64 = 0;
+    f := (*proc.callconv(.C)(this: Object, key: *Guid, out: *mut u64) -> i32).from(method(obj, GET_UINT64));
+    if f*(obj, key, v mut&) < 0 { return null }
+    return v;
+};
+
+// A 0-ended UTF-16 string as UTF-8, as much as fits.
+utf8_of := proc(wide: [*]u16, out: *mut [128]u8) -> *[]u8 {
+    n: usize = 0;
+    i: usize = 0;
+    while wide[i]* != 0 {
+        cp := u32.from(wide[i]*);
+        i += 1;
+        if cp >= 0xd800 and cp < 0xdc00 and wide[i]* >= 0xdc00 and wide[i]* < 0xe000 {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (u32.from(wide[i]*) - 0xdc00);
+            i += 1;
+        }
+        bytes: [4]u8 = undefined;
+        k := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
+        if k == 0 or n + k > out*.len { break }
+        std.mem.copy(out[n..n + k], bytes&[0..k]);
+        n += k;
+    }
+    return out[0..n];
+};
+
+static started: bool = false;
+
+start := proc() -> bool {
+    _ = CoInitializeEx(null, 0);        // COINIT_MULTITHREADED (a thread already in another mode keeps it)
+    if !started { started = MFStartup(MF_VERSION, 0) >= 0 }
+    return started;
+};
+
+// The video capture devices (IMFActivate each, to be released, in an
+// array to give to CoTaskMemFree); how many.
+Devices := struct {
+    list: ?[*mut]?Object = null,
+    count: u32 = 0,
+};
+
+devices := proc() -> Devices {
+    d := Devices{ };
+    if !start() { return d }
+    attributes: ?Object = null;
+    if MFCreateAttributes(attributes mut&, 1) < 0 { return d }
+    defer release(attributes);
+    a := attributes? orelse return d;
+    if !set_guid(a, SOURCE_TYPE&, SOURCE_TYPE_VIDCAP&) { return d }
+    if MFEnumDeviceSources(a, d.list mut&, d.count mut&) < 0 { return Devices{ } }
+    return d;
+};
+
+Devices.drop := proc(this: *mut Self) {
+    if this*.list? => list: {
+        for i: in 0..usize.from(this*.count) { release(list[i]*) }
+        CoTaskMemFree(([*mut]u8).from(list));
+    }
+    this* = .{ };
+};
+
+name_of := proc(device: Object, info: *mut CameraInfo) {
+    wide: ?[*mut]u16 = null;
+    length: u32 = 0;
+    f := (*proc.callconv(.C)(this: Object, key: *Guid, out: *mut ?[*mut]u16, length: *mut u32) -> i32).from(method(device, GET_ALLOCATED_STRING));
+    if f*(device, FRIENDLY_NAME&, wide mut&, length mut&) < 0 { return }
+    if wide? => w: {
+        text: [128]u8 = undefined;
+        info.set_name(utf8_of(w, text mut&));
+        CoTaskMemFree(([*mut]u8).from(w));
+    }
+};
+
+// The cameras there are, into `out`: the filled part (ids are places in
+// the system's list).
+cameras := proc(out: *mut []CameraInfo) -> *mut []CameraInfo {
+    d := devices();
+    defer d mut&.drop();
+    n: usize = 0;
+    if d.list? => list: {
+        for i: in 0..usize.from(d.count) {
+            if n >= out.len { break }
+            device := list[i]*? orelse continue;
+            info := CameraInfo{ .id = u32.truncate(i) };
+            name_of(device, info mut&);
+            out[n]* = info;
+            n += 1;
+        }
+    }
+    return out[0..n];
+};
+
+// What the reader's thread and `frame` share.
+Shared := struct {
+    reader: Object,
+    source: Object,
+    width: u32,
+    height: u32,
+    stride: i64,                // RGB32 bytes a row (negative: bottom up) when a buffer has no 2D view
+    lock: thread.Mutex,
+    pixels: *mut []u32,         // the newest picture
+    fresh: bool,                // not taken by `frame` yet
+    running: atomic.Value(bool),
+    status: atomic.Value(u8),   // 0 starting, 1 on, 2 denied, 3 gone
+};
+
+// An opened camera.
+Camera := struct {
+    shared: ?*mut Shared = null,
+    worker: ?thread.Thread = null,
+    about: CameraInfo = .{ },
+    width: u32 = 0,
+    height: u32 = 0,
+};
+
+fail := proc(why: *str) -> Result(MediaError, Camera) {
+    return .{ .err = .{ .camera = why } };
+};
+
+// How far a size is from the one asked for (0: the same).
+distance := proc(w: u32, h: u32, want: [2]u32) -> u64 {
+    dw := i64.from(w) - i64.from(want[0]);
+    dh := i64.from(h) - i64.from(want[1]);
+    return u64.from(dw * dw + dh * dh);
+};
+
+// The camera's own format nearest the size and rate asked for, made
+// the reader's; then RGB32 out at that size. False when it refused.
+choose_format := proc(reader: Object, options: CameraOptions) -> bool {
+    native := (*proc.callconv(.C)(this: Object, stream: u32, index: u32, out: *mut ?Object) -> i32).from(method(reader, GET_NATIVE_MEDIA_TYPE));
+    set_current := (*proc.callconv(.C)(this: Object, stream: u32, reserved: ?*u32, kind: Object) -> i32).from(method(reader, SET_CURRENT_MEDIA_TYPE));
+    best: ?Object = null;
+    best_far: u64 = 0;
+    best_rate: u64 = 0;
+    best_size: u64 = 0;
+    for i: in 0..256 {
+        kind: ?Object = null;
+        if native*(reader, FIRST_VIDEO_STREAM, u32.from(i), kind mut&) < 0 { break }
+        t := kind? orelse break;
+        size := get_u64(t, MT_FRAME_SIZE&)? orelse 0;
+        rate := get_u64(t, MT_FRAME_RATE&)? orelse 0;
+        far := distance(u32.truncate(size >> 32), u32.truncate(size), options.size);
+        // frames a second x 1000, nearest the asked rate wins between sizes alike
+        num := rate >> 32;
+        den := std.math.max(rate & 0xffffffff, 1);
+        fps := num * 1000 / den;
+        want_fps := u64.from(options.fps) * 1000;
+        rate_far := fps - want_fps if fps > want_fps else want_fps - fps;
+        if best == null or far < best_far or (far == best_far and rate_far < best_rate) {
+            release(best);
+            best = t;
+            best_far = far;
+            best_rate = rate_far;
+            best_size = size;
+        } else {
+            release(t);
+        }
+    }
+    defer release(best);
+    chosen := best? orelse return false;
+    if set_current*(reader, FIRST_VIDEO_STREAM, null, chosen) < 0 { return false }
+    out: ?Object = null;
+    if MFCreateMediaType(out mut&) < 0 { return false }
+    defer release(out);
+    o := out? orelse return false;
+    _ = set_guid(o, MT_MAJOR_TYPE&, MEDIA_TYPE_VIDEO&);
+    _ = set_guid(o, MT_SUBTYPE&, FORMAT_RGB32&);
+    if best_size != 0 { _ = set_u64(o, MT_FRAME_SIZE&, best_size) }
+    return set_current*(reader, FIRST_VIDEO_STREAM, null, o) >= 0;
+};
+
+// Opens a camera (`options.camera`, else the first there is) and starts
+// it at the size and rate it has nearest to the ones asked for.
+Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
+    d := devices();
+    defer d mut&.drop();
+    list := d.list? orelse return fail("no camera"&);
+    index := usize.from(options.camera? orelse 0);
+    if index >= usize.from(d.count) { return fail("no such camera"&) }
+    device := list[index]*? orelse return fail("no such camera"&);
+    this := Self{ .about = .{ .id = u32.truncate(index) } };
+    name_of(device, this.about mut&);
+    // the source, and a reader that converts
+    activate := (*proc.callconv(.C)(this: Object, iid: *Guid, out: *mut ?Object) -> i32).from(method(device, ACTIVATE_OBJECT));
+    got: ?Object = null;
+    hr := activate*(device, IID_IMFMediaSource&, got mut&);
+    if hr == E_ACCESSDENIED { return fail("the camera privacy settings don't allow this app"&) }
+    source := got? orelse return fail("the camera couldn't be opened"&);
+    if hr < 0 { return fail("the camera couldn't be opened"&) }
+    attributes: ?Object = null;
+    _ = MFCreateAttributes(attributes mut&, 1);
+    if attributes? => at: { _ = set_u32(at, ENABLE_VIDEO_PROCESSING&, 1) }
+    reader_got: ?Object = null;
+    hr = MFCreateSourceReaderFromMediaSource(source, attributes, reader_got mut&);
+    release(attributes);
+    reader := reader_got? orelse return shut_fail(source, "the camera couldn't be read"&);
+    if hr < 0 or !choose_format(reader, options) {
+        release(reader);
+        shut(source);
+        return fail("the camera refused RGB pictures"&);
+    }
+    // what it gives now
+    current := (*proc.callconv(.C)(this: Object, stream: u32, out: *mut ?Object) -> i32).from(method(reader, GET_CURRENT_MEDIA_TYPE));
+    kind: ?Object = null;
+    size: u64 = 0;
+    stride: i64 = 0;
+    if current*(reader, FIRST_VIDEO_STREAM, kind mut&) >= 0 {
+        if kind? => t: {
+            size = get_u64(t, MT_FRAME_SIZE&)? orelse 0;
+            if get_u32(t, MT_DEFAULT_STRIDE&)? => s: { stride = i64.from(i32.bitcast(s)) }
+        }
+        release(kind);
+    }
+    this.width = u32.truncate(size >> 32);
+    this.height = u32.truncate(size);
+    if this.width == 0 or this.height == 0 {
+        release(reader);
+        shut(source);
+        return fail("the camera said no size"&);
+    }
+    if stride == 0 { stride = i64.from(this.width) * 4 }
+    a := std.heap.allocator;
+    pixels := a.alloc(u32, usize.from(this.width) * usize.from(this.height)).ok orelse return no_memory(null, reader, source);
+    shared := a.create(Shared).ok orelse return no_memory(pixels, reader, source);
+    shared* = .{
+        .reader = reader, .source = source, .width = this.width, .height = this.height, .stride = stride,
+        .lock = thread.Mutex.new(), .pixels = pixels, .fresh = false,
+        .running = .{ .raw = true }, .status = .{ .raw = 0 },
+    };
+    switch thread.Thread.spawn(a, read_pictures, (shared,)) {
+        .ok => worker: do { this.worker = worker }
+        .err do {
+            finish(shared);
+            return fail("can't start the camera's thread"&);
+        }
+    }
+    this.shared = shared;
+    return .{ .ok = this };
+};
+
+shut_fail := proc(source: Object, why: *str) -> Result(MediaError, Camera) {
+    shut(source);
+    return fail(why);
+};
+
+no_memory := proc(pixels: ?*mut []u32, reader: Object, source: Object) -> Result(MediaError, Camera) {
+    if pixels? => p: { std.heap.allocator.free(p) }
+    release(reader);
+    shut(source);
+    return .{ .err = .out_of_memory };
+};
+
+shut := proc(source: Object) {
+    f := (*proc.callconv(.C)(this: Object) -> i32).from(method(source, SHUTDOWN));
+    _ = f*(source);
+    release(source);
+};
+
+finish := proc(shared: *mut Shared) {
+    a := std.heap.allocator;
+    release(shared*.reader);
+    shut(shared*.source);
+    shared*.lock mut&.drop();
+    a.free(shared*.pixels);
+    a.destroy(shared);
+};
+
+// The reader's thread: each picture as it comes, the newest kept.
+read_pictures := proc(s: *mut Shared) {
+    _ = CoInitializeEx(null, 0);
+    read := (*proc.callconv(.C)(this: Object, stream: u32, flags: u32, actual: *mut u32, stream_flags: *mut u32, time: *mut i64, sample: *mut ?Object) -> i32).from(method(s*.reader, READ_SAMPLE));
+    while s*.running&.load(.acquire) {
+        actual: u32 = 0;
+        flags: u32 = 0;
+        time: i64 = 0;
+        sample: ?Object = null;
+        hr := read*(s*.reader, FIRST_VIDEO_STREAM, 0, actual mut&, flags mut&, time mut&, sample mut&);
+        if hr < 0 or flags & (READERF_ERROR | READERF_ENDOFSTREAM) != 0 {
+            release(sample);
+            s*.status mut&.store(2 if hr == E_ACCESSDENIED else 3, .release);
+            break;
+        }
+        smp := sample? orelse continue;
+        take_picture(s, smp);
+        release(sample);
+    }
+    CoUninitialize();
+};
+
+take_picture := proc(s: *mut Shared, sample: Object) {
+    contiguous := (*proc.callconv(.C)(this: Object, out: *mut ?Object) -> i32).from(method(sample, CONVERT_TO_CONTIGUOUS));
+    buffer: ?Object = null;
+    if contiguous*(sample, buffer mut&) < 0 { return }
+    defer release(buffer);
+    b := buffer? orelse return;
+    w := s*.width;
+    h := s*.height;
+    ok := false;
+    // a 2D view says where the top row is and the pitch (negative: bottom up)
+    if query(b, IID_IMF2DBuffer&)? => view: {
+        lock2d := (*proc.callconv(.C)(this: Object, scan0: *mut ?[*mut]u8, pitch: *mut i32) -> i32).from(method(view, LOCK));
+        unlock2d := (*proc.callconv(.C)(this: Object) -> i32).from(method(view, UNLOCK));
+        top: ?[*mut]u8 = null;
+        pitch: i32 = 0;
+        if lock2d*(view, top mut&, pitch mut&) >= 0 {
+            if top? => t: {
+                step := usize.from(std.math.abs(i64.from(pitch)));
+                span := step * (usize.from(h) - 1) + usize.from(w) * 4;
+                // bottom up: the rows start h - 1 pitches before the top one
+                first := usize.from(t) - step * (usize.from(h) - 1) if pitch < 0 else usize.from(t);
+                bytes := ([*]u8).from(first)[0..span];
+                s*.lock mut&.lock();
+                ok = frames.bgrx(bytes, w, h, i64.from(pitch), s*.pixels);
+                if ok { s*.fresh = true }
+                s*.lock mut&.unlock();
+            }
+            _ = unlock2d*(view);
+        }
+        release(view);
+        if ok {
+            s*.status mut&.store(1, .release);
+            return;
+        }
+    }
+    lock := (*proc.callconv(.C)(this: Object, out: *mut ?[*mut]u8, max: *mut u32, current: *mut u32) -> i32).from(method(b, LOCK));
+    unlock := (*proc.callconv(.C)(this: Object) -> i32).from(method(b, UNLOCK));
+    data: ?[*mut]u8 = null;
+    max: u32 = 0;
+    length: u32 = 0;
+    if lock*(b, data mut&, max mut&, length mut&) < 0 { return }
+    if data? => at: {
+        s*.lock mut&.lock();
+        ok = frames.bgrx(at[0..usize.from(length)], w, h, s*.stride, s*.pixels);
+        if ok { s*.fresh = true }
+        s*.lock mut&.unlock();
+    }
+    _ = unlock*(b);
+    if ok { s*.status mut&.store(1, .release) }
+};
+
+// The camera's pictures' size, in pixels.
+Camera.size := proc(this: *Self) -> [2]u32 {
+    return [this*.width, this*.height];
+};
+
+// Where the camera is: `.starting` until the first picture, `.on`,
+// `.denied` (the privacy settings) or `.gone` (unplugged).
+Camera.state := proc(this: *Self) -> CameraState {
+    s := this*.shared? orelse return .gone;
+    switch s*.status&.load(.acquire) {
+        0 do { return .starting }
+        1 do { return .on }
+        2 do { return .denied }
+        else { return .gone }
+    }
+};
+
+// Which camera this is (its name).
+Camera.info := proc(this: *Self) -> CameraInfo {
+    return this*.about;
+};
+
+// The newest picture since the last call, into `pixels` (`size()`'s
+// width x height, 0xFFRRGGBB, rows from the top); false when none came.
+Camera.frame := proc(this: *mut Self, pixels: *mut []u32) -> bool {
+    s := this*.shared? orelse return false;
+    count := usize.from(this*.width) * usize.from(this*.height);
+    if pixels.len < count { return false }
+    s*.lock mut&.lock();
+    defer s*.lock mut&.unlock();
+    if !s*.fresh { return false }
+    std.mem.copy(pixels[0..count], s*.pixels[0..count]);
+    s*.fresh = false;
+    return true;
+};
+
+// Stops the camera and lets it go (waits for the picture being read).
+Camera.close := proc(this: *mut Self) {
+    s := this*.shared? orelse return;
+    s*.running mut&.store(false, .release);
+    if this*.worker? => w: { w.join() }
+    finish(s);
+    this*.shared = null;
+    this*.worker = null;
+};

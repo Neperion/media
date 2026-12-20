@@ -12,6 +12,8 @@ export {
     Speakers,
     Microphone,
     sound_devices,
+    Camera,
+    cameras,
     seconds,
     register_frame,
     power,
@@ -47,6 +49,13 @@ extern "media" media_sound_close: proc();
 extern "media" media_listen_open: proc(rate: u32, channels: u32) -> bool;
 extern "media" media_listen_close: proc();
 extern "media" media_sound_devices: proc(input: bool, out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_cameras: proc(out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_camera_open: proc(index: i32, width: u32, height: u32, fps: u32) -> u32;
+extern "media" media_camera_state: proc(id: u32) -> u32;
+extern "media" media_camera_size: proc(id: u32, out: [*mut]u32);
+extern "media" media_camera_frame: proc(id: u32, out: [*mut]u32, width: u32, height: u32) -> bool;
+extern "media" media_camera_close: proc(id: u32);
+extern "media" media_camera_name: proc(id: u32, out: [*mut]u8, cap: u32) -> u32;
 extern "media" media_now: proc() -> f64;
 extern "media" media_window_scale: proc(id: u32) -> f64;
 extern "media" media_pads_poll: proc();
@@ -920,4 +929,85 @@ sound_devices := proc(out: *mut []types.SoundDevice, input: bool) -> *mut []type
         n += 1;
     }
     return out[0..n];
+};
+
+// ---- cameras
+
+// The cameras the browser tells of (`id`: the place in its list): their
+// names only once the page may use a camera.
+cameras := proc(out: *mut []types.CameraInfo) -> *mut []types.CameraInfo {
+    bytes: [4096]u8 = undefined;
+    count := usize.from(media_cameras(bytes mut&[0..].ptr, bytes.len));
+    at: usize = 0;
+    n: usize = 0;
+    while n < count and n < out.len and at + 2 <= bytes.len {
+        length := usize.from(bytes[at]);
+        if at + 2 + length > bytes.len { break }
+        facings: [3]types.CameraFacing = [.unknown, .front, .back];
+        out[n]* = .{ .id = u32.truncate(n), .facing = facings[std.math.min(usize.from(bytes[at + 1]), 2)] };
+        out[n].set_name(bytes&[at + 2..at + 2 + length]);
+        at += 2 + length;
+        n += 1;
+    }
+    return out[0..n];
+};
+
+// A camera through getUserMedia: the browser asks the person first
+// (`.starting` until they answer, then `.on` or `.denied`).
+Camera := struct {
+    id: u32 = 0,
+    about: types.CameraInfo = .{ },
+};
+
+Camera.open := proc(options: types.CameraOptions) -> Result(MediaError, Self) {
+    index: i32 = -1;
+    if options.camera? => wanted: { index = i32.bitcast(wanted) }
+    list: [16]types.CameraInfo = undefined;
+    this := Self{ };
+    for info: in cameras(list mut&[0..]) {
+        if index < 0 or info*.id == u32.bitcast(index) {
+            this.about = info*;
+            break;
+        }
+    }
+    this.id = media_camera_open(index, options.size[0], options.size[1], options.fps);
+    return .{ .ok = this };
+};
+
+// The pictures' size, in pixels ([0, 0] until the camera has started).
+Camera.size := proc(this: *Self) -> [2]u32 {
+    size: [2]u32 = [0, 0];
+    media_camera_size(this*.id, size mut&[0..].ptr);
+    return size;
+};
+
+Camera.state := proc(this: *Self) -> types.CameraState {
+    switch media_camera_state(this*.id) {
+        0 do { return .starting }
+        1 do { return .on }
+        2 do { return .denied }
+        else { return .gone }
+    }
+};
+
+// Which camera this is (its name once the person allowed it).
+Camera.info := proc(this: *Self) -> types.CameraInfo {
+    info := this*.about;
+    name: [128]u8 = undefined;
+    n := media_camera_name(this*.id, name mut&[0..].ptr, name.len);
+    if n > 0 { info mut&.set_name(name&[0..std.math.min(usize.from(n), name.len)]) }
+    return info;
+};
+
+// The newest picture since the last call, into `pixels` (`size()`'s
+// width x height, 0xFFRRGGBB, rows from the top); false when none came.
+Camera.frame := proc(this: *mut Self, pixels: *mut []u32) -> bool {
+    size := this.size();
+    if size[0] == 0 or pixels.len < usize.from(size[0]) * usize.from(size[1]) { return false }
+    return media_camera_frame(this*.id, pixels.ptr, size[0], size[1]);
+};
+
+Camera.close := proc(this: *mut Self) {
+    if this*.id != 0 { media_camera_close(this*.id) }
+    this*.id = 0;
 };

@@ -1,0 +1,160 @@
+// Cameras' pure parts: YUYV, BGRX and Motion JPEG pictures into pixels,
+// and which size and format V4L2 asks for. With `-- live`, a camera
+// that is there (tests/fake_camera.c in CI: LD_PRELOAD makes a pretend
+// /dev/video0) is opened, its pictures read, and its unplugging seen.
+//
+//     nox run tests/camera_test.nox      (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("../platform/types.nox");
+frames := import("../platform/frames.nox");
+v4l2 := import("../platform/v4l2.nox");
+clock := import("../platform/clock.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+read_or_fail := proc(a: Allocator, name: *str) -> ?*mut []u8 {
+    if std.fs.read_file(std.Stream.blocking(), a, name).ok => bytes: { return bytes }
+    check(false, f"can't read {name}");
+    return null;
+};
+
+open_or_fail := proc(asked: [2]u32) -> ?v4l2.Camera {
+    switch v4l2.Camera.open(.{ .size = asked, .fps = 30 }) {
+        .ok => cam: do { return cam }
+        .err => why: do {
+            check(false, f"opened: {why.describe()}");
+            return null;
+        }
+    }
+};
+
+conversions := proc() {
+    // black, white, red and a grey from Y'CbCr (BT.601, studio range)
+    check(frames.rgb_of(16, 128, 128) == 0xff000000, "black");
+    check(frames.rgb_of(235, 128, 128) == 0xffffffff, "white");
+    check(frames.rgb_of(81, 90, 240) == 0xffff0000, f"red");
+    check(frames.rgb_of(0, 128, 128) == 0xff000000 and frames.rgb_of(255, 128, 128) == 0xffffffff, "clamped");
+    // YUYV: two pixels share U and V; rows `stride` apart
+    src: [24]u8 = [16, 128, 235, 128, 81, 90, 81, 240, 0, 0, 0, 0,
+                   235, 128, 16, 128, 126, 128, 126, 128, 9, 9, 9, 9];
+    out: [8]u32 = [0].repeat(8);
+    check(frames.yuyv(src&[0..], 4, 2, 12, out mut&[0..]), "yuyv");
+    check(out[0] == 0xff000000 and out[1] == 0xffffffff, "yuyv pair");
+    check(out[2] == 0xffff0000 and out[3] == 0xffff0000, f"yuyv red");
+    check(out[4] == 0xffffffff and out[5] == 0xff000000, "second row");
+    check(out[6] == out[7] and out[6] & 0xff == (out[6] >> 8) & 0xff, "grey");
+    check(!frames.yuyv(src&[0..], 3, 2, 12, out mut&[0..]), "odd width");
+    check(!frames.yuyv(src&[0..19], 4, 2, 12, out mut&[0..]), "too short");
+    check(!frames.yuyv(src&[0..], 4, 2, 12, out mut&[0..7]), "too small");
+    // BGRX, top down and bottom up
+    bgr: [16]u8 = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0];
+    px: [4]u32 = [0].repeat(4);
+    check(frames.bgrx(bgr&[0..], 2, 2, 8, px mut&[0..]), "bgrx");
+    check(px[0] == 0xff030201 and px[3] == 0xff0c0b0a, f"bgrx pixels");
+    check(frames.bgrx(bgr&[0..], 2, 2, -8, px mut&[0..]), "bgrx bottom up");
+    check(px[0] == 0xff090807 and px[2] == 0xff030201, f"bottom up rows");
+    // Motion JPEG: a JPEG without Huffman tables (the standard ones)
+    a := std.heap.allocator;
+    jpg := read_or_fail(a, "tests/images/photo_mjpeg.jpg"&)? orelse return;
+    defer a.free(jpg);
+    want := read_or_fail(a, "tests/images/photo_mjpeg.jpg.rgba"&)? orelse return;
+    defer a.free(want);
+    pixels := a.alloc(u32, 61 * 37).ok orelse return;
+    defer a.free(pixels);
+    check(frames.mjpeg(a, jpg, 61, 37, pixels), "mjpeg");
+    check(!frames.mjpeg(a, jpg, 64, 37, pixels), "mjpeg of another size");
+    check(!frames.mjpeg(a, jpg[0..100], 61, 37, pixels), "a cut picture");
+    far: i32 = 0;
+    for p: in pixels, i: in 0.. {
+        r := i32.from((p* >> 16) & 0xff) - i32.from(want[i * 4]*);
+        g := i32.from((p* >> 8) & 0xff) - i32.from(want[i * 4 + 1]*);
+        b := i32.from(p* & 0xff) - i32.from(want[i * 4 + 2]*);
+        far = std.math.max(far, std.math.max(std.math.abs(r), std.math.max(std.math.abs(g), std.math.abs(b))));
+    }
+    check(far <= 3, f"mjpeg within 3 of libjpeg ({far})");
+};
+
+choosing := proc() {
+    S := v4l2.Size;
+    sizes: [4]S = [S{ .width = 320, .height = 240 }, S{ .width = 640, .height = 480 }, S{ .width = 1280, .height = 720 }, S{ .width = 1920, .height = 1080 }];
+    near := v4l2.nearest(sizes&[0..], .{ .width = 1280, .height = 700 })? orelse S{ };
+    check(near.width == 1280, "nearest");
+    near = v4l2.nearest(sizes&[0..], .{ .width = 600, .height = 400 })? orelse S{ };
+    check(near.width == 640, "nearest below");
+    check(v4l2.nearest(sizes&[0..0], .{ }) == null, "none");
+    yuyv := S{ .width = 640, .height = 480 };
+    mjpg := S{ .width = 1280, .height = 720 };
+    check(v4l2.choose(yuyv, mjpg, .{ .width = 640, .height = 480 }) == 0x56595559, "YUYV when it has the size");
+    check(v4l2.choose(yuyv, mjpg, .{ .width = 1280, .height = 720 }) == 0x47504a4d, "MJPEG for a bigger size");
+    check(v4l2.choose(yuyv, yuyv, .{ .width = 1280, .height = 720 }) == 0x56595559, "a tie: YUYV");
+    check(v4l2.choose(null, mjpg, .{ }) == 0x47504a4d, "only MJPEG");
+    check(v4l2.choose(null, null, .{ }) == 0, "neither");
+};
+
+live := proc() {
+    list: [8]types.CameraInfo = undefined;
+    found := v4l2.cameras(list mut&[0..]);
+    check(found.len == 1, f"one camera ({found.len})");
+    if found.len == 0 { return }
+    check(found[0]*&.name().eq("Fake Camera"&), "its name");
+    sizes: [3][2]u32 = [[640, 480], [1280, 720], [320, 200]];
+    for asked: in sizes {
+        cam := open_or_fail(asked)? orelse return;
+        size := cam&.size();
+        println(f"asked {asked[0]}x{asked[1]}: {size[0]}x{size[1]}, {"YUYV"& if cam.format == 0x56595559 else "MJPEG"&}");
+        check(cam&.state() == .starting, "starting");
+        a := std.heap.allocator;
+        pixels := a.alloc(u32, usize.from(size[0]) * usize.from(size[1])).ok orelse return;
+        defer a.free(pixels);
+        got: usize = 0;
+        start := clock.seconds();
+        while got < 5 and clock.seconds() - start < 3.0 {
+            if cam mut&.frame(pixels) { got += 1 }
+        }
+        check(got == 5, f"five pictures ({got})");
+        check(cam&.state() == .on, "on");
+        check(pixels[0]* != 0, "a picture");
+        cam mut&.close();
+    }
+};
+
+extern setenv: proc(name: [*]u8, value: [*]u8, overwrite: c.int) -> c.int;
+
+// unplugged while on (the pretend camera's FAKE_CAMERA_GONE)
+unplugged := proc() {
+    _ = setenv("FAKE_CAMERA_GONE\x00"&.ptr, "3\x00"&.ptr, 1);
+    cam := open_or_fail([320, 240])? orelse return;
+    a := std.heap.allocator;
+    pixels := a.alloc(u32, 320 * 240).ok orelse return;
+    defer a.free(pixels);
+    got: usize = 0;
+    start := clock.seconds();
+    while cam&.state() != .gone and clock.seconds() - start < 3.0 {
+        if cam mut&.frame(pixels) { got += 1 }
+    }
+    gone := cam&.state() == .gone;
+    check(got == 3 and gone, f"gone after 3 ({got})");
+    check(!cam mut&.frame(pixels), "nothing once gone");
+    cam mut&.close();
+};
+
+main := proc() -> i32 {
+    conversions();
+    choosing();
+    args := std.process.args();
+    if args.len > 1 and args[1]*.eq("live"&) {
+        live();
+        unplugged();
+    }
+    if failed == 0 { println("camera: all passed") } else { println(f"camera: {failed} failed") }
+    return 0 if failed == 0 else 1;
+};

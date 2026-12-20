@@ -56,6 +56,12 @@ jobs:
           nox run tests/keymap_test.nox
           nox run tests/system_test.nox
           nox run tests/shell_test.nox
+          nox run tests/camera_test.nox
+      - name: Cameras (a pretend /dev/video0)
+        working-directory: media
+        run: |
+          cc -shared -fPIC -O2 tests/fake_camera.c -o /tmp/fake_camera.so -ldl
+          LD_PRELOAD=/tmp/fake_camera.so nox run tests/camera_test.nox -- live
       - name: Wayland (a headless Weston)
         working-directory: media
         run: |

@@ -1,0 +1,124 @@
+// The first camera in a window, mirrored like a mirror (M turns that
+// off), its name and size in the title, a dark grey while it starts and
+// red when it was refused or unplugged. The cameras there are are
+// printed first. The same program runs in a page (the browser asks the
+// person first).
+//
+//     nox run examples/camera.nox              (Escape or the close button quits)
+//     nox run examples/camera.nox -- 1280 720  (asks for that size)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+
+MAX_W := 1920;
+MAX_H := 1080;
+
+App := struct {
+    win: media.Window,
+    camera: media.Camera = undefined,
+    has_camera: bool = false,
+    mirrored: bool = true,
+    titled: bool = false,
+    pictures: usize = 0,
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    events: [64]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+                if k.down and !k.repeat and k.key == .m { this*.mirrored = !this*.mirrored }
+            }
+            else { }
+        }
+    }
+    if !this*.has_camera { return this.fill(0xff400000) }
+    cam := this*.camera mut&;
+    size := cam.size();
+    w := size[0];
+    h := size[1];
+    if w == 0 or w > MAX_W or h > MAX_H or !cam.frame(picture mut&[0..usize.from(w * h)]) {
+        switch cam.state() {
+            .starting do { return this.fill(0xff202020) }
+            .denied do { return this.fill(0xff600000) }
+            .gone do { return this.fill(0xff400000) }
+            .on do { return true }          // no new picture yet: the last one stays
+        }
+    }
+    this*.pictures += 1;
+    if !this*.titled {
+        this*.titled = true;
+        title: [200]u8 = undefined;
+        info := cam.info();
+        name := (*str).parse(info&.name()).ok orelse "camera"&;
+        switch f"{name} {w}x{h}".write_to(title mut&[..]) {
+            .ok => text: do { this*.win&.set_title(text) }
+            .err do { }
+        }
+        this*.win mut&.resize(w, h);
+    }
+    if this*.mirrored {
+        for y: in 0..usize.from(h) {
+            row := picture mut&[y * usize.from(w)..(y + 1) * usize.from(w)];
+            for x: in 0..row.len / 2 {
+                other := row.len - 1 - x;
+                kept := row[x]*;
+                row[x]* = row[other]*;
+                row[other]* = kept;
+            }
+        }
+    }
+    this*.win mut&.present(picture&[0..usize.from(w * h)], w, h);
+    return true;
+};
+
+// The window in one colour (the camera isn't giving pictures).
+App.fill := proc(this: *mut Self, colour: u32) -> bool {
+    size := this*.win&.size();
+    w := std.math.min(size[0], 64);
+    h := std.math.min(size[1], 64);
+    for p: in picture mut&[0..usize.from(w * h)] { p* = colour }
+    this*.win mut&.present(picture&[0..usize.from(w * h)], w, h);
+    return true;
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    if this*.has_camera { this*.camera mut&.close() }
+    this*.has_camera = false;
+    println(f"{this*.pictures} pictures");
+    this*.win mut&.close();
+    return false;
+};
+
+static app: App = undefined;
+static picture: [MAX_W * MAX_H]u32 = undefined;
+
+main := proc() -> i32 {
+    options := media.CameraOptions{ };
+    args := std.process.args();
+    if args.len >= 3 {
+        options.size = [u32.parse(args[1]*, 10).ok orelse 640, u32.parse(args[2]*, 10).ok orelse 480];
+    }
+    list: [16]media.CameraInfo = undefined;
+    for info: in media.cameras(list mut&[..]) {
+        println(f"camera {info*.id}: {(*str).parse(info*&.name()).ok orelse "?"&}");
+    }
+    switch media.Window.open(.{ .title = "Camera"&, .size = [640, 480] }) {
+        .ok => w: do { app = .{ .win = w } }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    switch media.Camera.open(options) {
+        .ok => c: do {
+            app.camera = c;
+            app.has_camera = true;
+        }
+        .err => why: do { println(f"no camera: {why.describe()}") }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

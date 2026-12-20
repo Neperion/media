@@ -80,6 +80,41 @@ save_jpeg("cmyk", photo.convert("CMYK"), quality=90)
 exif = Image.Exif()
 exif[0x0112] = 6
 save_jpeg("rotated", photo, quality=90, exif=exif.tobytes())
+# Motion JPEG: a frame as webcams send it, without its Huffman tables
+# (Pillow's are JPEG's example ones, which such frames use)
+def strip_tables(src, name):
+    data = open(src, "rb").read()
+    out, at = bytearray(data[:2]), 2
+    while data[at + 1] != 0xda:
+        length = data[at + 2] << 8 | data[at + 3]
+        if data[at + 1] != 0xc4:
+            out += data[at:at + 2 + length]
+        at += 2 + length
+    out += data[at:]
+    path = os.path.join(here, name + ".jpg")
+    open(path, "wb").write(out)
+    open(path + ".rgba", "wb").write(open(src + ".rgba", "rb").read())
+strip_tables(os.path.join(here, "photo_420.jpg"), "photo_mjpeg")
+# a webcam's 1280x720 Motion JPEG picture (4:2:2, no tables) for
+# tests/fake_camera.c
+def camera_picture():
+    import io
+    im = Image.new("RGB", (1280, 720))
+    d = ImageDraw.Draw(im)
+    for x in range(0, 1280, 8):
+        d.rectangle([x, 0, x + 7, 719], fill=(x * 255 // 1280, 96, 255 - x * 255 // 1280))
+    d.ellipse([480, 200, 800, 520], fill=(250, 220, 40))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=50, subsampling=1)
+    data = b.getvalue()
+    out, at = bytearray(data[:2]), 2
+    while data[at + 1] != 0xda:
+        length = data[at + 2] << 8 | data[at + 3]
+        if data[at + 1] != 0xc4:
+            out += data[at:at + 2 + length]
+        at += 2 + length
+    out += data[at:]
+    open(os.path.join(here, "camera_720p.mjpg"), "wb").write(out)
 if shutil.which("jpegtran"):
     # restart markers (libjpeg-turbo's jpegtran)
     for name, args in [("restarts", ["-restart", "1"]), ("restarts_progressive", ["-restart", "2B", "-progressive"])]:
@@ -292,3 +327,4 @@ for name, kw in [("anim_lossless", {"lossless": True}), ("anim_lossy", {"quality
     frames = [f.convert("RGBA").tobytes() for f in ImageSequence.Iterator(Image.open(path))]
     open(path + ".rgba", "wb").write(b"".join(frames))
 print("written to", here)
+camera_picture()
