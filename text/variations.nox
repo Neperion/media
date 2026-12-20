@@ -1,0 +1,602 @@
+// Variable fonts: one file holding a whole family (thin to black, narrow
+// to wide), its glyphs moving along axes. Read: the axes and named
+// instances (fvar), the axes' own curves (avar, version 1), the item
+// variation stores HVAR, MVAR, GDEF and CFF2 keep their deltas in, the
+// index maps in front of them, and the glyph variations of TrueType
+// outlines (gvar: shared and private point numbers, packed deltas, the
+// deltas of untouched points inferred along their contour).
+//
+// A position in the font is kept normalized, as OpenType has it: each
+// axis from -1 (its minimum) through 0 (its default) to +1 (its maximum),
+// in 2.14 fixed point. HarfBuzz is the measure for every rounding.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    MAX_AXES,
+    Axis,
+    Variation,
+    axis_at,
+    instance_at,
+    normalize,
+    region_scalar,
+    store_delta,
+    map_index,
+    feature_substitution,
+    vary_points,
+    NO_VARIATION,
+}
+
+// Axes past this many stay at their defaults.
+MAX_AXES := 16;
+
+// An axis of a variable font, in its own units ('wght': 100 to 900).
+Axis := struct {
+    tag: u32,
+    min: f32,
+    default: f32,
+    max: f32,
+    hidden: bool = false,       // meant for the font's own use, not for menus
+    name_id: u32 = 0,           // its name in the font's name table
+};
+
+// A value to give an axis: `.{ .axis = "wght"&, .value = 700.0 }`.
+Variation := struct {
+    axis: *str,
+    value: f32,
+};
+
+NO_VARIATION: u32 = 0xffffffff;
+
+u16_at := proc(b: *[]u8, at: usize) -> u32 {
+    if at >= b.len or b.len - at < 2 { return 0 }
+    return u32.from(b[at]*) << 8 | u32.from(b[at + 1]*);
+};
+
+i16_at := proc(b: *[]u8, at: usize) -> i32 {
+    v := u16_at(b, at);
+    return i32.from(v) - 65536 if v >= 32768 else i32.from(v);
+};
+
+u32_at := proc(b: *[]u8, at: usize) -> u32 {
+    return u16_at(b, at) << 16 | u16_at(b, at + 2);
+};
+
+fixed_at := proc(b: *[]u8, at: usize) -> f32 {
+    return f32.from(f64.from(i32.bitcast(u32_at(b, at))) / 65536.0);
+};
+
+f2dot14_at := proc(b: *[]u8, at: usize) -> f32 {
+    return f32.from(i16_at(b, at)) / 16384.0;
+};
+
+roundf := proc(v: f32) -> f32 {
+    return std.math.round(v);
+};
+
+// ------------------------------------------------------------ fvar, avar
+
+// Axis `i` of the fvar table at `fvar`.
+axis_at := proc(b: *[]u8, fvar: usize, i: usize) -> ?Axis {
+    count := usize.from(u16_at(b, fvar + 8));
+    size := usize.from(u16_at(b, fvar + 10));
+    if i >= count or size < 20 { return null }
+    at := fvar + usize.from(u16_at(b, fvar + 4)) + i * size;
+    if at + 20 > b.len { return null }
+    lo := fixed_at(b, at + 4);
+    def := fixed_at(b, at + 8);
+    hi := fixed_at(b, at + 12);
+    return Axis{
+        .tag = u32_at(b, at),
+        .min = lo if lo < def else def,
+        .default = def,
+        .max = hi if hi > def else def,
+        .hidden = u16_at(b, at + 16) & 1 != 0,
+        .name_id = u16_at(b, at + 18),
+    };
+};
+
+// Named instance `i` ("Bold", "Light Condensed"): its name's id, and its
+// value on each axis put in `out`.
+instance_at := proc(b: *[]u8, fvar: usize, i: usize, out: *mut [MAX_AXES]f32) -> ?u32 {
+    axes := usize.from(u16_at(b, fvar + 8));
+    count := usize.from(u16_at(b, fvar + 12));
+    size := usize.from(u16_at(b, fvar + 14));
+    if i >= count or size < 4 + axes * 4 { return null }
+    at := fvar + usize.from(u16_at(b, fvar + 4)) + axes * usize.from(u16_at(b, fvar + 10)) + i * size;
+    if at + size > b.len { return null }
+    for k: in 0..axes {
+        if k < MAX_AXES { out*[k] = fixed_at(b, at + 4 + k * 4) }
+    }
+    return u16_at(b, at);
+};
+
+// An axis value, normalized (2.14), through the font's avar curve.
+normalize := proc(b: *[]u8, fvar: usize, avar: usize, i: usize, value: f32) -> i32 {
+    axis := axis_at(b, fvar, i)? orelse return 0;
+    v := value;
+    if v < axis.min { v = axis.min }
+    if v > axis.max { v = axis.max }
+    n: f32 = 0.0;
+    if v < axis.default {
+        n = (v - axis.default) / (axis.default - axis.min);
+    } else if v > axis.default {
+        n = (v - axis.default) / (axis.max - axis.default);
+    }
+    // as HarfBuzz does it: 16.16 first, avar's curve, then 2.14
+    fine := i32.from(roundf(n * 65536.0));
+    if avar != 0 and u16_at(b, avar) == 1 and i < usize.from(u16_at(b, avar + 6)) {
+        at := avar + 8;
+        for _ in 0..i { at += 2 + usize.from(u16_at(b, at)) * 4 }
+        fine = i32.from(roundf(avar_map(b, at, f32.from(fine) / 65536.0) * 65536.0));
+    }
+    return (fine + 2) >> 2;
+};
+
+// An axis's segment map (avar) applied to a normalized value, as HarfBuzz
+// has it (forgiving maps that don't hold -1, 0 and +1).
+avar_map := proc(b: *[]u8, at: usize, value: f32) -> f32 {
+    len := usize.from(u16_at(b, at));
+    if at + 2 + len * 4 > b.len { return value }
+    from := proc(k: usize) -> f32 { return f2dot14_at(b, at + 2 + k * 4) };
+    to := proc(k: usize) -> f32 { return f2dot14_at(b, at + 4 + k * 4) };
+    if len == 0 { return value }
+    if len == 1 { return value - from(0) + to(0) }
+    start: usize = 0;
+    end := len;
+    if from(0) == -1.0 and to(0) == -1.0 and from(1) == -1.0 { start += 1 }
+    if from(end - 1) == 1.0 and to(end - 1) == 1.0 and from(end - 2) == 1.0 { end -= 1 }
+    i := start;
+    while i < end and value != from(i) { i += 1 }
+    if i < end {
+        j := i;
+        while j + 1 < end and value == from(j + 1) { j += 1 }
+        if i == j { return to(i) }
+        if i + 2 == j { return to(i + 1) }
+        if value < 0.0 { return to(j) }
+        if value > 0.0 { return to(i) }
+        return to(i) if absf(to(i)) < absf(to(j)) else to(j);
+    }
+    i = start;
+    while i < end and value >= from(i) { i += 1 }
+    if i == start { return value - from(start) + to(start) }
+    if i == end { return value - from(end - 1) + to(end - 1) }
+    return to(i - 1) + (to(i) - to(i - 1)) * (value - from(i - 1)) / (from(i) - from(i - 1));
+};
+
+absf := proc(v: f32) -> f32 {
+    return -v if v < 0.0 else v;
+};
+
+// ------------------------------------------------------------ item variation stores
+
+// How much one region of a store's region list counts at `coords`.
+region_scalar := proc(b: *[]u8, regions: usize, region: usize, coords: *[]i32) -> f32 {
+    axes := usize.from(u16_at(b, regions));
+    at := regions + 4 + region * axes * 6;
+    scalar: f32 = 1.0;
+    for i: in 0..axes {
+        r := at + i * 6;
+        start := i16_at(b, r);
+        peak := i16_at(b, r + 2);
+        end := i16_at(b, r + 4);
+        c: i32 = coords[i]* if i < coords.len else 0;
+        if peak == 0 or c == peak { continue }
+        if c == 0 { return 0.0 }
+        if start > peak or peak > end { continue }
+        if start < 0 and end > 0 { continue }
+        if c <= start or end <= c { return 0.0 }
+        if c < peak {
+            scalar *= f32.from(c - start) / f32.from(peak - start);
+        } else {
+            scalar *= f32.from(end - c) / f32.from(end - peak);
+        }
+    }
+    return scalar;
+};
+
+// The delta of item (outer << 16 | inner) of the item variation store at
+// `store`, at `coords`.
+store_delta := proc(b: *[]u8, store: usize, index: u32, coords: *[]i32) -> f32 {
+    if store == 0 or index == NO_VARIATION { return 0.0 }
+    outer := usize.from(index >> 16);
+    inner := usize.from(index & 0xffff);
+    if u16_at(b, store) != 1 or outer >= usize.from(u16_at(b, store + 6)) { return 0.0 }
+    regions := store + usize.from(u32_at(b, store + 2));
+    region_count := usize.from(u16_at(b, regions + 2));
+    data := store + usize.from(u32_at(b, store + 8 + outer * 4));
+    items := usize.from(u16_at(b, data));
+    if inner >= items { return 0.0 }
+    word_field := u16_at(b, data + 2);
+    long := word_field & 0x8000 != 0;
+    words := usize.from(word_field & 0x7fff);
+    count := usize.from(u16_at(b, data + 4));
+    if words > count { return 0.0 }
+    indexes := data + 6;
+    wide: usize = 4 if long else 2;
+    narrow: usize = 2 if long else 1;
+    row := words * wide + (count - words) * narrow;
+    at := indexes + count * 2 + inner * row;
+    if at + row > b.len { return 0.0 }
+    total: f32 = 0.0;
+    for k: in 0..count {
+        region := usize.from(u16_at(b, indexes + k * 2));
+        if region >= region_count { continue }
+        d: i32 = 0;
+        if k < words {
+            p := at + k * wide;
+            d = i32.bitcast(u32_at(b, p)) if long else i16_at(b, p);
+        } else {
+            p := at + words * wide + (k - words) * narrow;
+            if long {
+                d = i16_at(b, p);
+            } else {
+                v := i32.from(b[p]*);
+                d = v - 256 if v >= 128 else v;
+            }
+        }
+        if d == 0 { continue }
+        scalar := region_scalar(b, regions, region, coords);
+        if scalar != 0.0 { total += scalar * f32.from(d) }
+    }
+    return total;
+};
+
+// What a delta-set index map (at `map`; 0: none, the index is the item)
+// says item `i` is: outer << 16 | inner.
+map_index := proc(b: *[]u8, map: usize, i: u32) -> u32 {
+    if map == 0 { return i }
+    format := u32.from(b[map]*) if map < b.len else 0;
+    entry := u32.from(b[map + 1]*) if map + 1 < b.len else 0;
+    count := u16_at(b, map + 2) if format == 0 else u32_at(b, map + 2);
+    data := map + (4 if format == 0 else 6);
+    if count == 0 { return i }
+    k := i if i < count else count - 1;
+    width := usize.from(((entry >> 4) & 3) + 1);
+    inner_bits := (entry & 15) + 1;
+    at := data + usize.from(k) * width;
+    if at + width > b.len { return NO_VARIATION }
+    v: u32 = 0;
+    for j: in 0..width { v = v << 8 | u32.from(b[at + j]*) }
+    return (v >> inner_bits) << 16 | (v & (0xffffffff >> (32 - inner_bits)));
+};
+
+// ------------------------------------------------------------ feature variations
+
+// The feature table that stands in for feature `index` at `coords`
+// (GSUB's and GPOS's FeatureVariations; `table` is the GSUB or GPOS
+// table), or 0 when none does.
+feature_substitution := proc(b: *[]u8, table: usize, index: u32, coords: *[]i32) -> usize {
+    if u16_at(b, table + 2) < 1 or u16_at(b, table) != 1 { return 0 }
+    off := usize.from(u32_at(b, table + 10));
+    if off == 0 { return 0 }
+    fv := table + off;
+    count := usize.from(u32_at(b, fv + 4));
+    for r: in 0..count {
+        rec := fv + 8 + r * 8;
+        if rec + 8 > b.len { return 0 }
+        set_off := usize.from(u32_at(b, rec));
+        if set_off != 0 and !conditions_hold(b, fv + set_off, coords) { continue }
+        // the first record whose conditions hold is the one
+        subst := fv + usize.from(u32_at(b, rec + 4));
+        if u32_at(b, rec + 4) == 0 { return 0 }
+        n := usize.from(u16_at(b, subst + 4));
+        for k: in 0..n {
+            s := subst + 6 + k * 6;
+            if u16_at(b, s) == index { return subst + usize.from(u32_at(b, s + 2)) }
+        }
+        return 0;
+    }
+    return 0;
+};
+
+conditions_hold := proc(b: *[]u8, set: usize, coords: *[]i32) -> bool {
+    n := usize.from(u16_at(b, set));
+    for k: in 0..n {
+        c := set + usize.from(u32_at(b, set + 2 + k * 4));
+        if u16_at(b, c) != 1 { return false }
+        axis := usize.from(u16_at(b, c + 2));
+        v: i32 = coords[axis]* if axis < coords.len else 0;
+        if v < i16_at(b, c + 4) or v > i16_at(b, c + 6) { return false }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ gvar
+
+// The glyph variations of glyph `glyph` (gvar at `gvar`) applied to its
+// points: xs and ys hold them (the outline's points, then its four
+// phantom points: where it starts and ends, across and up), from point
+// number `first` on (past 0: only those are wanted, its phantom points).
+// Bit 2 of `flags` marks the last point of each contour (deltas of points
+// a variation leaves out are inferred along their contour; a composite's
+// points, its components' offsets, are no contour). `scratch` holds 5
+// floats a point.
+vary_points := proc(b: *[]u8, gvar: usize, glyph: u32, coords: *[]i32, first: usize, xs: *mut []f32, ys: *mut []f32, flags: *[]u8, scratch: *mut []f32) {
+    if gvar == 0 or glyph >= u16_at(b, gvar + 12) { return }
+    axes := usize.from(u16_at(b, gvar + 4));
+    shared_count := usize.from(u16_at(b, gvar + 6));
+    shared := gvar + usize.from(u32_at(b, gvar + 8));
+    long := u16_at(b, gvar + 14) & 1 != 0;
+    array := gvar + usize.from(u32_at(b, gvar + 16));
+    g := usize.from(glyph);
+    start: usize = 0;
+    end: usize = 0;
+    if long {
+        start = usize.from(u32_at(b, gvar + 20 + g * 4));
+        end = usize.from(u32_at(b, gvar + 24 + g * 4));
+    } else {
+        start = usize.from(u16_at(b, gvar + 20 + g * 2)) * 2;
+        end = usize.from(u16_at(b, gvar + 22 + g * 2)) * 2;
+    }
+    if end <= start or array + end > b.len { return }
+    d := array + start;
+    limit := array + end;
+    if d + 4 > limit { return }
+    tuples := u16_at(b, d);
+    count := usize.from(tuples & 0x0fff);
+    if count == 0 { return }
+    n := xs.len;
+    if ys.len != n or flags.len != n or scratch.len < n * 5 { return }
+    total := first + n;
+    ox := scratch[0..n];          // the points before any variation
+    oy := scratch[n..n * 2];
+    dx := scratch[n * 2..n * 3];
+    dy := scratch[n * 3..n * 4];
+    touched := scratch[n * 4..n * 5];
+    for i: in 0..n {
+        ox[i]* = xs[i]*;
+        oy[i]* = ys[i]*;
+    }
+    data := d + usize.from(u16_at(b, d + 2));
+    shared_points: ?Points = null;
+    if tuples & 0x8000 != 0 {
+        sp := read_points(b, data, limit)? orelse return;
+        data = sp.end;
+        shared_points = sp;
+    }
+    header := d + 4;
+    for _ in 0..count {
+        if header + 4 > limit { return }
+        size := usize.from(u16_at(b, header));
+        index := u16_at(b, header + 2);
+        peak := header + 4;
+        header = peak;
+        if index & 0x8000 != 0 { header += axes * 2 } else { peak = 0 }
+        middle := index & 0x4000 != 0;
+        starts := header;
+        if middle { header += axes * 4 }
+        here := data;
+        data += size;
+        if data > limit { return }
+        if peak == 0 {
+            k := usize.from(index & 0x0fff);
+            if k >= shared_count { continue }
+            peak = shared + k * axes * 2;
+        }
+        scalar := tuple_scalar(b, peak, starts if middle else 0, axes, coords);
+        if scalar == 0.0 { continue }
+        points := shared_points;
+        if index & 0x2000 != 0 {
+            points = read_points(b, here, data);
+            if points == null { continue }
+        }
+        p := here;
+        all := true;
+        listed: usize = total;
+        if points? => pts: {
+            if index & 0x2000 != 0 { p = pts.end }
+            if pts.count != 0 {
+                all = false;
+                listed = pts.count;
+            }
+        }
+        // the deltas: x then y, `listed` of each
+        for i: in 0..n {
+            dx[i]* = 0.0;
+            dy[i]* = 0.0;
+            touched[i]* = 0.0;
+        }
+        if all {
+            p = read_deltas(b, p, data, listed, first, dx, null, scalar)? orelse continue;
+            _ = read_deltas(b, p, data, listed, first, dy, null, scalar)? orelse continue;
+        } else {
+            pts := points? orelse continue;
+            p = read_deltas(b, p, data, listed, first, dx, pts, scalar)? orelse continue;
+            _ = read_deltas(b, p, data, listed, first, dy, pts, scalar)? orelse continue;
+            if first == 0 {
+                for_points(b, pts, n, touched);
+                infer(ox, oy, dx, dy, touched, flags);
+            }
+        }
+        for i: in 0..n {
+            xs[i]* += dx[i]*;
+            ys[i]* += dy[i]*;
+        }
+    }
+};
+
+// How much one tuple variation counts at `coords` (HarfBuzz's rules).
+tuple_scalar := proc(b: *[]u8, peaks: usize, starts: usize, axes: usize, coords: *[]i32) -> f32 {
+    scalar: f32 = 1.0;
+    for i: in 0..axes {
+        peak := i16_at(b, peaks + i * 2);
+        if peak == 0 { continue }
+        v: i32 = coords[i]* if i < coords.len else 0;
+        if v == 0 { return 0.0 }
+        if v == peak { continue }
+        if starts != 0 {
+            start := i16_at(b, starts + i * 2);
+            end := i16_at(b, starts + axes * 2 + i * 2);
+            if start > peak or peak > end or (start < 0 and end > 0) { continue }
+            if v < start or v > end { return 0.0 }
+            if v < peak {
+                if peak != start { scalar *= f32.from(v - start) / f32.from(peak - start) }
+            } else {
+                if peak != end { scalar *= f32.from(end - v) / f32.from(end - peak) }
+            }
+        } else {
+            lo: i32 = peak if peak < 0 else 0;
+            hi: i32 = peak if peak > 0 else 0;
+            if v < lo or v > hi { return 0.0 }
+            scalar *= f32.from(v) / f32.from(peak);
+        }
+    }
+    return scalar;
+};
+
+// Packed point numbers: where they start, how many (0: every point), and
+// where they end.
+Points := struct { at: usize, count: usize, end: usize };
+
+read_points := proc(b: *[]u8, at: usize, limit: usize) -> ?Points {
+    p := at;
+    if p >= limit { return null }
+    count := usize.from(b[p]*);
+    p += 1;
+    if count & 0x80 != 0 {
+        if p >= limit { return null }
+        count = (count & 0x7f) << 8 | usize.from(b[p]*);
+        p += 1;
+    }
+    first := p;
+    i: usize = 0;
+    while i < count {
+        if p >= limit { return null }
+        control := usize.from(b[p]*);
+        p += 1;
+        run := (control & 0x7f) + 1;
+        if i + run > count { return null }
+        p += run * (2 if control & 0x80 != 0 else 1);
+        if p > limit { return null }
+        i += run;
+    }
+    return Points{ .at = first, .count = count, .end = p };
+};
+
+// The point number of each packed point, one after another.
+PointReader := struct { b: *[]u8, p: usize, run: usize = 0, words: bool = false, n: usize = 0 };
+
+PointReader.next := proc(this: *mut Self) -> usize {
+    if this*.run == 0 {
+        control := usize.from(this*.b[this*.p]*);
+        this*.p += 1;
+        this*.run = (control & 0x7f) + 1;
+        this*.words = control & 0x80 != 0;
+    }
+    this*.run -= 1;
+    if this*.words {
+        this*.n += usize.from(u16_at(this*.b, this*.p));
+        this*.p += 2;
+    } else {
+        this*.n += usize.from(this*.b[this*.p]*);
+        this*.p += 1;
+    }
+    return this*.n;
+};
+
+// Marks the points a tuple lists.
+for_points := proc(b: *[]u8, pts: Points, n: usize, touched: *mut []f32) {
+    r := PointReader{ .b = b, .p = pts.at };
+    for _ in 0..pts.count {
+        k := r mut&.next();
+        if k < n { touched[k]* = 1.0 }
+    }
+};
+
+// Packed deltas, `count` of them, times `scalar`, added to `out` (at the
+// listed points, or one a point; out[0] is point `first`). Where they
+// end; null when damaged.
+read_deltas := proc(b: *[]u8, at: usize, limit: usize, count: usize, first: usize, out: *mut []f32, pts: ?Points, scalar: f32) -> ?usize {
+    p := at;
+    i: usize = 0;
+    reader: PointReader = undefined;
+    if pts? => ps: { reader = PointReader{ .b = b, .p = ps.at } }
+    listed := pts != null;
+    while i < count {
+        if p >= limit { return null }
+        control := u32.from(b[p]*);
+        p += 1;
+        run := usize.from(control & 0x3f) + 1;
+        if i + run > count { return null }
+        kind := control & 0xc0;
+        size: usize = 0 if kind == 0x80 else 4 if kind == 0xc0 else 2 if kind == 0x40 else 1;
+        if p + run * size > limit { return null }
+        for _ in 0..run {
+            v: i32 = 0;
+            if size == 1 {
+                w := i32.from(b[p]*);
+                v = w - 256 if w >= 128 else w;
+            } else if size == 2 {
+                v = i16_at(b, p);
+            } else if size == 4 {
+                v = i32.bitcast(u32_at(b, p));
+            }
+            p += size;
+            k := i;
+            if listed { k = reader mut&.next() }
+            if k >= first and k - first < out.len { out[k - first]* += f32.from(v) * scalar }
+            i += 1;
+        }
+    }
+    return p;
+};
+
+// The deltas of the points a tuple leaves out, from their neighbours on
+// the contour (interpolated between them, or the nearer one's).
+infer := proc(ox: *[]f32, oy: *[]f32, dx: *mut []f32, dy: *mut []f32, touched: *[]f32, flags: *[]u8) {
+    n := ox.len;
+    start: usize = 0;
+    while start < n {
+        end := start;
+        while end < n and flags[end]* & 2 == 0 { end += 1 }
+        if end == n { break }
+        // the contour is points start..end
+        first_touched: ?usize = null;
+        for k: in start..end + 1 {
+            if touched[k]* != 0.0 {
+                first_touched = k;
+                break;
+            }
+        }
+        if first_touched? => f: {
+            // walk the gaps between touched points, round the contour
+            prev := f;
+            k := f;
+            steps := end - start + 1;
+            for _ in 0..steps {
+                k = start if k >= end else k + 1;
+                if touched[k]* != 0.0 {
+                    fill(ox, oy, dx, dy, prev, k, start, end);
+                    prev = k;
+                }
+            }
+        }
+        start = end + 1;
+    }
+};
+
+// Infers the points strictly between touched points `prev` and `next`.
+fill := proc(ox: *[]f32, oy: *[]f32, dx: *mut []f32, dy: *mut []f32, prev: usize, next: usize, start: usize, end: usize) {
+    i := start if prev >= end else prev + 1;
+    while i != next {
+        dx[i]* = infer_one(ox, dx, i, prev, next);
+        dy[i]* = infer_one(oy, dy, i, prev, next);
+        i = start if i >= end else i + 1;
+    }
+};
+
+infer_one := proc(v: *[]f32, d: *[]f32, target: usize, prev: usize, next: usize) -> f32 {
+    t := v[target]*;
+    pv := v[prev]*;
+    nv := v[next]*;
+    pd := d[prev]*;
+    nd := d[next]*;
+    if pv == nv { return pd if pd == nd else 0.0 }
+    lo := pv if pv < nv else nv;
+    hi := pv if pv > nv else nv;
+    if t <= lo { return pd if pv < nv else nd }
+    if t >= hi { return pd if pv > nv else nd }
+    r := (t - pv) / (nv - pv);
+    return pd + r * (nd - pd);
+};

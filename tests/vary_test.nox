@@ -1,0 +1,274 @@
+// media.text's variable fonts against HarfBuzz (tests/make_var_refs.py
+// wrote tests/vary/):
+//
+//     nox run tests/vary_test.nox          (from the repository's root)
+//
+// At each position on the axes that tests/vary/NAME.ref lists, the font
+// in tests/vary/ must have HarfBuzz's normalized coordinates (avar's
+// curves included), line spacing (MVAR), and for every glyph its advance
+// (HVAR, or the moved outline's phantom points without it), its outline's
+// area and box, and for the first glyphs its points, moved by gvar (and
+// composites' components with them) or blended (CFF2); shaped text must
+// give HarfBuzz's glyphs and positions exactly (kerning moved by GDEF's
+// deltas, glyphs swapped by feature variations).
+std := import("std.nox");
+using std.prelude;
+text := import("../text.nox");
+
+static failed: u32 = 0;
+static checks: u32 = 0;
+
+check := proc(ok: bool, what: Format) {
+    checks += 1;
+    if !ok {
+        failed += 1;
+        if failed <= 40 { println(f"FAIL {what}") }
+    }
+};
+
+// The lines shaped (as tests/make_var_refs.py has them).
+TEXT := ["AVATAR WAVY Typo"&, "fiancé Ångström ŽŮŽO"&, "To Yo r. f, Wa 0123$"&, "Vä ÅÅ ǺǼ ffi $5 ɑa"&];
+
+next_line := proc(bytes: *[]u8, at: *mut usize) -> ?*[]u8 {
+    if at* >= bytes.len { return null }
+    start := at*;
+    while at* < bytes.len and bytes[at*]* != '\n' { at* += 1 }
+    line := bytes[start..at*];
+    at* += 1;
+    return line;
+};
+
+// The words of a line, split at spaces (up to 4096).
+words := proc(line: *[]u8, out: *mut List(*[]u8), a: Allocator) {
+    out.clear();
+    i: usize = 0;
+    while i < line.len {
+        while i < line.len and line[i]* == ' ' { i += 1 }
+        start := i;
+        while i < line.len and line[i]* != ' ' { i += 1 }
+        if i > start { _ = out.append(a, line[start..i]) }
+    }
+};
+
+number := proc(w: *[]u8) -> f64 {
+    return f64.parse(w).ok orelse panic("a number in a .ref file doesn't read");
+};
+
+near := proc(x: f64, y: f64, within: f64) -> bool {
+    d := x - y;
+    return d <= within and -d <= within;
+};
+
+// An outline's signed area (each contour closed), exact for its curves.
+area_of := proc(o: *text.Outline) -> f64 {
+    total: f64 = 0.0;
+    sx: f64 = 0.0;
+    sy: f64 = 0.0;
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    for c: in o*.cmds {
+        switch c* {
+            .move => p: do {
+                total += (x * sy - sx * y) / 2.0;
+                sx = f64.from(p[0]);
+                sy = f64.from(p[1]);
+                x = sx;
+                y = sy;
+            }
+            .line => p: do {
+                px := f64.from(p[0]);
+                py := f64.from(p[1]);
+                total += (x * py - px * y) / 2.0;
+                x = px;
+                y = py;
+            }
+            .quad => q: do {
+                x1 := f64.from(q[0]);
+                y1 := f64.from(q[1]);
+                x2 := f64.from(q[2]);
+                y2 := f64.from(q[3]);
+                total += (2.0 * (x * y1 - x1 * y) + 2.0 * (x1 * y2 - x2 * y1) + (x * y2 - x2 * y)) / 6.0;
+                x = x2;
+                y = y2;
+            }
+            .cubic => q: do {
+                x1 := f64.from(q[0]);
+                y1 := f64.from(q[1]);
+                x2 := f64.from(q[2]);
+                y2 := f64.from(q[3]);
+                x3 := f64.from(q[4]);
+                y3 := f64.from(q[5]);
+                total += (x * (6.0 * y1 + 3.0 * y2 + y3) + 3.0 * x1 * (-2.0 * y + y2 + y3) + 3.0 * x2 * (-y - y1 + 2.0 * y3) - x3 * (y + 3.0 * y1 + 6.0 * y2)) / 20.0;
+                x = x3;
+                y = y3;
+            }
+        }
+    }
+    total += (x * sy - sx * y) / 2.0;
+    return total;
+};
+
+// Every point an outline draws through or by.
+points_of := proc(o: *text.Outline, out: *mut List([2]f64), a: Allocator) {
+    out.clear();
+    for c: in o*.cmds {
+        switch c* {
+            .move => p: do { _ = out.append(a, [f64.from(p[0]), f64.from(p[1])]) }
+            .line => p: do { _ = out.append(a, [f64.from(p[0]), f64.from(p[1])]) }
+            .quad => q: do {
+                _ = out.append(a, [f64.from(q[0]), f64.from(q[1])]);
+                _ = out.append(a, [f64.from(q[2]), f64.from(q[3])]);
+            }
+            .cubic => q: do {
+                _ = out.append(a, [f64.from(q[0]), f64.from(q[1])]);
+                _ = out.append(a, [f64.from(q[2]), f64.from(q[3])]);
+                _ = out.append(a, [f64.from(q[4]), f64.from(q[5])]);
+            }
+        }
+    }
+};
+
+// Whether every point of `xs` has one of `ys` within `within`.
+covered := proc(xs: *[][2]f64, ys: *[][2]f64, within: f64) -> bool {
+    for p: in xs {
+        found := false;
+        for q: in ys {
+            if near(p*[0], q*[0], within) and near(p*[1], q*[1], within) {
+                found = true;
+                break;
+            }
+        }
+        if !found { return false }
+    }
+    return true;
+};
+
+vary_set := proc(a: Allocator, s: std.Stream, name: *str, ext: *str) -> Result(Error) {
+    font_path := try f"tests/vary/{name*}.{ext*}".allocate(a);
+    defer a.free(font_path);
+    refs_path := try f"tests/vary/{name*}.ref".allocate(a);
+    defer a.free(refs_path);
+    bytes := try std.fs.read_file(s, a, font_path);
+    defer a.free(bytes);
+    font := text.Font.parse(bytes).ok orelse panic("a test font doesn't read");
+    refs := try std.fs.read_file(s, a, refs_path);
+    defer a.free(refs);
+    w: List(*[]u8) = .{ };
+    defer w mut&.drop(a);
+    mine: List([2]f64) = .{ };
+    defer mine mut&.drop(a);
+    theirs: List([2]f64) = .{ };
+    defer theirs mut&.drop(a);
+    glyphs: List(text.Shaped) = .{ };
+    defer glyphs mut&.drop(a);
+    got: String = .{ };
+    defer got mut&.drop(a);
+    place: *[]u8 = ""&;
+    line_no: usize = 0;
+    r: usize = 0;
+    while next_line(refs, r mut&)? => line: {
+        if line.len == 0 { continue }
+        words(line, w mut&, a);
+        kind := line[0]*;
+        if kind == '@' {
+            place = line;
+            line_no = 0;
+            values: [text.MAX_AXES]text.Variation = undefined;
+            n: usize = 0;
+            for word: in w.elems[1..] {
+                eq: usize = 0;
+                while eq < word*.len and word*[eq]* != '=' { eq += 1 }
+                values[n] = .{ .axis = (*str).from_unchecked(word*[0..eq]), .value = f32.from(number(word*[eq + 1..])) };
+                n += 1;
+            }
+            font mut&.set_variations(values&[0..n]);
+        } else if kind == '=' {
+            for word: in w.elems[1..], i: usize in 0.. {
+                want := i32.from(number(word*));
+                check(font.coords[i] == want, f"{name*} {place#s}: axis {i} normalized {font.coords[i]}, HarfBuzz {want}");
+            }
+        } else if kind == '^' {
+            check(f64.from(font.ascent) == number(w.elems[1]*) and f64.from(-font.descent) == number(w.elems[2]*) and f64.from(font.line_gap) == number(w.elems[3]*),
+                f"{name*} {place#s}: line spacing {font.ascent} {font.descent} {font.line_gap}, HarfBuzz {line#s}");
+        } else if kind == 'g' {
+            g := u32.from(number(w.elems[1]*));
+            advance := font&.advance(g);
+            check(f64.from(advance) == number(w.elems[2]*), f"{name*} {place#s}: glyph {g}'s advance {advance}, HarfBuzz {w.elems[2]*#s}");
+            drawn := font&.outline(a, g);
+            if drawn.err => _ {
+                check(false, f"{name*} {place#s}: glyph {g} doesn't draw");
+                continue;
+            }
+            o := drawn.ok;
+            defer o mut&.drop(a);
+            area := area_of(o&);
+            want_area := number(w.elems[3]*);
+            check(near(area, want_area, 0.05 + 0.000001 * (want_area if want_area > 0.0 else -want_area)),
+                f"{name*} {place#s}: glyph {g}'s area {area}, HarfBuzz {want_area}");
+            if o.cmds.len > 0 {
+                box_ok := near(f64.from(o.x_min), number(w.elems[4]*), 0.01) and near(f64.from(o.y_min), number(w.elems[5]*), 0.01)
+                    and near(f64.from(o.x_max), number(w.elems[6]*), 0.01) and near(f64.from(o.y_max), number(w.elems[7]*), 0.01);
+                check(box_ok, f"{name*} {place#s}: glyph {g}'s box {o.x_min} {o.y_min} {o.x_max} {o.y_max}, HarfBuzz {w.elems[4]*#s} {w.elems[5]*#s} {w.elems[6]*#s} {w.elems[7]*#s}");
+            }
+            if w.elems.len > 8 {
+                points_of(o&, mine mut&, a);
+                theirs mut&.clear();
+                k: usize = 8;
+                while k + 1 < w.elems.len {
+                    _ = theirs mut&.append(a, [number(w.elems[k]*), number(w.elems[k + 1]*)]);
+                    k += 2;
+                }
+                check(covered(mine.elems, theirs.elems, 0.01) and covered(theirs.elems, mine.elems, 0.01), f"{name*} {place#s}: glyph {g}'s points");
+            }
+        } else if kind == '|' {
+            if line_no >= TEXT.len { continue }
+            t := TEXT[line_no];
+            line_no += 1;
+            glyphs mut&.clear();
+            if text.shape(a, font&, t, .{ }, glyphs mut&) == .err { panic("shaping failed") }
+            got mut&.clear();
+            try got mut&.append(a, "|"&);
+            for sg: in glyphs.elems {
+                try got mut&.print(a, f" {sg*.glyph}@{sg*.cluster}+{i32.from(sg*.advance)}");
+                if sg*.x != 0.0 or sg*.y != 0.0 { try got mut&.print(a, f"<{i32.from(sg*.x)},{i32.from(sg*.y)}>") }
+            }
+            check(got.text.bytes_unchecked().eq(line), f"{name*} {place#s}: {t}\n  got  {got.text}\n  want {line#s}");
+        }
+    }
+    return .ok;
+};
+
+main := proc() -> Result(Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    try vary_set(a, s, "inter"&, "ttf"&);
+    try vary_set(a, s, "inter-phantom"&, "ttf"&);
+    try vary_set(a, s, "noto"&, "ttf"&);
+    try vary_set(a, s, "noto-rvrn"&, "ttf"&);
+    try vary_set(a, s, "source"&, "otf"&);
+
+    // the axes and named instances
+    bytes := try std.fs.read_file(s, a, "tests/vary/inter.ttf"&);
+    defer a.free(bytes);
+    font := text.Font.parse(bytes).ok orelse panic("a test font doesn't read");
+    check(font&.axis_count() == 2, "Inter's axes");
+    if font&.axis(1)? => wght: {
+        check(wght.tag == 0x77676874 and wght.min == 100.0 and wght.default == 400.0 and wght.max == 900.0, f"Inter's weight axis {wght.min} {wght.default} {wght.max}");
+    } else {
+        check(false, "Inter's weight axis");
+    }
+    check(font&.instance_count() == 9, f"Inter's named instances: {font&.instance_count()}");
+    font mut&.set_variations([text.Variation{ .axis = "wght"&, .value = 2000.0 }]&);
+    check(font&.axis_value(1) == 2000.0 and font.coords[1] == 16384, "a value past the axis's end goes to its end");
+    _ = font mut&.use_instance(8);
+    check(font&.axis_value(1) == 900.0 or font&.axis_value(1) == 100.0, f"a named instance's weight: {font&.axis_value(1)}");
+    font mut&.set_variations(std.mem.empty(text.Variation));
+    check(!font.varied and font.coords[1] == 0, "back to the defaults");
+
+    if failed > 0 {
+        println(f"{failed} of {checks} checks failed");
+        return .{ .os = .input_output };
+    }
+    println(f"all {checks} checks passed");
+    return .ok;
+};

@@ -3,11 +3,14 @@
 // subroutines. Read: the INDEXes, the top and private DICTs (and the font
 // DICTs of CID-keyed fonts), every drawing operator, subroutines, flex.
 // Hints are skipped (glyphs are drawn without hinting); the old arithmetic
-// operators and `seac` accents are not read. CFF2 (variable fonts) isn't
-// either.
+// operators and `seac` accents are not read. CFF2 (variable fonts) is:
+// its longer INDEXes, its DICTs without names, charstrings without widths,
+// whose `blend` operator mixes each value with its deltas, as far as the
+// font is along its axes (variations.nox's regions).
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
+variations := import("variations.nox");
 
 TextError := types.TextError;
 Builder := types.Builder;
@@ -36,14 +39,17 @@ Index := struct {
     end: usize = 0,         // just past the index
 };
 
-read_index := proc(b: *[]u8, at: usize) -> Result(TextError, Index) {
-    if at + 2 > b.len { return .truncated }
-    count := u16_at(b, at);
-    if count == 0 { return Index{ .end = at + 2 } }
-    if at + 3 > b.len { return .truncated }
-    off_size := usize.from(b[at + 2]*);
+// (CFF2's indexes count their items in 4 bytes, CFF's in 2.)
+read_index := proc(b: *[]u8, at: usize, cff2: bool) -> Result(TextError, Index) {
+    head: usize = 4 if cff2 else 2;
+    if at + head > b.len { return .truncated }
+    count := u16_at(b, at) << 16 | u16_at(b, at + 2) if cff2 else u16_at(b, at);
+    if count == 0 { return Index{ .end = at + head } }
+    if count > 0xffffff { return corrupt("a CFF index holds too many items"&) }
+    if at + head + 1 > b.len { return .truncated }
+    off_size := usize.from(b[at + head]*);
     if off_size < 1 or off_size > 4 { return corrupt("a CFF index's offset size is wrong"&) }
-    offsets := at + 3;
+    offsets := at + head + 1;
     base := offsets + usize.from(count + 1) * off_size - 1;
     if base + 1 > b.len { return .truncated }
     index := Index{ .count = count, .off_size = off_size, .offsets = offsets, .base = base };
@@ -80,15 +86,17 @@ Index.bias := proc(self: Self) -> i32 {
 MAX_OPERANDS := 48;
 
 // Calls `each(operator, operands)` for each entry of the DICT in
-// b[start..end]. Two-byte operators are 1200 + their second byte.
-read_dict := proc(b: *[]u8, start: usize, end: usize, each: proc(u32, *[]f64)) -> Result(TextError) {
+// b[start..end]. Two-byte operators are 1200 + their second byte. CFF2's
+// DICTs have three more operators: vsindex (22), blend (23; the values it
+// blends are dropped: none read here varies) and vstore (24).
+read_dict := proc(b: *[]u8, start: usize, end: usize, cff2: bool, each: proc(u32, *[]f64)) -> Result(TextError) {
     if end > b.len or start > end { return .truncated }
     operands: [MAX_OPERANDS]f64 = undefined;
     n: usize = 0;
     p := start;
     while p < end {
         b0 := u32.from(b[p]*);
-        if b0 <= 21 {
+        if b0 <= 21 or cff2 and b0 <= 24 {
             op := b0;
             p += 1;
             if b0 == 12 {
@@ -96,7 +104,7 @@ read_dict := proc(b: *[]u8, start: usize, end: usize, each: proc(u32, *[]f64)) -
                 op = 1200 + u32.from(b[p]*);
                 p += 1;
             }
-            each(op, operands&[0..n]);
+            if !(cff2 and op == 23) { each(op, operands&[0..n]) }
             n = 0;
             continue;
         }
@@ -195,16 +203,20 @@ Cff := struct {
     fd_select: usize = 0,           // CID-keyed: which font DICT a glyph uses (0: not CID-keyed)
     table: usize,                   // where the table starts
     table_end: usize,
+    cff2: bool = false,
+    var_store: usize = 0,           // CFF2: the item variation store blends use (0: none)
+    vsindex: u32 = 0,               // CFF2: the item variation data a glyph blends with, unless it says
 };
 
 Cff.parse := proc(b: *[]u8, at: usize, len: usize) -> Result(TextError, Self) {
     end := at + len;
     if len < 4 or end > b.len { return .truncated }
-    if b[at]* != 1 { return .{ .unsupported = "CFF tables of a version other than 1 (CFF2) are not read"& } }
-    names := try read_index(b, at + usize.from(b[at + 2]*));
-    tops := try read_index(b, names.end);
-    strings := try read_index(b, tops.end);
-    global := try read_index(b, strings.end);
+    if b[at]* == 2 { return parse_cff2(b, at, len) }
+    if b[at]* != 1 { return .{ .unsupported = "CFF tables of a version other than 1 and 2 are not read"& } }
+    names := try read_index(b, at + usize.from(b[at + 2]*), false);
+    tops := try read_index(b, names.end, false);
+    strings := try read_index(b, tops.end, false);
+    global := try read_index(b, strings.end, false);
     if tops.count < 1 { return corrupt("a CFF table without a top DICT"&) }
     (top_start:, top_end:) = try tops.item(b, 0);
     charstrings: usize = 0;
@@ -213,7 +225,7 @@ Cff.parse := proc(b: *[]u8, at: usize, len: usize) -> Result(TextError, Self) {
     fd_array: usize = 0;
     fd_select: usize = 0;
     type2 := true;
-    try read_dict(b, top_start, top_end, proc(op: u32, v: *[]f64) {
+    try read_dict(b, top_start, top_end, false, proc(op: u32, v: *[]f64) {
         if v.len == 0 { return }
         if op == 17 { charstrings = dict_offset(v[0]*) }
         if op == 18 and v.len >= 2 {
@@ -227,47 +239,97 @@ Cff.parse := proc(b: *[]u8, at: usize, len: usize) -> Result(TextError, Self) {
     if !type2 { return .{ .unsupported = "CFF fonts with Type 1 charstrings are not read"& } }
     if charstrings == 0 { return corrupt("a CFF table without charstrings"&) }
     cff := Self{
-        .charstrings = try read_index(b, at + charstrings),
+        .charstrings = try read_index(b, at + charstrings, false),
         .global = global,
         .local = .{ },
         .table = at,
         .table_end = end,
     };
     if fd_select != 0 and fd_array != 0 {
-        cff.fd_array = try read_index(b, at + fd_array);
+        cff.fd_array = try read_index(b, at + fd_array, false);
         cff.fd_select = at + fd_select;
     } else if private_at != 0 {
-        cff.local = try private_subrs(b, at, private_at, private_size);
+        (subrs:, _) = try private_of(b, at, private_at, private_size, false);
+        cff.local = subrs;
     }
     return cff;
 };
 
-// The subroutines of the private DICT at `table + offset`.
-private_subrs := proc(b: *[]u8, table: usize, offset: usize, size: usize) -> Result(TextError, Index) {
-    start := table + offset;
-    subrs: usize = 0;
-    try read_dict(b, start, start + size, proc(op: u32, v: *[]f64) {
-        if op == 19 and v.len > 0 { subrs = dict_offset(v[0]*) }
+// CFF2: a header, the top DICT (not in an INDEX), the global subroutines;
+// no names or strings; the font DICTs always there, FDSelect when there
+// are several.
+parse_cff2 := proc(b: *[]u8, at: usize, len: usize) -> Result(TextError, Cff) {
+    end := at + len;
+    if len < 5 { return .truncated }
+    top_start := at + usize.from(b[at + 2]*);
+    top_end := top_start + usize.from(u16_at(b, at + 3));
+    if top_end > end { return .truncated }
+    global := try read_index(b, top_end, true);
+    charstrings: usize = 0;
+    fd_array: usize = 0;
+    fd_select: usize = 0;
+    vstore: usize = 0;
+    try read_dict(b, top_start, top_end, true, proc(op: u32, v: *[]f64) {
+        if v.len == 0 { return }
+        if op == 17 { charstrings = dict_offset(v[0]*) }
+        if op == 1236 { fd_array = dict_offset(v[0]*) }
+        if op == 1237 { fd_select = dict_offset(v[0]*) }
+        if op == 24 { vstore = dict_offset(v[0]*) }
     });
-    if subrs == 0 { return Index{ } }
-    return read_index(b, start + subrs);
+    if charstrings == 0 or fd_array == 0 { return corrupt("a CFF2 table without charstrings or font DICTs"&) }
+    cff := Cff{
+        .charstrings = try read_index(b, at + charstrings, true),
+        .global = global,
+        .local = .{ },
+        .fd_array = try read_index(b, at + fd_array, true),
+        .table = at,
+        .table_end = end,
+        .cff2 = true,
+    };
+    if vstore != 0 and at + vstore + 2 <= end { cff.var_store = at + vstore + 2 }
+    if fd_select != 0 {
+        cff.fd_select = at + fd_select;
+    } else {
+        (subrs:, vsindex:) = try cff&.private_of_fd(b, 0);
+        cff.local = subrs;
+        cff.vsindex = vsindex;
+    }
+    return cff;
 };
 
-// The local subroutines glyph `glyph` uses.
-Cff.local_subrs := proc(this: *Self, b: *[]u8, glyph: u32) -> Result(TextError, Index) {
-    if this*.fd_select == 0 { return this*.local }
-    fd := try fd_of(b, this*.fd_select, this*.table_end, glyph);
+// The subroutines of the private DICT at `table + offset`, and its vsindex (CFF2).
+private_of := proc(b: *[]u8, table: usize, offset: usize, size: usize, cff2: bool) -> Result(TextError, (Index, u32)) {
+    start := table + offset;
+    subrs: usize = 0;
+    vsindex: u32 = 0;
+    try read_dict(b, start, start + size, cff2, proc(op: u32, v: *[]f64) {
+        if op == 19 and v.len > 0 { subrs = dict_offset(v[0]*) }
+        if op == 22 and v.len > 0 { vsindex = u32.truncate(u64.from(dict_offset(v[0]*))) }
+    });
+    if subrs == 0 { return (Index{ }, vsindex) }
+    return (try read_index(b, start + subrs, cff2), vsindex);
+};
+
+// Font DICT `fd`'s private DICT: its subroutines and vsindex.
+Cff.private_of_fd := proc(this: *Self, b: *[]u8, fd: u32) -> Result(TextError, (Index, u32)) {
     (start:, end:) = try this*.fd_array.item(b, fd);
     private_size: usize = 0;
     private_at: usize = 0;
-    try read_dict(b, start, end, proc(op: u32, v: *[]f64) {
+    try read_dict(b, start, end, this*.cff2, proc(op: u32, v: *[]f64) {
         if op == 18 and v.len >= 2 {
             private_size = dict_offset(v[0]*);
             private_at = dict_offset(v[1]*);
         }
     });
-    if private_at == 0 { return Index{ } }
-    return private_subrs(b, this*.table, private_at, private_size);
+    if private_at == 0 { return (Index{ }, 0) }
+    return private_of(b, this*.table, private_at, private_size, this*.cff2);
+};
+
+// The local subroutines glyph `glyph` uses, and (CFF2) the item variation data it blends with.
+Cff.local_subrs := proc(this: *Self, b: *[]u8, glyph: u32) -> Result(TextError, (Index, u32)) {
+    if this*.fd_select == 0 { return (this*.local, this*.vsindex) }
+    fd := try fd_of(b, this*.fd_select, this*.table_end, glyph);
+    return this.private_of_fd(b, fd);
 };
 
 // FDSelect, formats 0 (a byte a glyph) and 3 (ranges).
@@ -293,11 +355,19 @@ fd_of := proc(b: *[]u8, at: usize, end: usize, glyph: u32) -> Result(TextError, 
     return .{ .unsupported = "an FDSelect format other than 0 and 3"& };
 };
 
-// Adds glyph `glyph`'s outline to `out`.
-Cff.outline := proc(this: *Self, b: *[]u8, glyph: u32, out: *mut Builder) -> Result(TextError) {
+// Adds glyph `glyph`'s outline to `out`, at `coords` on the font's axes (CFF2).
+Cff.outline := proc(this: *Self, b: *[]u8, glyph: u32, out: *mut Builder, coords: *[]i32) -> Result(TextError) {
     if glyph >= this*.charstrings.count { return corrupt("a glyph number past the font's last glyph"&) }
     (start:, end:) = try this*.charstrings.item(b, glyph);
-    m := Machine{ .out = out, .b = b, .global = this*.global, .local = try this.local_subrs(b, glyph) };
+    (local:, vsindex:) = try this.local_subrs(b, glyph);
+    m := Machine{ .out = out, .b = b, .global = this*.global, .local = local };
+    if this*.cff2 {
+        m.width_seen = true;        // (CFF2 charstrings have no widths)
+        m.cff2 = true;
+        m.store = this*.var_store;
+        m.coords = coords;
+        m.vsindex = vsindex;
+    }
     _ = try m mut&.run(start, end, 0);
     try m mut&.close();
     return .ok;
@@ -305,7 +375,8 @@ Cff.outline := proc(this: *Self, b: *[]u8, glyph: u32, out: *mut Builder) -> Res
 
 // ---------------------------------------------------------------- charstrings
 
-MAX_STACK := 48;
+MAX_STACK := 513;     // CFF2's (CFF's is 48)
+MAX_REGIONS := 64;
 
 // What a Type 2 charstring runs on.
 Machine := struct {
@@ -321,6 +392,57 @@ Machine := struct {
     open: bool = false,
     stems: u32 = 0,
     width_seen: bool = false,       // the advance width that may lead the first operator
+    // CFF2: what blends need
+    cff2: bool = false,
+    store: usize = 0,
+    coords: *[]i32 = std.mem.empty(i32),
+    vsindex: u32 = 0,
+    scalars: [MAX_REGIONS]f32 = undefined,  // the regions' scalars of the item variation data in use
+    regions: usize = 0,
+    scalars_for: u32 = 0xffffffff,          // which item variation data they are of
+};
+
+// The scalars of the regions item variation data `vsindex` blends with.
+Machine.region_scalars := proc(this: *mut Self) -> Result(TextError) {
+    if this*.scalars_for == this*.vsindex { return .ok }
+    b := this*.b;
+    store := this*.store;
+    this*.regions = 0;
+    this*.scalars_for = this*.vsindex;
+    if store == 0 { return .ok }
+    if this*.vsindex >= u16_at(b, store + 6) { return corrupt("a CFF2 vsindex past the variation store's data"&) }
+    at := store + 8 + usize.from(this*.vsindex) * 4;
+    data := store + usize.from(u16_at(b, at) << 16 | u16_at(b, at + 2));
+    regions_at := store + usize.from(u16_at(b, store + 2) << 16 | u16_at(b, store + 4));
+    count := usize.from(u16_at(b, data + 4));
+    if count > MAX_REGIONS { return .{ .unsupported = "CFF2 blends of more than 64 regions"& } }
+    for k: in 0..count {
+        region := usize.from(u16_at(b, data + 6 + k * 2));
+        this*.scalars[k] = variations.region_scalar(b, regions_at, region, this*.coords);
+    }
+    this*.regions = count;
+    return .ok;
+};
+
+// blend: `n` values, each mixed with its deltas (one a region) by the regions' scalars.
+Machine.blend := proc(this: *mut Self) -> Result(TextError) {
+    if this*.n < 1 { return corrupt("blend without its count"&) }
+    try this.region_scalars();
+    s := this*.stack mut&;
+    k := this*.regions;
+    count_f := s[this*.n - 1]*;
+    if !(count_f >= 0.0 and count_f < 513.0) { return corrupt("blend with a wrong count"&) }
+    count := usize.from(u32.from(count_f));
+    need := count * (k + 1) + 1;
+    if need > this*.n { return corrupt("blend without its operands"&) }
+    start := this*.n - need;
+    for i: in 0..count {
+        v := s[start + i]*;
+        for j: in 0..k { v += s[start + count + i * k + j]* * this*.scalars[j] }
+        s[start + i]* = v;
+    }
+    this*.n = start + count;
+    return .ok;
 };
 
 Machine.push := proc(this: *mut Self, v: f32) -> Result(TextError) {
@@ -497,6 +619,15 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
                     horizontal = !horizontal;
                     i += 4;
                 }
+            }
+            15 do {                    // vsindex (CFF2)
+                if !this*.cff2 or n < 1 { return corrupt("vsindex outside CFF2, or without its operand"&) }
+                this*.vsindex = u32.from(s[n - 1]*) if s[n - 1]* >= 0.0 else 0;
+            }
+            16 do {                    // blend (CFF2): the values stay on the stack
+                if !this*.cff2 { return corrupt("blend outside CFF2"&) }
+                try this.blend();
+                continue;
             }
             10, 29 do {                // callsubr, callgsubr
                 if n < 1 { return corrupt("a subroutine call without its number"&) }
