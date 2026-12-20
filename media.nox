@@ -48,6 +48,9 @@ export {
     Speakers,
     Microphone,
     SoundDevice,
+    Files,
+    FileDialog,
+    FileFilter,
     sound_devices,
     Key,
     Button,
@@ -97,6 +100,9 @@ Microphone := sound_backend.Microphone;
 // null opens.
 sound_devices := sound_backend.sound_devices;
 SoundDevice := types.SoundDevice;
+Files := types.Files;
+FileDialog := types.FileDialog;
+FileFilter := types.FileFilter;
 seconds := clock.seconds;
 Key := types.Key;
 Button := types.Button;

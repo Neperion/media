@@ -1,0 +1,787 @@
+// JPEG: baseline and progressive (Huffman-coded, 8-bit), grey, YCbCr,
+// RGB, CMYK and YCCK (Adobe's), any chroma subsampling, restart markers;
+// turned upright as its EXIF orientation says (as browsers show it).
+// Chroma is upsampled smoothly (bilinear), as libjpeg's "fancy" way does.
+// Not read: arithmetic coding, lossless and 12-bit JPEGs (rare).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    decode,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+// Where the n-th coefficient of the zigzag order is in the 8x8 block.
+ZIGZAG: [80]u8 = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    // (a damaged run can step past 63: these keep it in the block)
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+];
+
+FAST_BITS: u32 = 9;
+
+// A Huffman table: a lookup of the codes up to 9 bits long, then the
+// canonical codes' ranges by length.
+Huffman := struct {
+    fast: [512]u16 = [0].repeat(512),       // length << 8 | value (0: longer code)
+    max_code: [18]i32 = [-1].repeat(18),    // the last code of each length (-1: none)
+    first: [18]i32 = [0].repeat(18),        // each length's first code
+    index: [18]i32 = [0].repeat(18),        // where its values start in `values`
+    values: [256]u8 = [0].repeat(256),
+    present: bool = false,
+};
+
+// From DHT's 16 counts and the values.
+Huffman.build := proc(this: *mut Self, counts: *[16]u8, values: *[]u8) -> bool {
+    this* = .{ };
+    k: usize = 0;
+    code: i32 = 0;
+    for len: in 1..17 {
+        n := usize.from(counts*[len - 1]);
+        this*.first[len] = code;
+        this*.index[len] = i32.from(k);
+        for _ in 0..n {
+            if k >= values.len or k >= 256 { return false }
+            this*.values[k] = values[k]*;
+            if u32.from(len) <= FAST_BITS {
+                shift := FAST_BITS - u32.from(len);
+                start := usize.from(u32.bitcast(code) << shift);
+                for j: in start..start + (usize.from(1) << usize.from(shift)) {
+                    if j >= 512 { return false }
+                    this*.fast[j] = u16.truncate(len) << 8 | u16.from(values[k]*);
+                }
+            }
+            code += 1;
+            k += 1;
+        }
+        if code > (i32.from(1) << i32.truncate(len)) { return false }     // more codes than the length has
+        this*.max_code[len] = code - 1 if n > 0 else -1;
+        code <<= 1;
+    }
+    this*.present = true;
+    return true;
+};
+
+// The entropy-coded bits, 0xFF00 read as 0xFF; at a marker the bits run
+// out (zeros follow) and `marker` says which.
+Bits := struct {
+    bytes: *[]u8,
+    at: usize,
+    acc: u32 = 0,                   // the next bits, from the top
+    count: u32 = 0,
+    marker: u8 = 0,
+    ok: bool = true,
+};
+
+Bits.fill := proc(this: *mut Self) {
+    while this*.count <= 24 {
+        b: u32 = 0;
+        if this*.marker == 0 and this*.at < this*.bytes.len {
+            b = u32.from(this*.bytes[this*.at]*);
+            if b == 0xff {
+                next: u8 = this*.bytes[this*.at + 1]* if this*.at + 1 < this*.bytes.len else 0xd9;
+                if next == 0 {
+                    this*.at += 2;
+                } else {
+                    while next == 0xff and this*.at + 2 < this*.bytes.len {
+                        this*.at += 1;          // fill bytes before a marker
+                        next = this*.bytes[this*.at + 1]*;
+                    }
+                    this*.marker = next;
+                    b = 0;
+                }
+            } else {
+                this*.at += 1;
+            }
+        }
+        this*.acc |= b << (24 - this*.count);
+        this*.count += 8;
+    }
+};
+
+Bits.bits := proc(this: *mut Self, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    this.fill();
+    v := this*.acc >> (32 - n);
+    this*.acc = this*.acc << n if n < 32 else 0;
+    this*.count -= n;
+    return v;
+};
+
+Bits.bit := proc(this: *mut Self) -> bool {
+    return this.bits(1) != 0;
+};
+
+// n bits as a signed value (JPEG's "extend").
+Bits.signed := proc(this: *mut Self, n: u32) -> i32 {
+    if n == 0 { return 0 }
+    if n > 16 {
+        this*.ok = false;
+        return 0;
+    }
+    v := i32.from(this.bits(n));
+    if v < (i32.from(1) << i32.from(n - 1)) {
+        v = v - (i32.from(1) << i32.from(n)) + 1;
+    }
+    return v;
+};
+
+Bits.decode := proc(this: *mut Self, h: *Huffman) -> u8 {
+    this.fill();
+    e := h*.fast[usize.from(this*.acc >> (32 - FAST_BITS))];
+    if e != 0 {
+        len := u32.from(e >> 8);
+        this*.acc <<= len;
+        this*.count -= len;
+        return u8.truncate(e);
+    }
+    for len: in 10..17 {
+        code := i32.from(this*.acc >> (32 - u32.from(len)));
+        if code <= h*.max_code[len] {
+            this*.acc <<= u32.from(len);
+            this*.count -= u32.from(len);
+            at := h*.index[len] + code - h*.first[len];
+            if at < 0 or at >= 256 { break }
+            return h*.values[usize.from(at)];
+        }
+    }
+    this*.ok = false;               // no such code
+    return 0;
+};
+
+// After a restart interval: the RSTn marker, then fresh bits.
+Bits.restart := proc(this: *mut Self) -> bool {
+    this*.acc = 0;
+    this*.count = 0;
+    if this*.marker == 0 {
+        // (the marker not reached yet: look for it)
+        while this*.at + 1 < this*.bytes.len and !(this*.bytes[this*.at]* == 0xff and this*.bytes[this*.at + 1]* >= 0xd0 and this*.bytes[this*.at + 1]* <= 0xd7) {
+            this*.at += 1;
+        }
+        if this*.at + 1 >= this*.bytes.len { return false }
+        this*.marker = this*.bytes[this*.at + 1]*;
+    }
+    if this*.marker < 0xd0 or this*.marker > 0xd7 { return false }
+    this*.at += 2;
+    this*.marker = 0;
+    return true;
+};
+
+Component := struct {
+    id: u8 = 0,
+    h: u32 = 1,
+    v: u32 = 1,
+    quant: usize = 0,
+    dc_table: usize = 0,
+    ac_table: usize = 0,
+    blocks_wide: usize = 0,         // blocks across, padded to whole MCUs
+    blocks_high: usize = 0,
+    coefs: *mut []i16 = std.mem.empty(i16),    // 64 a block, in natural order, not yet dequantized
+    dc: i32 = 0,                    // the DC prediction
+    plane: *mut []u8 = std.mem.empty(u8),      // samples, blocks_wide * 8 across
+};
+
+Decoder := struct {
+    a: Allocator,
+    bytes: *[]u8,
+    width: u32 = 0,
+    height: u32 = 0,
+    progressive: bool = false,
+    framed: bool = false,
+    comps: [4]Component = [Component{ }].repeat(4),
+    count: usize = 0,
+    h_max: u32 = 1,
+    v_max: u32 = 1,
+    mcus_wide: usize = 0,
+    mcus_high: usize = 0,
+    quant: [4][64]u16 = [[1].repeat(64)].repeat(4),     // natural order
+    dc: [4]Huffman = [Huffman{ }].repeat(4),
+    ac: [4]Huffman = [Huffman{ }].repeat(4),
+    restart: usize = 0,
+    adobe: ?u8 = null,              // Adobe's colour transform (0 none, 1 YCbCr, 2 YCCK)
+    jfif: bool = false,
+    orientation: u8 = 1,            // EXIF's (1: upright)
+    eob_run: u32 = 0,
+};
+
+Decoder.drop := proc(this: *mut Self) {
+    for c: in this*.comps mut&[0..this*.count] {
+        if c*.coefs.len > 0 { this*.a.free(c*.coefs) }
+        if c*.plane.len > 0 { this*.a.free(c*.plane) }
+    }
+};
+
+big16 := proc(b: *[]u8, at: usize) -> usize {
+    return usize.from(b[at]*) << 8 | usize.from(b[at + 1]*);
+};
+
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    if bytes.len < 4 or bytes[0]* != 0xff or bytes[1]* != 0xd8 {
+        return .unknown_format;
+    }
+    d := Decoder{ .a = a, .bytes = bytes };
+    defer d mut&.drop();
+    at: usize = 2;
+    while true {
+        // the next marker (fill bytes before it allowed)
+        if at + 2 > bytes.len { return .truncated }
+        if bytes[at]* != 0xff { return .{ .corrupt = "a JPEG marker was expected"& } }
+        while at + 1 < bytes.len and bytes[at + 1]* == 0xff { at += 1 }
+        if at + 2 > bytes.len { return .truncated }
+        marker := bytes[at + 1]*;
+        at += 2;
+        if marker == 0xd9 { break }                             // EOI
+        if marker >= 0xd0 and marker <= 0xd7 { continue }       // a stray RSTn
+        if at + 2 > bytes.len { return .truncated }
+        length := big16(bytes, at);
+        if length < 2 or at + length > bytes.len { return .truncated }
+        body := bytes[at + 2..at + length];
+        at += length;
+        switch marker {
+            0xc0, 0xc1, 0xc2 do { try d mut&.frame(body, marker == 0xc2) }
+            0xc3, 0xc5, 0xc6, 0xc7, 0xcb, 0xcd, 0xce, 0xcf do { return .{ .unsupported = "a lossless or hierarchical JPEG"& } }
+            0xc9, 0xca do { return .{ .unsupported = "an arithmetic-coded JPEG"& } }
+            0xc4 do { try d mut&.tables(body) }
+            0xdb do { try d mut&.quant_tables(body) }
+            0xdd do {
+                if body.len < 2 { return .truncated }
+                d.restart = big16(body, 0);
+            }
+            0xda do {
+                if !d.framed { return .{ .corrupt = "a JPEG scan before its frame"& } }
+                at = try d mut&.scan(body, at);
+            }
+            0xe0 do { if body.starts_with("JFIF\x00"&) { d.jfif = true } }
+            0xe1 do { if body.starts_with("Exif\x00\x00"&) { d.orientation = exif_orientation(body[6..]) } }
+            0xee do { if body.len >= 12 and body.starts_with("Adobe"&) { d.adobe = body[11]* } }
+            else { }
+        }
+    }
+    if !d.framed { return .truncated }
+    d mut&.finish();
+    image := try d&.colours();
+    return orient(a, image, d.orientation);
+};
+
+// SOF: the size and the components, their sampling and tables.
+Decoder.frame := proc(this: *mut Self, body: *[]u8, progressive: bool) -> Result(ImageError) {
+    if this*.framed { return .{ .corrupt = "a JPEG with two frames"& } }
+    if body.len < 6 { return .truncated }
+    if body[0]* != 8 { return .{ .unsupported = "a JPEG with other than 8-bit samples"& } }
+    this*.height = u32.truncate(big16(body, 1));
+    this*.width = u32.truncate(big16(body, 3));
+    this*.count = usize.from(body[5]*);
+    this*.progressive = progressive;
+    if this*.width == 0 or this*.height == 0 { return .{ .unsupported = "a JPEG whose height comes later (DNL)"& } }
+    if this*.count != 1 and this*.count != 3 and this*.count != 4 { return .{ .unsupported = "a JPEG with that many colour components"& } }
+    if body.len < 6 + this*.count * 3 { return .truncated }
+    if u64.from(this*.width) * u64.from(this*.height) > 1 << 28 { return .too_large }
+    for i: in 0..this*.count {
+        c := this*.comps[i] mut&;
+        c*.id = body[6 + i * 3]*;
+        c*.h = u32.from(body[7 + i * 3]* >> 4);
+        c*.v = u32.from(body[7 + i * 3]* & 15);
+        c*.quant = usize.from(body[8 + i * 3]*);
+        if c*.h == 0 or c*.h > 4 or c*.v == 0 or c*.v > 4 or c*.quant > 3 {
+            return .{ .corrupt = "a JPEG component sampled in a way it can't be"& };
+        }
+        this*.h_max = std.math.max(this*.h_max, c*.h);
+        this*.v_max = std.math.max(this*.v_max, c*.v);
+    }
+    this*.mcus_wide = usize.from((this*.width + 8 * this*.h_max - 1) / (8 * this*.h_max));
+    this*.mcus_high = usize.from((this*.height + 8 * this*.v_max - 1) / (8 * this*.v_max));
+    for i: in 0..this*.count {
+        c := this*.comps[i] mut&;
+        c*.blocks_wide = this*.mcus_wide * usize.from(c*.h);
+        c*.blocks_high = this*.mcus_high * usize.from(c*.v);
+        n := c*.blocks_wide * c*.blocks_high * 64;
+        c*.coefs = this*.a.alloc(i16, n).ok orelse return .out_of_memory;
+        for x: in c*.coefs { x* = 0 }
+    }
+    this*.framed = true;
+    return .ok;
+};
+
+// DQT: up to four tables, 8- or 16-bit, in zigzag order.
+Decoder.quant_tables := proc(this: *mut Self, body: *[]u8) -> Result(ImageError) {
+    at: usize = 0;
+    while at < body.len {
+        wide := body[at]* >> 4 != 0;
+        id := usize.from(body[at]* & 15);
+        at += 1;
+        if id > 3 { return .{ .corrupt = "a JPEG quantization table past the fourth"& } }
+        size: usize = 128 if wide else 64;
+        if at + size > body.len { return .truncated }
+        for k: in 0..64 {
+            q: u16 = u16.from(body[at + k * 2]*) << 8 | u16.from(body[at + k * 2 + 1]*) if wide else u16.from(body[at + k]*);
+            this*.quant[id][usize.from(ZIGZAG[k])] = q;
+        }
+        at += size;
+    }
+    return .ok;
+};
+
+// DHT: Huffman tables.
+Decoder.tables := proc(this: *mut Self, body: *[]u8) -> Result(ImageError) {
+    at: usize = 0;
+    while at < body.len {
+        if at + 17 > body.len { return .truncated }
+        class := body[at]* >> 4;
+        id := usize.from(body[at]* & 15);
+        if class > 1 or id > 3 { return .{ .corrupt = "a JPEG Huffman table of no kind"& } }
+        counts: [16]u8 = undefined;
+        total: usize = 0;
+        for i: in 0..16 {
+            counts[i] = body[at + 1 + i]*;
+            total += usize.from(counts[i]);
+        }
+        at += 17;
+        if at + total > body.len or total > 256 { return .truncated }
+        table := this*.dc[id] mut& if class == 0 else this*.ac[id] mut&;
+        if !table.build(counts&, body[at..at + total]) {
+            return .{ .corrupt = "a JPEG Huffman table that isn't one"& };
+        }
+        at += total;
+    }
+    return .ok;
+};
+
+// SOS and its entropy-coded data, which starts at `at`; where the data
+// ends (the next marker).
+Decoder.scan := proc(this: *mut Self, body: *[]u8, at: usize) -> Result(ImageError, usize) {
+    if body.len < 1 { return .truncated }
+    n := usize.from(body[0]*);
+    if n == 0 or n > 4 or body.len < 4 + n * 2 { return .{ .corrupt = "a JPEG scan of no components"& } }
+    which: [4]usize = [0, 0, 0, 0];
+    for i: in 0..n {
+        id := body[1 + i * 2]*;
+        found := false;
+        for c: in this*.comps mut&[0..this*.count], k: in 0.. {
+            if c*.id == id and !found {
+                found = true;
+                which[i] = k;
+                c*.dc_table = usize.from(body[2 + i * 2]* >> 4);
+                c*.ac_table = usize.from(body[2 + i * 2]* & 15);
+                if c*.dc_table > 3 or c*.ac_table > 3 { return .{ .corrupt = "a JPEG scan naming a fifth table"& } }
+            }
+        }
+        if !found { return .{ .corrupt = "a JPEG scan naming no component"& } }
+    }
+    start := usize.from(body[1 + n * 2]*);
+    end := usize.from(body[2 + n * 2]*);
+    high := u32.from(body[3 + n * 2]* >> 4);
+    low := u32.from(body[3 + n * 2]* & 15);
+    if this*.progressive {
+        if start > 63 or end > 63 or start > end or low > 13 or (start == 0 and end != 0) or (start > 0 and n != 1) {
+            return .{ .corrupt = "a progressive JPEG scan out of range"& };
+        }
+    } else {
+        start = 0;
+        end = 63;
+    }
+    for c: in this*.comps mut&[0..this*.count] { c*.dc = 0 }
+    this*.eob_run = 0;
+    bits := Bits{ .bytes = this*.bytes, .at = at };
+    // the blocks, MCU by MCU (one block an MCU in a one-component scan)
+    single := n == 1;
+    first := this*.comps[which[0]]&;
+    wide := usize.from((this*.width * first*.h + 8 * this*.h_max - 1) / (8 * this*.h_max)) if single else this*.mcus_wide;
+    high_count := usize.from((this*.height * first*.v + 8 * this*.v_max - 1) / (8 * this*.v_max)) if single else this*.mcus_high;
+    done: usize = 0;
+    for my: in 0..high_count {
+        for mx: in 0..wide {
+            if this*.restart > 0 and done > 0 and done % this*.restart == 0 {
+                if !bits mut&.restart() { return .{ .corrupt = "a JPEG restart marker missing"& } }
+                for c: in this*.comps mut&[0..this*.count] { c*.dc = 0 }
+                this*.eob_run = 0;
+            }
+            for i: in 0..n {
+                c := this*.comps[which[i]] mut&;
+                if single {
+                    this.block(bits mut&, c, mx, my, start, end, high, low);
+                } else {
+                    for yb: in 0..usize.from(c*.v) {
+                        for bx: in 0..usize.from(c*.h) {
+                            this.block(bits mut&, c, mx * usize.from(c*.h) + bx, my * usize.from(c*.v) + yb, start, end, high, low);
+                        }
+                    }
+                }
+            }
+            if !bits.ok { return .{ .corrupt = "a JPEG with damaged coded data"& } }
+            done += 1;
+        }
+    }
+    // the next marker
+    next := bits.at;
+    while next + 1 < this*.bytes.len and !(this*.bytes[next]* == 0xff and this*.bytes[next + 1]* != 0 and !(this*.bytes[next + 1]* >= 0xd0 and this*.bytes[next + 1]* <= 0xd7)) {
+        next += 1;
+    }
+    return next;
+};
+
+// One block's part in a scan.
+Decoder.block := proc(this: *mut Self, bits: *mut Bits, c: *mut Component, bx: usize, row: usize, start: usize, end: usize, high: u32, low: u32) {
+    if bx >= c*.blocks_wide or row >= c*.blocks_high { return }
+    base := (row * c*.blocks_wide + bx) * 64;
+    co := c*.coefs[base..base + 64];
+    if !this*.progressive {
+        t := bits.decode(this*.dc[c*.dc_table]&);
+        c*.dc = std.math.clamp(c*.dc + bits.signed(u32.from(t)), -32768, 32767);
+        co[0]* = i16.from(c*.dc);
+        k: usize = 1;
+        ac := this*.ac[c*.ac_table]&;
+        while k < 64 {
+            rs := bits.decode(ac);
+            r := usize.from(rs >> 4);
+            s := u32.from(rs & 15);
+            if s == 0 {
+                if r != 15 { break }
+                k += 16;
+                continue;
+            }
+            k += r;
+            if k > 63 {
+                bits*.ok = false;
+                return;
+            }
+            co[usize.from(ZIGZAG[k])]* = i16.from(std.math.clamp(bits.signed(s), -32768, 32767));
+            k += 1;
+        }
+        return;
+    }
+    if start == 0 {
+        // DC: first, or one more bit
+        if high == 0 {
+            t := bits.decode(this*.dc[c*.dc_table]&);
+            c*.dc = std.math.clamp(c*.dc + bits.signed(u32.from(t)), -32768, 32767);
+            co[0]* = i16.from(std.math.clamp(c*.dc << i32.from(low), -32768, 32767));
+        } else if bits.bit() {
+            co[0]* = co[0]* | i16.from(i32.from(1) << i32.from(low));
+        }
+        return;
+    }
+    ac := this*.ac[c*.ac_table]&;
+    if high == 0 {
+        // AC, first
+        if this*.eob_run > 0 {
+            this*.eob_run -= 1;
+            return;
+        }
+        k := start;
+        while k <= end {
+            rs := bits.decode(ac);
+            r := u32.from(rs >> 4);
+            s := u32.from(rs & 15);
+            if s == 0 {
+                if r < 15 {
+                    this*.eob_run = (u32.from(1) << r) - 1;
+                    if r > 0 { this*.eob_run += bits.bits(r) }
+                    break;
+                }
+                k += 16;
+                continue;
+            }
+            k += usize.from(r);
+            if k > 63 {
+                bits*.ok = false;
+                return;
+            }
+            co[usize.from(ZIGZAG[k])]* = i16.from(std.math.clamp(bits.signed(s) << i32.from(low), -32768, 32767));
+            k += 1;
+        }
+        return;
+    }
+    // AC, one more bit of the coefficients already there, and new ones of ±1
+    bit := i16.from(i32.from(1) << i32.from(low));
+    if this*.eob_run > 0 {
+        this*.eob_run -= 1;
+        for k: in start..end + 1 {
+            p := co[usize.from(ZIGZAG[k])];
+            if p* != 0 and bits.bit() and p* & bit == 0 {
+                p* = sharpen(p*, bit);
+            }
+        }
+        return;
+    }
+    k := start;
+    while k <= end {
+        rs := bits.decode(ac);
+        r := u32.from(rs >> 4);
+        s := u32.from(rs & 15);
+        value: i16 = 0;
+        if s == 0 {
+            if r < 15 {
+                this*.eob_run = (u32.from(1) << r) - 1;
+                if r > 0 { this*.eob_run += bits.bits(r) }
+                r = 64;                 // the rest of the block: refined only
+            }
+        } else {
+            if s != 1 {
+                bits*.ok = false;
+                return;
+            }
+            value = bit if bits.bit() else -bit;
+        }
+        while k <= end {
+            p := co[usize.from(ZIGZAG[k])];
+            k += 1;
+            if p* != 0 {
+                if bits.bit() and p* & bit == 0 { p* = sharpen(p*, bit) }
+            } else {
+                if r == 0 {
+                    p* = value;
+                    break;
+                }
+                r -= 1;
+            }
+        }
+        if !bits*.ok { return }
+    }
+};
+
+// A coefficient one bit further from 0.
+sharpen := proc(v: i16, bit: i16) -> i16 {
+    if v > 0 { return i16.from(std.math.min(i32.from(v) + i32.from(bit), 32767)) }
+    return i16.from(std.math.max(i32.from(v) - i32.from(bit), -32768));
+};
+
+// The blocks dequantized and turned into samples.
+Decoder.finish := proc(this: *mut Self) {
+    for c: in this*.comps mut&[0..this*.count] {
+        stride := c*.blocks_wide * 8;
+        c*.plane = this*.a.alloc(u8, stride * c*.blocks_high * 8).ok orelse return;
+        q := this*.quant[c*.quant]&;
+        for row: in 0..c*.blocks_high {
+            for bx: in 0..c*.blocks_wide {
+                base := (row * c*.blocks_wide + bx) * 64;
+                idct(c*.coefs[base..base + 64], q, c*.plane[row * 8 * stride + bx * 8..], stride);
+            }
+        }
+        this*.a.free(c*.coefs);
+        c*.coefs = std.mem.empty(i16);
+    }
+};
+
+// The inverse DCT (libjpeg's slow-but-accurate integer one, as
+// stb_image writes it), dequantizing as it goes.
+idct := proc(co: *[]i16, q: *[64]u16, out: *mut []u8, stride: usize) {
+    v: [64]i64 = undefined;
+    for i: in 0..8 {
+        s: [8]i64 = undefined;
+        zero := true;
+        for r: in 0..8 {
+            s[r] = i64.from(co[r * 8 + i]*) * i64.from(q*[r * 8 + i]);
+            if r > 0 and s[r] != 0 { zero = false }
+        }
+        if zero {
+            for r: in 0..8 { v[r * 8 + i] = s[0] * 4 }
+            continue;
+        }
+        o := one_d(s);
+        for r: in 0..8 { v[r * 8 + i] = (o[r] + 512) >> 10 }
+    }
+    for r: in 0..8 {
+        s: [8]i64 = undefined;
+        for i: in 0..8 { s[i] = v[r * 8 + i] }
+        o := one_d(s);
+        for i: in 0..8 {
+            x := (o[i] + 65536 + (128 << 17)) >> 17;
+            out[r * stride + i]* = u8.from(std.math.clamp(x, 0, 255));
+        }
+    }
+};
+
+// One dimension of the IDCT, scaled by 4096 (results in order 0..7).
+one_d := proc(s: [8]i64) -> [8]i64 {
+    p2 := s[2];
+    p3 := s[6];
+    p1 := (p2 + p3) * 2217;                 // 0.5411961
+    t2 := p1 + p3 * (-7567);                  // -1.847759065
+    t3 := p1 + p2 * 3135;                   // 0.765366865
+    t0 := (s[0] + s[4]) * 4096;
+    t1 := (s[0] - s[4]) * 4096;
+    x0 := t0 + t3;
+    x3 := t0 - t3;
+    x1 := t1 + t2;
+    x2 := t1 - t2;
+    a0 := s[7];
+    a1 := s[5];
+    a2 := s[3];
+    a3 := s[1];
+    q3 := a0 + a2;
+    q4 := a1 + a3;
+    q1 := a0 + a3;
+    q2 := a1 + a2;
+    p5 := (q3 + q4) * 4816;                 // 1.175875602
+    a0 = a0 * 1223;                         // 0.298631336
+    a1 = a1 * 8410;                         // 2.053119869
+    a2 = a2 * 12586;                        // 3.072711026
+    a3 = a3 * 6149;                         // 1.501321110
+    q1 = p5 + q1 * (-3685);                   // -0.899976223
+    q2 = p5 + q2 * (-10497);                  // -2.562915447
+    q3 = q3 * (-8034);                        // -1.961570560
+    q4 = q4 * (-1597);                        // -0.390180644
+    a3 += q1 + q4;
+    a2 += q2 + q3;
+    a1 += q2 + q4;
+    a0 += q1 + q3;
+    return [x0 + a3, x1 + a2, x2 + a1, x3 + a0, x3 - a0, x2 - a1, x1 - a2, x0 - a3];
+};
+
+// The samples, upsampled, into RGBA.
+Decoder.colours := proc(this: *Self) -> Result(ImageError, Image) {
+    for c: in this*.comps&[0..this*.count] {
+        if c*.plane.len == 0 { return .out_of_memory }
+    }
+    image := try Image.new(this*.a, this*.width, this*.height);
+    w := usize.from(this*.width);
+    // one row of each component, upsampled (in one allocation)
+    all := this*.a.alloc(u8, w * this*.count).ok orelse return dropped(this*.a, image mut&);
+    defer this*.a.free(all);
+    lines: [4]*mut []u8 = [all[0..0]].repeat(4);
+    for k: in 0..this*.count { lines[k] = all[k * w..(k + 1) * w] }
+    // which colours the components are
+    rgb := this*.count == 3 and (this*.adobe == 0 or (this*.adobe == null and !this*.jfif and this*.comps[0].id == 'R' and this*.comps[1].id == 'G' and this*.comps[2].id == 'B'));
+    ycck := this*.count == 4 and this*.adobe == 2;
+    for y: in 0..usize.from(this*.height) {
+        for k: in 0..this*.count {
+            this.line(this*.comps[k]&, y, lines[k]);
+        }
+        out := image.pixels[y * w..(y + 1) * w];
+        for x: in 0..w {
+            p := out[x];
+            if this*.count == 1 {
+                g := lines[0][x]*;
+                p* = .{ .r = g, .g = g, .b = g, .a = 255 };
+            } else if rgb {
+                p* = .{ .r = lines[0][x]*, .g = lines[1][x]*, .b = lines[2][x]*, .a = 255 };
+            } else if this*.count == 3 {
+                p* = ycc(lines[0][x]*, lines[1][x]*, lines[2][x]*);
+            } else {
+                // CMYK (Adobe's are stored inverted), YCCK: YCC to RGB first
+                c0 := lines[0][x]*;
+                c1 := lines[1][x]*;
+                c2 := lines[2][x]*;
+                k := u32.from(lines[3][x]*);
+                if ycck {
+                    t := ycc(c0, c1, c2);
+                    c0 = 255 - t.r;
+                    c1 = 255 - t.g;
+                    c2 = 255 - t.b;
+                }
+                p* = .{ .r = blend(c0, k), .g = blend(c1, k), .b = blend(c2, k), .a = 255 };
+            }
+        }
+    }
+    return image;
+};
+
+blend := proc(c: u8, k: u32) -> u8 {
+    t := u32.from(c) * k + 128;
+    return u8.truncate((t + (t >> 8)) >> 8);
+};
+
+// JFIF's YCbCr to RGB (fixed point, 16 bits).
+ycc := proc(y: u8, cb: u8, cr: u8) -> Rgba {
+    yy := i32.from(y) << 16;
+    b := i32.from(cb) - 128;
+    r := i32.from(cr) - 128;
+    red := (yy + 91881 * r + 32768) >> 16;
+    green := (yy - 22554 * b - 46802 * r + 32768) >> 16;
+    blue := (yy + 116130 * b + 32768) >> 16;
+    return .{ .r = u8.from(std.math.clamp(red, 0, 255)), .g = u8.from(std.math.clamp(green, 0, 255)), .b = u8.from(std.math.clamp(blue, 0, 255)), .a = 255 };
+};
+
+// A component's samples for picture row `y`, one a pixel: bilinear between
+// its own samples' centres where it is subsampled.
+Decoder.line := proc(this: *Self, c: *Component, y: usize, out: *mut []u8) {
+    stride := c*.blocks_wide * 8;
+    rows := c*.blocks_high * 8;
+    if c*.h == this*.h_max and c*.v == this*.v_max {
+        std.mem.copy(out, c*.plane[y * stride..y * stride + out.len]);
+        return;
+    }
+    // where the row falls between two of the component's rows (in 1/256ths)
+    fy := ((2 * y + 1) * usize.from(c*.v) * 128) / usize.from(this*.v_max);
+    sy := i64.from(fy) - 128;
+    y0 := std.math.clamp(sy >> 8, 0, i64.from(rows) - 1);
+    y1 := std.math.clamp((sy >> 8) + 1, 0, i64.from(rows) - 1);
+    wy := u32.truncate(u64.bitcast(sy) & 255) if sy >= 0 else 0;
+    r0 := c*.plane[usize.from(y0) * stride..];
+    r1 := c*.plane[usize.from(y1) * stride..];
+    cols := i64.from(stride);
+    for x: in 0..out.len {
+        sx := i64.from(((2 * x + 1) * usize.from(c*.h) * 128) / usize.from(this*.h_max)) - 128;
+        x0 := std.math.clamp(sx >> 8, 0, cols - 1);
+        x1 := std.math.clamp((sx >> 8) + 1, 0, cols - 1);
+        wx := u32.truncate(u64.bitcast(sx) & 255) if sx >= 0 else 0;
+        top := u32.from(r0[usize.from(x0)]*) * (256 - wx) + u32.from(r0[usize.from(x1)]*) * wx;
+        bottom := u32.from(r1[usize.from(x0)]*) * (256 - wx) + u32.from(r1[usize.from(x1)]*) * wx;
+        out[x]* = u8.truncate((top * (256 - wy) + bottom * wy + 32768) >> 16);
+    }
+};
+
+// EXIF's orientation tag (0x0112) in IFD0, 1 when not said.
+exif_orientation := proc(tiff: *[]u8) -> u8 {
+    if tiff.len < 8 { return 1 }
+    little := tiff[0]* == 'I';
+    read16 := proc(b: *[]u8, at: usize, little: bool) -> usize {
+        if at + 2 > b.len { return 0 }
+        return usize.from(b[at]*) | usize.from(b[at + 1]*) << 8 if little else usize.from(b[at]*) << 8 | usize.from(b[at + 1]*);
+    };
+    ifd := read16(tiff, 4, little) | read16(tiff, 6, little) << 16 if little else read16(tiff, 4, little) << 16 | read16(tiff, 6, little);
+    count := read16(tiff, ifd, little);
+    for i: in 0..count {
+        at := ifd + 2 + i * 12;
+        if at + 12 > tiff.len { break }
+        if read16(tiff, at, little) == 0x0112 {
+            v := read16(tiff, at + 8, little);
+            return u8.truncate(v) if v >= 1 and v <= 8 else 1;
+        }
+    }
+    return 1;
+};
+
+// Turns the picture upright: EXIF's orientations 2 to 8 (mirrored,
+// rotated, both).
+orient := proc(a: Allocator, image: Image, orientation: u8) -> Result(ImageError, Image) {
+    if orientation <= 1 or orientation > 8 { return image }
+    w := image.width;
+    h := image.height;
+    swap := orientation >= 5;
+    copy := image;
+    out := Image.new(a, h if swap else w, w if swap else h).ok orelse return dropped(a, copy mut&);
+    for y: in 0..h {
+        for x: in 0..w {
+            // where pixel (x, y) of the stored picture goes
+            nx: u32 = x;
+            ny: u32 = y;
+            switch orientation {
+                2 do { nx = w - 1 - x }
+                3 do { nx = w - 1 - x; ny = h - 1 - y }
+                4 do { ny = h - 1 - y }
+                5 do { nx = y; ny = x }
+                6 do { nx = h - 1 - y; ny = x }
+                7 do { nx = h - 1 - y; ny = w - 1 - x }
+                8 do { nx = y; ny = w - 1 - x }
+                else { }
+            }
+            out.pixels[usize.from(ny) * usize.from(out.width) + usize.from(nx)]* = image.pixels[usize.from(y) * usize.from(w) + usize.from(x)]*;
+        }
+    }
+    copy mut&.drop(a);
+    return out;
+};
+
+dropped := proc(a: Allocator, image: *mut Image) -> ImageError {
+    image.drop(a);
+    return .out_of_memory;
+};

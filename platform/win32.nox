@@ -10,6 +10,7 @@ xinput := import("xinput.nox");
 hid := import("hid.nox");
 keymap := import("keymap.nox");
 wasapi := import("wasapi.nox");
+winshell := import("winshell.nox");
 
 export {
     Window,
@@ -140,6 +141,7 @@ extern "user32" SetTimer: proc.callconv(.winapi)(hwnd: Handle, id: usize, ms: u3
 extern "user32" KillTimer: proc.callconv(.winapi)(hwnd: Handle, id: usize) -> i32;
 WM_TIMER: u32 = 0x0113;
 WM_DEVICECHANGE: u32 = 0x0219;
+WM_DROPFILES: u32 = 0x0233;
 SOUND_TIMER: usize = 0x6d73;       // a quiet moment after devices change: then look
 extern "user32" GetDoubleClickTime: proc.callconv(.winapi)() -> u32;
 extern "user32" GetMessageTime: proc.callconv(.winapi)() -> i32;
@@ -273,6 +275,8 @@ State := struct {
     pads: pads.Pads = .{ },
     xinput: xinput.XInput = .{ },
     hid: hid.Hid = .{ },            // Sony's and Nintendo's pads (XInput doesn't see them)
+    file_list: types.FileList = .{ },   // the last drop or dialog's (Window.files)
+    drops: ?*mut winshell.Target = null,    // null: drops come as WM_DROPFILES
 };
 
 State.push := proc(this: *mut Self, e: Event) {
@@ -403,6 +407,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     // relative mouse motion, for capture
     mouse := RawInputDevice{ .usage_page = 1, .usage = 2, .flags = 0, .target = hwnd };
     _ = RegisterRawInputDevices(mouse&, 1, u32.from(RawInputDevice.size));
+    state*.drops = winshell.start_drops(hwnd, state*.file_list mut&);
     _ = ShowWindow(hwnd, 5);
     this := Self{ .state = state };
     if options.fullscreen {
@@ -421,6 +426,8 @@ Window.close := proc(this: *mut Self) {
     for icon: in state*.icons {
         if icon? => h: { _ = DestroyIcon(h) }
     }
+    winshell.stop_drops(state*.hwnd, state*.drops);
+    state*.file_list mut&.drop(std.heap.allocator);
     _ = SetWindowLongPtrW(state*.hwnd, GWLP_USERDATA, 0);
     _ = DestroyWindow(state*.hwnd);
     std.heap.allocator.destroy(state);
@@ -875,6 +882,11 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         s*.pads mut&.focus(s*.focused);
         s*.xinput mut&.update(s*.pads mut&, seconds());
         s*.hid mut&.update(s*.pads mut&, seconds());
+        if s*.drops? => t: {
+            // what a drag over the window said (OLE calls it while messages are taken)
+            dragged: [16]Event = undefined;
+            for e: in dragged&[0..t.take(dragged mut&[..])] { s.push(e*) }
+        }
         if !wait or s*.count > 0 or s*.pads.queued > 0 {
             break;
         }
@@ -1064,6 +1076,13 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             return 0;
         }
         WM_SYSCHAR do { return 0 }
+        WM_DROPFILES do {
+            // files dropped, when OLE's drop target couldn't be had
+            drop := Handle.from(wparam);
+            got := winshell.add_hdrop_at(s*.file_list mut&, drop);
+            if got? => at: { s.push(.{ .drop = at }) }
+            return 0;
+        }
         WM_DEVICECHANGE do {
             // devices came or went (any kind, a few times for one): once the
             // program has listed the sound devices, look again when it settles
@@ -1327,4 +1346,36 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
             return .out_of_memory;
         }
     }
+};
+
+// ---- drag and drop, file dialogs, links
+
+// What was dropped last, or chosen in the last file dialog.
+Window.files := proc(this: *mut Self) -> types.Files {
+    return this*.state*.file_list mut&.files(std.heap.allocator);
+};
+
+// The bytes of the `i`th file dropped (or chosen), allocated with `a`.
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    files := this.files();
+    if i >= files.paths.len { return .{ .file = "no such file"& } }
+    return std.fs.read_file(std.Stream.blocking(), a, files.paths[i]*).ok orelse return .{ .file = "can't read the file"& };
+};
+
+// Shows the system's open (or save) dialog; a `.chosen` event says when it
+// closed, and `files()` has what was chosen. Here it waits while the
+// dialog is open (it is modal: the window still redraws its frame).
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    s := this*.state;
+    got := winshell.choose(s*.hwnd, dialog, s*.file_list mut&);
+    s.push(.{ .chosen = got });
+    return .ok;
+};
+
+// Opens `url` (https://, mailto:, a file:...) with the program the system
+// opens it with: the browser for a web page.
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    _ = this;
+    if !winshell.open_link(url) { return .{ .window = "can't open the link"& } }
+    return .ok;
 };

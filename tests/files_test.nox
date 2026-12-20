@@ -1,0 +1,57 @@
+// What a drop or a file dialog hands over (platform/types.nox FileList):
+// text/uri-list as X and browsers drag it, %-escapes, hosts, links that
+// aren't files, text that isn't UTF-8.
+//
+//     nox run tests/files_test.nox
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+
+static failed: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    list: types.FileList = .{ };
+    defer list mut&.drop(a);
+
+    // two files (CRLF, a comment, an escaped space, localhost)
+    uris := "# from a file manager\r\nfile:///home/me/My%20Photo.png\r\nfile://localhost/tmp/a%2Fb%zz.txt\r\n"&;
+    check(list mut&.add_uri_list(a, uris), "uri list read"&);
+    files := list mut&.files(a);
+    check(files.paths.len == 2, "two paths"&);
+    if files.paths.len == 2 {
+        check(files.paths[0]*.eq("/home/me/My Photo.png"&), "escaped space"&);
+        check(files.paths[1]*.eq("/tmp/a/b%zz.txt"&), "escaped slash, a bad escape kept"&);
+    }
+    check(files.text.len == 0, "no text"&);
+
+    // links that aren't files, another host: text
+    list mut&.clear();
+    check(list mut&.add_uri_list(a, "https://example.org/\nfile://elsewhere/x\n"&), "links read"&);
+    files = list mut&.files(a);
+    check(files.paths.len == 0, "no paths from links"&);
+    check(files.text.eq("https://example.org/\nfile://elsewhere/x"&), "links as text"&);
+
+    // text, bytes that aren't UTF-8 replaced
+    list mut&.clear();
+    check(list mut&.add_text(a, "caf\xe9"&), "text added"&);
+    files = list mut&.files(a);
+    check(files.text.eq("caf\u{fffd}"&), "bad byte replaced"&);
+
+    // paths as they are (Windows, a page's names)
+    list mut&.clear();
+    _ = list mut&.add_path(a, "C:\\Users\\me\\a.txt"&);
+    _ = list mut&.add_path(a, "b.gif"&);
+    files = list mut&.files(a);
+    check(files.paths.len == 2 and files.paths[1]*.eq("b.gif"&), "paths added"&);
+
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

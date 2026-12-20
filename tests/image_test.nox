@@ -1,6 +1,7 @@
 // media.image: reads the files in tests/images/ (made by tests/make_images.py
 // with Pillow) and checks their pixels against the .rgba files beside
-// them; QOI written and read back.
+// them (JPEG within 3 levels of libjpeg's; GIF every frame); QOI written
+// and read back.
 std := import("std.nox");
 using std.prelude;
 image := import("../image.nox");
@@ -34,6 +35,76 @@ check := proc(a: std.mem.Allocator, name: *str, expect_name: *str) -> bool {
     }
 };
 
+// A JPEG: decoders round differently, so within 3 levels of libjpeg's
+// pixels (and 0.5 on average).
+check_near := proc(a: std.mem.Allocator, name: *str, expect_name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    want := std.fs.read_file(std.Stream.blocking(), a, expect_name).ok orelse return false;
+    defer a.free(want);
+    switch image.decode(a, bytes) {
+        .ok => pic: do {
+            p := pic;
+            defer p mut&.drop(a);
+            got := ([*]u8).from(p.pixels.ptr)[0..p.pixels.len * 4];
+            if got.len != want.len {
+                println(f"{name}: {p.width}x{p.height}, the wrong size");
+                return false;
+            }
+            worst: i32 = 0;
+            total: u64 = 0;
+            for g: in got, w: in want {
+                d := std.math.abs(i32.from(g*) - i32.from(w*));
+                worst = std.math.max(worst, d);
+                total += u64.from(u32.bitcast(d));
+            }
+            mean := f64.from(total) / f64.from(got.len);
+            if worst > 3 or mean > 0.5 {
+                println(f"{name}: {p.width}x{p.height}, pixels differ (at most {worst}, {mean} on average)");
+                return false;
+            }
+            println(f"{name}: {p.width}x{p.height} ok (at most {worst} off)");
+            return true;
+        }
+        .err => why: do {
+            println(f"{name}: {why.describe()}");
+            return false;
+        }
+    }
+};
+
+// A GIF: each frame's pixels, one after the other.
+check_frames := proc(a: std.mem.Allocator, name: *str, expect_name: *str, frames: usize, loops: u32) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    want := std.fs.read_file(std.Stream.blocking(), a, expect_name).ok orelse return false;
+    defer a.free(want);
+    switch image.gif.decode_frames(a, bytes) {
+        .ok => anim: do {
+            all := anim;
+            defer all mut&.drop(a);
+            if all.frames.len != frames or all.loops != loops {
+                println(f"{name}: {all.frames.len} frames playing {all.loops} times, not {frames} and {loops}");
+                return false;
+            }
+            size := all.frames[0]*.image.pixels.len * 4;
+            for f: in all.frames, i: in 0.. {
+                got := ([*]u8).from(f*.image.pixels.ptr)[0..size];
+                if want.len < (i + 1) * size or !got.eq(want[i * size..(i + 1) * size]) {
+                    println(f"{name}: frame {i} differs");
+                    return false;
+                }
+            }
+            println(f"{name}: {all.width}x{all.height}, {all.frames.len} frames ok");
+            return true;
+        }
+        .err => why: do {
+            println(f"{name}: {why.describe()}");
+            return false;
+        }
+    }
+};
+
 main := proc() -> i32 {
     a := std.heap.allocator;
     names := ["photo"&, "alpha"&, "small"&];
@@ -56,6 +127,17 @@ main := proc() -> i32 {
         expect := f"tests/images/{name}.png.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check(a, file, expect) { failed += 1 }
     }
+    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&];
+    for name: in jpegs {
+        file_buf: [128]u8 = undefined;
+        expect_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.jpg".write_to(file_buf mut&).ok orelse return 1;
+        expect := f"tests/images/{name}.jpg.rgba".write_to(expect_buf mut&).ok orelse return 1;
+        if !check_near(a, file, expect) { failed += 1 }
+    }
+    if !check(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&) { failed += 1 }
+    if !check_frames(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&, 1, 1) { failed += 1 }
+    if !check_frames(a, "tests/images/anim.gif"&, "tests/images/anim.gif.rgba"&, 4, 3) { failed += 1 }
     // QOI out and back
     pic := image.Image.new(a, 37, 21).ok orelse return 1;
     defer pic mut&.drop(a);

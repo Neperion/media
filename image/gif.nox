@@ -1,0 +1,362 @@
+// GIF: still and animated (GIF87a and GIF89a): LZW, global and local
+// palettes, transparency, interlaced frames, each frame's delay and how it
+// is cleared (disposal), the loop count (NETSCAPE2.0). Frames come whole:
+// each is the picture as it shows at that moment.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    decode,
+    decode_frames,
+    Animation,
+    Frame,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+CLEAR := Rgba{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+// A frame: the whole picture as it shows, for `delay` seconds.
+Frame := struct {
+    image: Image,
+    delay: f32,
+};
+
+Animation := struct {
+    width: u32,
+    height: u32,
+    frames: *mut []Frame,
+    loops: u32,                     // times it plays (0: forever)
+};
+
+Animation.drop := proc(this: *mut Self, a: Allocator) {
+    for f: in this*.frames { f*.image mut&.drop(a) }
+    a.free(this*.frames);
+    this* = undefined;
+};
+
+little16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
+};
+
+// The first frame.
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    anim := try decode_some(a, bytes, 1);
+    image := anim.frames[0]*.image;
+    a.free(anim.frames);
+    return image;
+};
+
+// Every frame.
+decode_frames := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Animation) {
+    return decode_some(a, bytes, 1 << 20);
+};
+
+decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageError, Animation) {
+    if bytes.len < 13 or !(bytes.starts_with("GIF87a"&) or bytes.starts_with("GIF89a"&)) {
+        return .unknown_format;
+    }
+    width := little16(bytes, 6);
+    height := little16(bytes, 8);
+    if width == 0 or height == 0 { return .{ .corrupt = "a GIF of no size"& } }
+    if u64.from(width) * u64.from(height) > 1 << 28 { return .too_large }
+    flags := bytes[10]*;
+    at: usize = 13;
+    global: [256]Rgba = [CLEAR].repeat(256);
+    global_size: usize = 0;
+    if flags & 0x80 != 0 {
+        global_size = usize.from(1) << usize.from((flags & 7) + 1);
+        if at + global_size * 3 > bytes.len { return .truncated }
+        read_palette(bytes[at..], global_size, global mut&);
+        at += global_size * 3;
+    }
+    frames := std.List(Frame){ };
+    canvas := try Image.new(a, width, height);
+    for p: in canvas.pixels { p* = CLEAR }
+    saved: ?Image = null;           // the canvas before a frame that restores it (disposal 3)
+    loops: u32 = 1;
+    // the next frame's control (GIF89a's graphic control extension)
+    delay: f32 = 0.0;
+    transparent: ?u8 = null;
+    disposal: u8 = 0;
+    // the last frame's, done before the next one is drawn
+    last_disposal: u8 = 0;
+    last_rect: [4]u32 = [0, 0, 0, 0];
+    failed: ?ImageError = null;
+    while at < bytes.len and frames.elems.len < most and failed == null {
+        kind := bytes[at]*;
+        at += 1;
+        if kind == 0x3b { break }                       // the end
+        if kind == 0x21 {
+            if at >= bytes.len { break }
+            label := bytes[at]*;
+            at += 1;
+            // its blocks, each with its length first, until an empty one
+            first := true;
+            while at < bytes.len {
+                n := usize.from(bytes[at]*);
+                at += 1;
+                if n == 0 { break }
+                if at + n > bytes.len {
+                    at = bytes.len;
+                    break;
+                }
+                block := bytes[at..at + n];
+                if first and label == 0xf9 and n >= 4 {
+                    disposal = (block[0]* >> 2) & 7;
+                    delay = f32.from(little16(block, 1)) / 100.0;
+                    transparent = block[3]* if block[0]* & 1 != 0 else null;
+                } else if first and label == 0xff and n == 11 and block.eq("NETSCAPE2.0"&) {
+                    if at + n + 4 <= bytes.len and bytes[at + n]* >= 3 and bytes[at + n + 1]* == 1 {
+                        count := little16(bytes, at + n + 2);
+                        loops = 0 if count == 0 else count + 1;
+                    }
+                }
+                first = false;
+                at += n;
+            }
+            continue;
+        }
+        if kind != 0x2c {
+            if frames.elems.len > 0 { break }           // junk after the frames: keep them
+            failed = .{ .corrupt = "a GIF block of no kind"& };
+            break;
+        }
+        // a frame: where, its palette, its LZW data
+        if at + 9 > bytes.len {
+            failed = .truncated;
+            break;
+        }
+        x := little16(bytes, at);
+        y := little16(bytes, at + 2);
+        w := little16(bytes, at + 4);
+        h := little16(bytes, at + 6);
+        f := bytes[at + 8]*;
+        at += 9;
+        palette := global;
+        size := global_size;
+        if f & 0x80 != 0 {
+            size = usize.from(1) << usize.from((f & 7) + 1);
+            if at + size * 3 > bytes.len {
+                failed = .truncated;
+                break;
+            }
+            palette = [CLEAR].repeat(256);
+            read_palette(bytes[at..], size, palette mut&);
+            at += size * 3;
+        }
+        if at >= bytes.len {
+            failed = .truncated;
+            break;
+        }
+        min_code := bytes[at]*;
+        at += 1;
+        indices := std.mem.empty(u8);
+        if a.alloc(u8, usize.from(w) * usize.from(h)).ok => got: {
+            indices = got;
+        } else {
+            failed = .out_of_memory;
+            break;
+        }
+        defer a.free(indices);
+        // (a short frame keeps what it had: browsers show what came)
+        at = lzw(bytes, at, min_code, indices);
+        // the last frame's disposal, then this one over the canvas
+        if last_disposal == 2 {
+            fill(canvas mut&, last_rect, CLEAR);
+        } else if last_disposal == 3 {
+            if saved? => s: { std.mem.copy(canvas.pixels, s.pixels) }
+        }
+        if disposal == 3 {
+            if saved == null {
+                if Image.new(a, width, height).ok => s: { saved = s }
+            }
+            if saved? => s: { std.mem.copy(s.pixels, canvas.pixels) }
+        }
+        interlaced := f & 0x40 != 0;
+        for row: in 0..h {
+            dy := y + interlaced_row(row, h) if interlaced else y + row;
+            if dy >= height { continue }
+            for col: in 0..w {
+                dx := x + col;
+                if dx >= width { continue }
+                i := indices[usize.from(row) * usize.from(w) + usize.from(col)]*;
+                if transparent? => t: { if i == t { continue } }
+                canvas.pixels[usize.from(dy) * usize.from(width) + usize.from(dx)]* = palette[usize.from(i)];
+            }
+        }
+        // the frame: a copy of the canvas
+        copy := canvas;
+        if Image.new(a, width, height).ok => got: {
+            copy = got;
+        } else {
+            failed = .out_of_memory;
+            break;
+        }
+        std.mem.copy(copy.pixels, canvas.pixels);
+        // (as browsers do: under 20 ms means 100 ms)
+        shown := delay if delay >= 0.02 else 0.1;
+        if !frames mut&.append(a, .{ .image = copy, .delay = shown }).ok {
+            copy mut&.drop(a);
+            failed = .out_of_memory;
+            break;
+        }
+        last_disposal = disposal;
+        last_rect = [x, y, w, h];
+        delay = 0.0;
+        transparent = null;
+        disposal = 0;
+    }
+    canvas mut&.drop(a);
+    if saved? => s: {
+        copy := s;
+        copy mut&.drop(a);
+    }
+    if frames.elems.len == 0 or failed != null {
+        for fr: in frames.elems { fr*.image mut&.drop(a) }
+        frames mut&.drop(a);
+        if failed? => e: { return e }
+        return .{ .corrupt = "a GIF with no frames"& };
+    }
+    list := frames mut&.to_owned_slice(a).ok orelse return .out_of_memory;
+    return Animation{ .width = width, .height = height, .frames = list, .loops = loops };
+};
+
+read_palette := proc(b: *[]u8, n: usize, out: *mut [256]Rgba) {
+    for i: in 0..n {
+        out*[i] = .{ .r = b[i * 3]*, .g = b[i * 3 + 1]*, .b = b[i * 3 + 2]*, .a = 255 };
+    }
+};
+
+fill := proc(image: *mut Image, rect: [4]u32, colour: Rgba) {
+    for y: in rect[1]..std.math.min(rect[1] + rect[3], image*.height) {
+        for x: in rect[0]..std.math.min(rect[0] + rect[2], image*.width) {
+            image*.pixels[usize.from(y) * usize.from(image*.width) + usize.from(x)]* = colour;
+        }
+    }
+};
+
+// Where the n-th row stored goes in an interlaced frame: every 8th from 0,
+// every 8th from 4, every 4th from 2, every 2nd from 1.
+interlaced_row := proc(n: u32, h: u32) -> u32 {
+    pass1 := (h + 7) / 8;
+    pass2 := (h + 3) / 8;
+    pass3 := (h + 1) / 4;
+    if n < pass1 { return n * 8 }
+    if n < pass1 + pass2 { return (n - pass1) * 8 + 4 }
+    if n < pass1 + pass2 + pass3 { return (n - pass1 - pass2) * 4 + 2 }
+    return (n - pass1 - pass2 - pass3) * 2 + 1;
+};
+
+// The frame's LZW data (in sub-blocks from `at`) into `out` (indices; what
+// it doesn't reach stays 0). Where the data ends.
+lzw := proc(bytes: *[]u8, start: usize, min_code: u8, out: *mut []u8) -> usize {
+    for o: in out { o* = 0 }
+    if min_code < 1 or min_code > 11 {
+        return skip_blocks(bytes, start);
+    }
+    prefix: [4096]u16 = undefined;
+    suffix: [4096]u8 = undefined;
+    first_of: [4096]u8 = undefined;
+    stack: [4097]u8 = undefined;
+    clear := u32.from(1) << u32.from(min_code);
+    for i: in 0..clear {
+        prefix[i] = 0xffff;
+        suffix[i] = u8.truncate(i);
+        first_of[i] = u8.truncate(i);
+    }
+    next := clear + 2;
+    size := u32.from(min_code) + 1;
+    old: ?u32 = null;
+    acc: u32 = 0;
+    count: u32 = 0;
+    written: usize = 0;
+    at := start;
+    left: usize = 0;                // bytes left in this sub-block
+    done := false;
+    while !done {
+        // enough bits for a code
+        while count < size {
+            if left == 0 {
+                if at >= bytes.len { return at }
+                left = usize.from(bytes[at]*);
+                at += 1;
+                if left == 0 { return at }          // the blocks ended before the end code
+            }
+            if at >= bytes.len { return at }
+            acc |= u32.from(bytes[at]*) << count;
+            at += 1;
+            left -= 1;
+            count += 8;
+        }
+        code := acc & ((u32.from(1) << size) - 1);
+        acc >>= size;
+        count -= size;
+        if code == clear {
+            next = clear + 2;
+            size = u32.from(min_code) + 1;
+            old = null;
+            continue;
+        }
+        if code == clear + 1 {
+            done = true;
+            continue;
+        }
+        // the code's string, from its end
+        n: usize = 0;
+        c := code;
+        if old? => o: {
+            if code > next or code == next and next >= 4096 {
+                done = true;                        // a code not made yet
+                continue;
+            }
+            if code == next {
+                stack[0] = first_of[o];            // the old string and its own first byte
+                n = 1;
+                c = o;
+            }
+        } else if code >= clear {
+            done = true;
+            continue;
+        }
+        while c != 0xffff and n < stack.len {
+            stack[n] = suffix[c];
+            n += 1;
+            c = u32.from(prefix[c]);
+        }
+        // written in order
+        while n > 0 {
+            n -= 1;
+            if written < out.len {
+                out[written]* = stack[n];
+                written += 1;
+            }
+        }
+        if old? => o: {
+            if next < 4096 {
+                prefix[next] = u16.truncate(o);
+                suffix[next] = first_of[code] if code < next else first_of[o];
+                first_of[next] = first_of[o];
+                next += 1;
+                if next == u32.from(1) << size and size < 12 { size += 1 }
+            }
+        }
+        old = code;
+    }
+    return skip_blocks(bytes, at + left);
+};
+
+// Past the rest of a frame's sub-blocks (from `at`, at a block's length).
+skip_blocks := proc(bytes: *[]u8, start: usize) -> usize {
+    at := start;
+    while at < bytes.len {
+        n := usize.from(bytes[at]*);
+        at += 1 + n;
+        if n == 0 { break }
+    }
+    return std.math.min(at, bytes.len);
+};

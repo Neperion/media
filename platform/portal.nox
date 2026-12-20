@@ -1,0 +1,278 @@
+// The desktop portal (xdg-desktop-portal) over D-Bus (dbus.nox): the open
+// and save dialogs of the desktop the person uses (GNOME's, KDE's...),
+// also from a Flatpak or Snap, and opening links. A dialog answers later,
+// as a Response signal on the request it made: the window waits for it
+// with its other events. With no portal: zenity or kdialog for dialogs
+// (while they're open the program waits), xdg-open for links.
+std := import("std.nox");
+using std.prelude;
+dbus := import("dbus.nox");
+types := import("types.nox");
+
+export {
+    Portal,
+    encode_open,
+    read_response,
+    zenity_args,
+}
+
+DESKTOP := "org.freedesktop.portal.Desktop"&;
+DESKTOP_PATH := "/org/freedesktop/portal/desktop"&;
+CHOOSER := "org.freedesktop.portal.FileChooser"&;
+REQUEST := "org.freedesktop.portal.Request"&;
+
+Portal := struct {
+    bus: dbus.Bus = .{ },
+    tried: bool = false,                // connected (or found there is no session bus)
+    serial: u32 = 0,                    // the dialog call waiting for its request's path
+    request: std.List(u8) = .{ },       // the request a dialog answers on (its path)
+    waiting: bool = false,              // a dialog is open
+    tokens: u32 = 0,
+};
+
+// The session bus: DBUS_SESSION_BUS_ADDRESS, else the user's bus socket.
+Portal.connect := proc(this: *mut Self) -> bool {
+    if this*.bus.fd >= 0 { return true }
+    if this*.tried { return false }
+    this*.tried = true;
+    if std.os.getenv("DBUS_SESSION_BUS_ADDRESS"&)? => address: {
+        if dbus.Bus.connect(address)? => bus: { this*.bus = bus }
+    } else if std.os.getenv("XDG_RUNTIME_DIR"&)? => dir: {
+        address := f"unix:path={dir#s}/bus".allocate(std.heap.allocator).ok orelse return false;
+        defer std.heap.allocator.free(address);
+        if dbus.Bus.connect(address)? => bus: { this*.bus = bus }
+    }
+    if this*.bus.fd < 0 { return false }
+    // the portal's answers, whichever request they are for
+    match := "type='signal',interface='org.freedesktop.portal.Request',member='Response'"&;
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text(match);
+    if this*.bus mut&.call_wait("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "AddMatch"&, "s"&, body.bytes.elems, 1000)? => m: {
+        copy := m;
+        copy mut&.free();
+    }
+    return true;
+};
+
+Portal.close := proc(this: *mut Self) {
+    this*.bus mut&.close();
+    this*.request mut&.drop(std.heap.allocator);
+    this* = .{ };
+};
+
+// The bus's socket while a dialog is open (for the window's poll), or -1.
+Portal.fd := proc(this: *Self) -> i32 {
+    return this*.bus.fd if this*.waiting else -1;
+};
+
+// Asks for a dialog; false when there is no portal (use the fallback).
+// `parent`: "x11:<window id in hex>".
+Portal.open := proc(this: *mut Self, parent: *[]u8, dialog: types.FileDialog) -> bool {
+    if !this.connect() { return false }
+    this*.tokens += 1;
+    token_text := f"media{this*.tokens}".allocate(std.heap.allocator).ok orelse return false;
+    defer std.heap.allocator.free(token_text);
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    encode_open(body mut&, parent, token_text, dialog);
+    member: *[]u8 = "SaveFile"& if dialog.save else "OpenFile"&;
+    reply := this*.bus mut&.call_wait(DESKTOP, DESKTOP_PATH, CHOOSER, member, "ssa{sv}"&, body.bytes.elems, 2000)? orelse return false;
+    copy := reply;
+    defer copy mut&.free();
+    r := reply&.reader();
+    path := r mut&.text();
+    if !r.ok or path.len == 0 { return false }
+    this*.request mut&.clear();
+    _ = this*.request mut&.extend(std.heap.allocator, path);
+    this*.waiting = true;
+    return true;
+};
+
+// Opens a link through the portal (the desktop's way, from a sandbox
+// too); false when there is no portal or it refused.
+Portal.open_uri := proc(this: *mut Self, parent: *[]u8, url: *[]u8) -> bool {
+    if !this.connect() { return false }
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text(parent);
+    body mut&.text(url);
+    dict := begin_array(body mut&, 8);
+    end_array(body mut&, dict);
+    reply := this*.bus mut&.call_wait(DESKTOP, DESKTOP_PATH, "org.freedesktop.portal.OpenURI"&, "OpenURI"&, "ssa{sv}"&, body.bytes.elems, 2000)? orelse return false;
+    copy := reply;
+    copy mut&.free();
+    return true;
+};
+
+// The dialog's answer, once it came: whether files were chosen (put in
+// `files`). Null while it is open.
+Portal.answer := proc(this: *mut Self, files: *mut types.FileList) -> ?bool {
+    if !this*.waiting { return null }
+    while this*.bus mut&.next()? => m: {
+        copy := m;
+        defer copy mut&.free();
+        if m.kind == dbus.SIGNAL and m.member.eq("Response"&) and m.path.eq(this*.request.elems) {
+            this*.waiting = false;
+            files.clear();
+            return read_response(m.body, files);
+        }
+    }
+    if this*.bus.fd < 0 {
+        this*.waiting = false;              // the bus went away
+        return false;
+    }
+    return null;
+};
+
+// Response(u response, a{sv} results): 0 is chosen; "uris" (as) the files.
+read_response := proc(body: *[]u8, files: *mut types.FileList) -> bool {
+    r := dbus.Reader{ .bytes = body };
+    response := r mut&.u32();
+    if response != 0 { return false }
+    length := usize.from(r mut&.u32());
+    r mut&.align(8);
+    end := r.at + length;
+    a := std.heap.allocator;
+    while r.at < end and r.ok {
+        r mut&.align(8);
+        key := r mut&.text();
+        kind := r mut&.signature();
+        if key.eq("uris"&) and kind.eq("as"&) {
+            n := usize.from(r mut&.u32());
+            stop := r.at + n;
+            while r.at < stop and r.ok {
+                uri := r mut&.text();
+                _ = files.add_uri_list(a, uri);
+            }
+        } else {
+            r mut&.skip(kind);
+        }
+    }
+    return r.ok and files*.ends.elems.len > 0;
+};
+
+// OpenFile(s parent_window, s title, a{sv} options), SaveFile the same.
+encode_open := proc(w: *mut dbus.Writer, parent: *[]u8, token: *[]u8, dialog: types.FileDialog) {
+    w.text(parent);
+    title: *[]u8 = dialog.title if dialog.title.len > 0 else ("Save"& if dialog.save else "Open"&);
+    w.text(title);
+    dict := begin_array(w, 8);
+    entry(w, "handle_token"&, "s"&);
+    w.text(token);
+    if !dialog.save {
+        entry(w, "multiple"&, "b"&);
+        w.boolean(dialog.multiple);
+        entry(w, "directory"&, "b"&);
+        w.boolean(dialog.folder);
+    } else if dialog.name.len > 0 {
+        entry(w, "current_name"&, "s"&);
+        w.text(dialog.name);
+    }
+    if dialog.filters.len > 0 {
+        // a(sa(us)): each filter's name, then its globs (0: a glob)
+        entry(w, "filters"&, "a(sa(us))"&);
+        list := begin_array(w, 8);
+        for f: in dialog.filters {
+            w.align(8);
+            w.text(f*.name);
+            globs := begin_array(w, 8);
+            ps := split_patterns(f*.patterns);
+            for glob: in ps.parts&[0..ps.count] {
+                if glob*.len == 0 { continue }
+                w.align(8);
+                w.u32(0);
+                w.text(glob*);
+            }
+            end_array(w, globs);
+        }
+        end_array(w, list);
+    }
+    end_array(w, dict);
+};
+
+// "*.png;*.jpg" in its parts (at most 16).
+split_patterns := proc(patterns: *[]u8) -> Patterns {
+    out := Patterns{ };
+    at: usize = 0;
+    while at <= patterns.len and out.count < out.parts.len {
+        end := at;
+        while end < patterns.len and patterns[end]* != ';' { end += 1 }
+        part := patterns[at..end];
+        while part.len > 0 and part[0]* == ' ' { part = part[1..] }
+        out.parts[out.count] = part;
+        out.count += 1;
+        at = end + 1;
+    }
+    return out;
+};
+
+Patterns := struct {
+    parts: [16]*[]u8 = [""&].repeat(16),
+    count: usize = 0,
+};
+
+// An array: its length (filled in by end_array), then its elements from
+// the first one's alignment.
+ArrayStart := struct { length_at: usize, first: usize };
+
+begin_array := proc(w: *mut dbus.Writer, element_align: usize) -> ArrayStart {
+    w.u32(0);
+    length_at := w*.bytes.elems.len - 4;
+    w.align(element_align);
+    return .{ .length_at = length_at, .first = w*.bytes.elems.len };
+};
+
+end_array := proc(w: *mut dbus.Writer, start: ArrayStart) {
+    n := u32.truncate(w*.bytes.elems.len - start.first);
+    b := w*.bytes.elems;
+    for i: in 0..4 { b[start.length_at + i]* = u8.truncate(n >> u32.truncate(i * 8)) }
+};
+
+// A dict entry of a{sv}: its key, then its value's signature (the value
+// follows).
+entry := proc(w: *mut dbus.Writer, key: *[]u8, kind: *[]u8) {
+    w.align(8);
+    w.text(key);
+    w.signature(kind);
+};
+
+// The fallback: zenity's arguments for the dialog (kdialog's differ: see
+// x11.nox).
+zenity_args := proc(a: std.mem.Allocator, dialog: types.FileDialog, out: *mut std.List(*[]u8), owned: *mut std.List(*mut str)) {
+    _ = out.append(a, "zenity"&);
+    _ = out.append(a, "--file-selection"&);
+    _ = out.append(a, "--separator=\n"&);
+    if dialog.save {
+        _ = out.append(a, "--save"&);
+        _ = out.append(a, "--confirm-overwrite"&);
+        if dialog.name.len > 0 {
+            if f"--filename={dialog.name}".allocate(a).ok => s: {
+                _ = owned.append(a, s);
+                _ = out.append(a, s);
+            }
+        }
+    }
+    if dialog.multiple and !dialog.save { _ = out.append(a, "--multiple"&) }
+    if dialog.folder and !dialog.save { _ = out.append(a, "--directory"&) }
+    if dialog.title.len > 0 {
+        if f"--title={dialog.title}".allocate(a).ok => s: {
+            _ = owned.append(a, s);
+            _ = out.append(a, s);
+        }
+    }
+    for f: in dialog.filters {
+        // "Images | *.png *.jpg"
+        globs := std.List(u8){ };
+        defer globs mut&.drop(a);
+        ps := split_patterns(f*.patterns);
+        for glob: in ps.parts&[0..ps.count] {
+            if globs.elems.len > 0 { _ = globs mut&.append(a, ' ') }
+            _ = globs mut&.extend(a, glob*);
+        }
+        if f"--file-filter={f*.name} | {globs.elems#s}".allocate(a).ok => s: {
+            _ = owned.append(a, s);
+            _ = out.append(a, s);
+        }
+    }
+};
