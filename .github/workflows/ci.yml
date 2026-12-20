@@ -44,6 +44,7 @@ jobs:
           nox run tests/sound_test.nox
           nox run tests/text_test.nox
           nox run tests/shape_test.nox
+          nox run tests/vary_test.nox
           nox run tests/pads_test.nox
           nox run tests/hid_test.nox
           nox run tests/cursor_test.nox

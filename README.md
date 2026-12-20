@@ -22,7 +22,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 |---|---|---|
 | `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), Ogg Opus (SILK, CELT and hybrid, up to 255 channels, as libopus decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
-| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
+| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType, CFF or CFF2 outlines, collections, variable fonts): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
 `media.text`; a program that wants only one of them imports its file
@@ -773,10 +773,32 @@ if atlas.changed { upload(atlas.pixels); atlas.changed = false }
 
 Fonts with TrueType outlines (.ttf) and with CFF outlines (.otf, Type 2
 charstrings: subroutines, CID-keyed fonts) are read, alone or in a
-collection (.ttc: `text.font_count(bytes)`, `Font.parse_index(bytes, i)`);
-CFF2 (variable fonts) isn't yet. Kerning comes from the kern table
-or from GPOS pair adjustments (its 'kern' feature). A damaged font gives an
-error or draws wrong, never reads outside its bytes (fuzzed in `-O safe`).
+collection (.ttc: `text.font_count(bytes)`, `Font.parse_index(bytes, i)`).
+Kerning comes from the kern table or from GPOS pair adjustments (its
+'kern' feature). A damaged font gives an error or draws wrong, never reads
+outside its bytes (fuzzed in `-O safe`).
+
+A variable font holds a whole family, thin to black, narrow to wide, its
+glyphs moving along axes. Put it where you want it; outlines, advances,
+line spacing, kerning and shaping follow:
+
+```nox
+for i: in 0..font&.axis_count() {
+    axis := font&.axis(i)?;                  // .tag ('wght'), .min, .default, .max
+}
+font mut&.set_variations([text.Variation{ .axis = "wght"&, .value = 650.0 }, text.Variation{ .axis = "wdth"&, .value = 80.0 }]&);
+_ = font mut&.use_instance(3);               // or one of its named instances ("Bold Condensed")
+```
+
+Read: fvar's axes and instances, avar's curves (version 1), gvar's glyph
+variations for TrueType outlines (shared and private points, inferred
+deltas, composite glyphs' components moved, the phantom points that give
+advances without HVAR), CFF2 outlines and their blends, HVAR's advances,
+MVAR's line spacing, GDEF's deltas for GPOS (kerning, anchors) and the
+feature variations of GSUB and GPOS ('rvrn' first). Normalized as
+HarfBuzz does it, rounding included; `tests/vary_test.nox` checks
+against it. Not read: avar version 2, vertical metrics (VVAR), hinting
+(cvar).
 
 Colour glyphs (emoji) come as pictures: PNG bitmaps (CBDT, as Noto Color
 Emoji has them; sbix, as Apple Color Emoji) scaled to the size asked, and
@@ -834,7 +856,7 @@ Bold and in FreeSans and FreeSerif give HarfBuzz's glyphs exactly. Not
 yet: the scripts HarfBuzz gives its Universal Shaping Engine (Sinhala,
 Tibetan, Javanese and others) or its Khmer, Myanmar and Thai shapers,
 placing marks when a font has no rules for them, explicit embeddings and
-isolates (taken as neutrals), variable fonts.
+isolates (taken as neutrals).
 
 Drawing is exact-area anti-aliasing (font-rs's method), with no hinting.
 
@@ -905,7 +927,7 @@ headless Chrome and keeps a picture of it.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
-- `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
+- `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `variations.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
 - `examples/clipboard.nox`: copy and paste from the command line.
@@ -936,6 +958,12 @@ headless Chrome and keeps a picture of it.
 - `tests/shape_test.nox`: shaping against HarfBuzz with cut-down Noto fonts
   (`tests/shapes/`, written with the references by `tests/make_shape_refs.py`;
   OFL in `LICENSE-Noto.txt`), and bidi order against python-bidi.
+- `tests/vary_test.nox`: variable fonts against HarfBuzz at 30 places on
+  their axes: normalized coordinates, line spacing, every glyph's advance,
+  area and box (points too for some), shaped text; cut-down Inter (also
+  without HVAR), Noto Sans (also with feature variations added) and
+  Source Sans 3 (CFF2) in `tests/vary/`, written with the references by
+  `tests/make_var_refs.py` (OFL: `tests/vary/LICENSE-*.txt`).
 - `tests/pads_test.nox`: gamepad state and evdev's codes, from made-up input;
   joysticks as SDL numbers them (an Xbox 360 pad, a wheel), SDL's guess
   for unmapped pads, a joystick turned into a gamepad.
@@ -979,7 +1007,7 @@ headless Chrome and keeps a picture of it.
 ## Testing without a screen
 
 Tests: `nox run tests/image_test.nox`, `nox run tests/sound_test.nox`,
-`nox run tests/text_test.nox`, `nox run tests/shape_test.nox`,
+`nox run tests/text_test.nox`, `nox run tests/shape_test.nox`, `nox run tests/vary_test.nox`,
 `nox run tests/pads_test.nox` (from the
 repository's root).
 

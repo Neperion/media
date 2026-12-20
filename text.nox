@@ -1,5 +1,6 @@
 // media.text: fonts read and drawn, in Nox: TrueType and OpenType fonts
 // (TrueType or CFF outlines; collections), glyphs drawn anti-aliased,
+// variable fonts put anywhere on their axes (gvar, CFF2, HVAR, MVAR),
 // colour glyphs (emoji: CBDT, sbix, COLR), a glyph atlas, simple line
 // layout, the system's fallback fonts found by name. Usable without the
 // rest of the media library.
@@ -24,6 +25,9 @@ system := import("text/system.nox");
 
 export {
     Font,
+    Axis,
+    Variation,
+    MAX_AXES,
     TextError,
     PathCmd,
     Outline,
@@ -58,6 +62,9 @@ export {
 }
 
 Font := truetype.Font;
+Axis := truetype.Axis;
+Variation := truetype.Variation;
+MAX_AXES := truetype.MAX_AXES;
 TextError := types.TextError;
 PathCmd := types.PathCmd;
 Outline := types.Outline;

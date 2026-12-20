@@ -20,6 +20,7 @@ std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
 truetype := import("truetype.nox");
+variations := import("variations.nox");
 tables := import("tables.nox");
 indic_tables := import("indic_tables.nox");
 
@@ -122,6 +123,7 @@ POSITIONS := [
     Want{ .name = "mark"&, .mask = GLOBAL }, Want{ .name = "mkmk"&, .mask = GLOBAL },
 ];
 KERNING := [Want{ .name = "kern"&, .mask = GLOBAL }];
+VARIANTS := [Want{ .name = "rvrn"&, .mask = GLOBAL }];      // a variable font's glyphs for where it is, before all else
 
 // Where things are in the font, and the glyphs being shaped.
 Shaper := struct {
@@ -138,6 +140,7 @@ Shaper := struct {
     depth: u32 = 0,
     budget: usize = 4096,       // nested lookups left to apply (a damaged font's rules can call each other without end)
     per_syllable: bool = false, // Indic: rules don't reach past a syllable
+    required: bool = false,     // the language system's required feature is collected (in the first stage, as HarfBuzz has it)
     indic: bool = false,
     rtl: bool = false,
     mask: u32 = 0,              // the lookup's: the glyphs it takes in must have it too
@@ -205,6 +208,18 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
     if script == tag("arab"&) or script == tag("syrc"&) { s mut&.join() }
 
     // substitutions
+    if find_table(b, font*.dir, "GSUB"&)? => gsub: {
+        (at:, _) = gsub;
+        refs: List(LookupRef) = .{ };
+        defer refs mut&.drop(a);
+        s.required = true;
+        try s mut&.collect(at, script, options.language, VARIANTS[..]&, refs mut&);
+        s.required = false;
+        sort_refs(refs.elems);
+        s.lookups = offset(b, at, at + 8);
+        s.gsub = true;
+        for r: in refs.elems { try s mut&.apply_lookup(r*.index, r*.mask) }
+    }
     if config? => c: {
         try s mut&.shape_indic(c, script, options);
     } else if find_table(b, font*.dir, "GSUB"&)? => gsub: {
@@ -228,7 +243,9 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
         (at:, _) = gpos;
         refs: List(LookupRef) = .{ };
         defer refs mut&.drop(a);
+        s.required = true;
         try s mut&.collect(at, script, options.language, POSITIONS[..]&, refs mut&);
+        s.required = false;
         n := refs.elems.len;
         if options.kerning { try s mut&.collect(at, script, options.language, KERNING[..]&, refs mut&) }
         kerned = refs.elems.len > n;
@@ -385,9 +402,12 @@ Shaper.collect := proc(this: *mut Self, table: usize, script: u32, language: u32
         mask: u32 = 0;
         whole := true;
         for w: in want { if tag(w*.name) == name { mask = w*.mask; whole = w*.whole } }
-        if k == count and mask == 0 { mask = GLOBAL }
+        if k == count and mask == 0 and this*.required { mask = GLOBAL }
         if mask == 0 { continue }
         feature := features + usize.from(u16_at(b, rec + 4));
+        // (a variable font may have other lookups for it where it is on its axes)
+        alt := variations.feature_substitution(b, table, index, this*.font.position());
+        if alt != 0 { feature = alt }
         for j: in 0..usize.from(u16_at(b, feature + 2)) {
             lookup := u16_at(b, feature + 4 + j * 2);
             merged := false;
@@ -747,7 +767,7 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
         vf := u16_at(b, sub + 4);
         at := sub + 6 if format == 1 else sub + 8 + usize.from(cov) * value_size(vf);
         if format == 2 and cov >= u16_at(b, sub + 6) { return null }
-        this.add_value(i, vf, at);
+        this.add_value(i, vf, at, sub);
         return i + 1;
     }
     if t == 2 {
@@ -770,8 +790,8 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
                 if rec + size > b.len { return null }
                 other := u16_at(b, rec);
                 if other < second { lo = mid + 1 } else if other > second { hi = mid } else {
-                    this.add_value(i, vf1, rec + 2);
-                    this.add_value(j, vf2, rec + 2 + s1);
+                    this.add_value(i, vf1, rec + 2, set);
+                    this.add_value(j, vf2, rec + 2 + s1, set);
                     return j + 1 if vf2 != 0 else j;
                 }
             }
@@ -782,8 +802,8 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
             c2 := class_of(b, offset(b, sub, sub + 10), second);
             if c1 >= u16_at(b, sub + 12) or c2 >= u16_at(b, sub + 14) { return null }
             rec := sub + 16 + usize.from(c1 * u16_at(b, sub + 14) + c2) * (s1 + s2);
-            this.add_value(i, vf1, rec);
-            this.add_value(j, vf2, rec + s1);
+            this.add_value(i, vf1, rec, sub);
+            this.add_value(j, vf2, rec + s1, sub);
             return j + 1 if vf2 != 0 else j;
         }
         return null;
@@ -831,10 +851,12 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
         g*.chain = -1;
         g*.x = 0.0;     // (the attachment sets where it is; what moves it later adds)
         g*.y = 0.0;
-        g*.dx = f32.from(i16_at(b, anchor + 2) - i16_at(b, manchor + 2));
+        ba := this.anchor(anchor);
+        ma := this.anchor(manchor);
+        g*.dx = ba[0] - ma[0];
         // (up and down, where the base is now: what moves it later doesn't
         // move the mark, as HarfBuzz has it)
-        g*.dy = f32.from(i16_at(b, anchor + 4) - i16_at(b, manchor + 4)) + this.height_of(j);
+        g*.dy = ba[1] - ma[1] + this.height_of(j);
         return i + 1;
     }
     if t == 3 and format == 1 { return this.cursive(lookup, sub, i) }
@@ -857,10 +879,12 @@ Shaper.cursive := proc(this: *mut Self, lookup: usize, sub: usize, j: usize) -> 
     if prev_cov >= count { return null }
     exit := offset(b, sub, sub + 8 + usize.from(prev_cov) * 4);
     if exit == 0 { return null }
-    exit_x := f32.from(i16_at(b, exit + 2));
-    exit_y := f32.from(i16_at(b, exit + 4));
-    entry_x := f32.from(i16_at(b, entry + 2));
-    entry_y := f32.from(i16_at(b, entry + 4));
+    exit_at := this.anchor(exit);
+    entry_at := this.anchor(entry);
+    exit_x := exit_at[0];
+    exit_y := exit_at[1];
+    entry_x := entry_at[0];
+    entry_y := entry_at[1];
     gi := this*.glyphs.elems[i];
     gj := this*.glyphs.elems[j];
     if this*.rtl {
@@ -960,14 +984,39 @@ value_size := proc(format: u32) -> usize {
     return n;
 };
 
-// A value record's placement and advance, added to glyph `i`.
-Shaper.add_value := proc(this: *mut Self, i: usize, format: u32, at: usize) {
+// A value record's placement and advance, added to glyph `i`; its device
+// tables (a variable font's deltas) are from `base`.
+Shaper.add_value := proc(this: *mut Self, i: usize, format: u32, at: usize, base: usize) {
     b := this*.b;
     g := this*.glyphs.elems[i];
     p := at;
     if format & 1 != 0 { g*.x += f32.from(i16_at(b, p)); p += 2 }
     if format & 2 != 0 { g*.y += f32.from(i16_at(b, p)); p += 2 }
     if format & 4 != 0 { g*.advance += f32.from(i16_at(b, p)); p += 2 }
+    if format & 8 != 0 { p += 2 }
+    if format & 0xf0 == 0 or !this*.font*.varied { return }
+    device := proc(k: usize) -> f32 {
+        off := usize.from(u16_at(b, p + k * 2));
+        return this*.font.device_delta(base + off if off != 0 else 0);
+    };
+    k: usize = 0;
+    if format & 0x10 != 0 { g*.x += device(k); k += 1 }
+    if format & 0x20 != 0 { g*.y += device(k); k += 1 }
+    if format & 0x40 != 0 { g*.advance += device(k); k += 1 }
+};
+
+// An anchor's point (format 3: moved by its device tables in a variable font).
+Shaper.anchor := proc(this: *Self, at: usize) -> [2]f32 {
+    b := this*.b;
+    x := f32.from(i16_at(b, at + 2));
+    y := f32.from(i16_at(b, at + 4));
+    if u16_at(b, at) == 3 and this*.font*.varied {
+        xd := usize.from(u16_at(b, at + 6));
+        yd := usize.from(u16_at(b, at + 8));
+        x += this*.font.device_delta(at + xd if xd != 0 else 0);
+        y += this*.font.device_delta(at + yd if yd != 0 else 0);
+    }
+    return [x, y];
 };
 
 // ------------------------------------------------------------ context
