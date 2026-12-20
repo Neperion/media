@@ -1,0 +1,87 @@
+// A camera's pictures into media's pixels (0xFFRRGGBB, rows from the
+// top, as `Window.present` takes them): YUYV (4:2:2, what most webcams
+// send uncompressed), Motion JPEG (one JPEG a picture, for the bigger
+// sizes), and BGRX (what Windows' source reader gives when asked for
+// RGB32, rows from the top or the bottom).
+std := import("std.nox");
+using std.prelude;
+jpeg := import("../image/jpeg.nox");
+
+export {
+    yuyv,
+    bgrx,
+    mjpeg,
+    rgb_of,
+}
+
+clamp8 := proc(v: i32) -> u32 {
+    return u32.bitcast(std.math.clamp(v, 0, 255));
+};
+
+// One pixel from Y'CbCr (BT.601, studio range: what webcams send).
+rgb_of := proc(y: u8, u: u8, v: u8) -> u32 {
+    c := 298 * (i32.from(y) - 16);
+    d := i32.from(u) - 128;
+    e := i32.from(v) - 128;
+    r := clamp8((c + 409 * e + 128) >> 8);
+    g := clamp8((c - 100 * d - 208 * e + 128) >> 8);
+    b := clamp8((c + 516 * d + 128) >> 8);
+    return 0xff000000 | r << 16 | g << 8 | b;
+};
+
+// YUYV: Y0 U Y1 V for each two pixels; `stride` bytes a row.
+yuyv := proc(src: *[]u8, width: u32, height: u32, stride: usize, out: *mut []u32) -> bool {
+    w := usize.from(width);
+    h := usize.from(height);
+    if w == 0 or w % 2 != 0 or stride < w * 2 or src.len < stride * (h - 1) + w * 2 or out.len < w * h { return false }
+    for row: in 0..h {
+        line := src[row * stride..row * stride + w * 2];
+        to := out[row * w..row * w + w];
+        for pair: in 0..w / 2 {
+            at := pair * 4;
+            y0 := line[at]*;
+            u := line[at + 1]*;
+            y1 := line[at + 2]*;
+            v := line[at + 3]*;
+            to[pair * 2]* = rgb_of(y0, u, v);
+            to[pair * 2 + 1]* = rgb_of(y1, u, v);
+        }
+    }
+    return true;
+};
+
+// B G R X bytes a pixel; `stride` bytes a row, negative when the rows
+// go from the bottom up (then the first row in `src` is the last one).
+bgrx := proc(src: *[]u8, width: u32, height: u32, stride: i64, out: *mut []u32) -> bool {
+    w := usize.from(width);
+    h := usize.from(height);
+    step := usize.from(std.math.abs(stride));
+    if w == 0 or h == 0 or step < w * 4 or src.len < step * (h - 1) + w * 4 or out.len < w * h { return false }
+    for row: in 0..h {
+        from := row if stride > 0 else h - 1 - row;
+        line := src[from * step..from * step + w * 4];
+        to := out[row * w..row * w + w];
+        for x: in 0..w {
+            p := line[x * 4..x * 4 + 4];
+            to[x]* = 0xff000000 | u32.from(p[2]*) << 16 | u32.from(p[1]*) << 8 | u32.from(p[0]*);
+        }
+    }
+    return true;
+};
+
+// A Motion JPEG picture of `width` by `height` (false: it isn't one, or
+// not of that size).
+mjpeg := proc(a: Allocator, src: *[]u8, width: u32, height: u32, out: *mut []u32) -> bool {
+    switch jpeg.decode(a, src) {
+        .ok => decoded: do {
+            pic := decoded;
+            defer pic mut&.drop(a);
+            if pic.width != width or pic.height != height or out.len < pic.pixels.len { return false }
+            for p: in pic.pixels, i: in 0.. {
+                out[i]* = 0xff000000 | u32.from(p*.r) << 16 | u32.from(p*.g) << 8 | u32.from(p*.b);
+            }
+            return true;
+        }
+        .err do { return false }
+    }
+};

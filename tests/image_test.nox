@@ -243,7 +243,7 @@ main := proc() -> i32 {
         expect := f"tests/images/{name}.png.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check(a, file, expect) { failed += 1 }
     }
-    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&];
+    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&];
     for name: in jpegs {
         file_buf: [128]u8 = undefined;
         expect_buf: [128]u8 = undefined;

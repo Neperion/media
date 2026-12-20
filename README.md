@@ -632,6 +632,38 @@ ask again then. Linux: inotify on `/dev/snd`; Windows:
 `WM_DEVICECHANGE` (after the program has listed them once, settled for
 400 ms); a page: the browser's `devicechange`.
 
+### Cameras
+
+```nox
+cam := try media.Camera.open(.{ .size = [1280, 720], .fps = 30 });
+defer cam mut&.close();
+size := cam&.size();                       // what the camera gives
+n := usize.from(size[0]) * usize.from(size[1]);
+if cam mut&.frame(pixels mut&[0..n]) {
+    win mut&.present(pixels&[0..n], size[0], size[1]);
+}
+```
+
+- `media.cameras(list mut&[0..])` fills a `[N]media.CameraInfo` with the
+  cameras there are: `id` (what `CameraOptions.camera` takes), `name()`,
+  `facing` (`.front`/`.back` where the system says). `.camera = null`
+  opens the first.
+- `frame(pixels)` copies the newest picture since the last call
+  (0xFFRRGGBB, rows from the top, as `present` takes them) and says
+  whether one came; call it each frame. `state()` is `.starting`, `.on`,
+  `.denied` (refused: the browser's question, Windows' camera privacy
+  setting) or `.gone` (unplugged).
+- The camera gives the size and rate it has nearest to those asked for.
+- Linux: Video4Linux2 spoken to by media itself (ioctls on
+  `/dev/video<n>`, four mapped buffers): YUYV, or Motion JPEG for sizes
+  YUYV hasn't (decoded by media.image's JPEG reader, which knows the
+  tables Motion JPEG leaves out). Windows: Media Foundation's source
+  reader, converting to RGB32 on a thread of the library's. A page:
+  `getUserMedia` (the browser asks the person first: `.starting` until
+  then; names are empty before that); `size()` is `[0, 0]` until the
+  camera has started.
+- `examples/camera.nox` shows the first camera, mirrored.
+
 ### One loop everywhere
 
 A page can't loop: the browser calls the program at each frame. `media.run`
@@ -922,9 +954,9 @@ headless Chrome and keeps a picture of it.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
 - `platform/linux.nox`: Wayland or X11, chosen when the window opens.
 - `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `tools/wayland_protocols.nox`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `tools/keysym_names.nox` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
-- `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
+- `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`, `platform/v4l2.nox` (cameras; `platform/frames.nox` turns their pictures into pixels): Linux.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
-- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications): Windows.
+- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/mfcamera.nox` (cameras): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
@@ -1006,6 +1038,13 @@ headless Chrome and keeps a picture of it.
   icon and its menu as a tray reads them (layout, submenus, choosing,
   the picture, properties, unknown calls) over a socket pair, and what
   the clipboard keeps.
+- `tests/camera_test.nox`: YUYV, BGRX (both row orders) and Motion JPEG
+  pictures into pixels, which size and format V4L2 asks for; with
+  `-- live` and `tests/fake_camera.c` (an `LD_PRELOAD` pretend
+  `/dev/video0`, in CI): opening at three sizes, pictures coming, an
+  unplugged camera.
+- `tests/page-camera.mjs`: `examples/camera.nox` in headless Chrome with
+  its pretend camera: pictures, the name, a refused camera.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
 

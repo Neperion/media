@@ -1,0 +1,431 @@
+// Cameras on Linux: Video4Linux2, spoken to by media itself (ioctls on
+// /dev/video<n>, no libv4l). A camera gives YUYV (uncompressed, the
+// smaller sizes) or Motion JPEG (one JPEG a picture, the bigger sizes at
+// a full rate); media asks for the one whose nearest size is nearest to
+// what was asked, maps four buffers and keeps the newest picture.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("types.nox");
+frames := import("frames.nox");
+
+export {
+    Camera,
+    cameras,
+    // for tests/camera_test.nox
+    nearest,
+    choose,
+    Size,
+}
+
+extern open: proc(path: [*]u8, flags: c.int, ..) -> c.int;
+extern close: proc(fd: c.int) -> c.int;
+extern ioctl: proc(fd: c.int, request: c.ulong, ..) -> c.int;
+extern mmap: proc(address: ?[*mut]u8, length: usize, protection: c.int, flags: c.int, fd: c.int, offset: i64) -> ?[*mut]u8;
+extern munmap: proc(address: [*mut]u8, length: usize) -> c.int;
+extern __errno_location: proc() -> *mut c.int;
+
+CameraInfo := types.CameraInfo;
+CameraOptions := types.CameraOptions;
+CameraState := types.CameraState;
+MediaError := types.MediaError;
+
+// linux/videodev2.h (64-bit layouts, checked against the header)
+VIDIOC_QUERYCAP: c.ulong = 0x80685600;
+VIDIOC_ENUM_FMT: c.ulong = 0xc0405602;
+VIDIOC_S_FMT: c.ulong = 0xc0d05605;
+VIDIOC_REQBUFS: c.ulong = 0xc0145608;
+VIDIOC_QUERYBUF: c.ulong = 0xc0585609;
+VIDIOC_QBUF: c.ulong = 0xc058560f;
+VIDIOC_DQBUF: c.ulong = 0xc0585611;
+VIDIOC_STREAMON: c.ulong = 0x40045612;
+VIDIOC_STREAMOFF: c.ulong = 0x40045613;
+VIDIOC_S_PARM: c.ulong = 0xc0cc5616;
+VIDIOC_ENUM_FRAMESIZES: c.ulong = 0xc02c564a;
+CAP_VIDEO_CAPTURE: u32 = 0x1;
+CAP_STREAMING: u32 = 0x4000000;
+CAP_DEVICE_CAPS: u32 = 0x80000000;
+BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+MEMORY_MMAP: u32 = 1;
+FIELD_NONE: u32 = 1;
+FRMSIZE_TYPE_DISCRETE: u32 = 1;
+BUF_FLAG_ERROR: u32 = 0x40;
+YUYV: u32 = 0x56595559;
+MJPG: u32 = 0x47504a4d;
+
+O_RDWR := 2;
+O_NONBLOCK := 2048;
+O_CLOEXEC := 524288;
+PROT_READ: c.int = 1;
+PROT_WRITE: c.int = 2;
+MAP_SHARED: c.int = 1;
+EAGAIN := 11;
+EINTR := 4;
+ENODEV := 19;
+EBUSY := 16;
+EACCES := 13;
+EPERM := 1;
+MAX_CAMERAS := 64;
+BUFFERS := 4;
+
+get32 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8 | u32.from(b[at + 2]*) << 16 | u32.from(b[at + 3]*) << 24;
+};
+
+put32 := proc(b: *mut []u8, at: usize, v: u32) {
+    b[at]* = u8.truncate(v);
+    b[at + 1]* = u8.truncate(v >> 8);
+    b[at + 2]* = u8.truncate(v >> 16);
+    b[at + 3]* = u8.truncate(v >> 24);
+};
+
+call := proc(fd: c.int, request: c.ulong, arg: *mut []u8) -> bool {
+    while true {
+        if ioctl(fd, request, arg.ptr) >= 0 { return true }
+        if __errno_location()* != EINTR { return false }
+    }
+    return false;
+};
+
+// "/dev/video<n>" with its 0 byte.
+Path := struct { bytes: [24]u8 = [0].repeat(24) };
+
+path_of := proc(n: u32) -> Path {
+    p := Path{ };
+    prefix: *[]u8 = "/dev/video"&;
+    std.mem.copy(p.bytes mut&[0..prefix.len], prefix);
+    at := prefix.len;
+    digits: [10]u8 = undefined;
+    count: usize = 0;
+    v := n;
+    while true {
+        digits[count] = '0' + u8.truncate(v % 10);
+        count += 1;
+        v /= 10;
+        if v == 0 { break }
+    }
+    while count > 0 {
+        count -= 1;
+        p.bytes[at] = digits[count];
+        at += 1;
+    }
+    return p;
+};
+
+// What a device says it is; null when it isn't a camera that streams.
+capture_name := proc(fd: c.int, info: *mut CameraInfo) -> bool {
+    cap: [0x68]u8 = [0].repeat(0x68);
+    if !call(fd, VIDIOC_QUERYCAP, cap mut&[0..]) { return false }
+    caps := get32(cap&[0..], 84);
+    if caps & CAP_DEVICE_CAPS != 0 { caps = get32(cap&[0..], 88) }
+    if caps & CAP_VIDEO_CAPTURE == 0 or caps & CAP_STREAMING == 0 { return false }
+    card := cap&[16..48];
+    n: usize = 0;
+    while n < card.len and card[n]* != 0 { n += 1 }
+    info.set_name(card[0..n]);
+    return true;
+};
+
+// The cameras there are, into `out`: the filled part.
+cameras := proc(out: *mut []CameraInfo) -> *mut []CameraInfo {
+    n: usize = 0;
+    for i: in 0..MAX_CAMERAS {
+        if n >= out.len { break }
+        path := path_of(u32.from(i));
+        fd := open(path.bytes&[0..].ptr, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if fd < 0 { continue }
+        info := CameraInfo{ .id = u32.from(i) };
+        if capture_name(fd, info mut&) {
+            out[n]* = info;
+            n += 1;
+        }
+        _ = close(fd);
+    }
+    return out[0..n];
+};
+
+Size := struct { width: u32 = 0, height: u32 = 0 };
+
+// How far a size is from the one asked for (0: the same).
+distance := proc(a: Size, b: Size) -> u64 {
+    dw := i64.from(a.width) - i64.from(b.width);
+    dh := i64.from(a.height) - i64.from(b.height);
+    return u64.from(dw * dw + dh * dh);
+};
+
+// The size in `sizes` nearest `want` (null when there are none).
+nearest := proc(sizes: *[]Size, want: Size) -> ?Size {
+    best: ?Size = null;
+    best_far: u64 = 0;
+    for s: in sizes {
+        far := distance(s*, want);
+        if best == null or far < best_far {
+            best = s*;
+            best_far = far;
+        }
+    }
+    return best;
+};
+
+// YUYV or Motion JPEG: the one whose nearest size is nearer (YUYV when
+// they tie: no decoding); 0 when the camera has neither.
+choose := proc(yuyv: ?Size, mjpg: ?Size, want: Size) -> u32 {
+    if yuyv? => y: {
+        if mjpg? => m: {
+            return MJPG if distance(m, want) < distance(y, want) else YUYV;
+        }
+        return YUYV;
+    }
+    if mjpg != null { return MJPG }
+    return 0;
+};
+
+// The discrete sizes a format has (none when the driver gives ranges:
+// then S_FMT picks).
+sizes_of := proc(fd: c.int, format: u32, out: *mut [32]Size) -> usize {
+    n: usize = 0;
+    for i: in 0..64 {
+        if n >= out*.len { break }
+        e: [0x2c]u8 = [0].repeat(0x2c);
+        put32(e mut&[0..], 0, u32.from(i));
+        put32(e mut&[0..], 4, format);
+        if !call(fd, VIDIOC_ENUM_FRAMESIZES, e mut&[0..]) { break }
+        if get32(e&[0..], 8) != FRMSIZE_TYPE_DISCRETE { break }
+        out[n]* = .{ .width = get32(e&[0..], 12), .height = get32(e&[0..], 16) };
+        n += 1;
+    }
+    return n;
+};
+
+has_format := proc(fd: c.int, format: u32) -> bool {
+    for i: in 0..64 {
+        d: [0x40]u8 = [0].repeat(0x40);
+        put32(d mut&[0..], 0, u32.from(i));
+        put32(d mut&[0..], 4, BUF_TYPE_VIDEO_CAPTURE);
+        if !call(fd, VIDIOC_ENUM_FMT, d mut&[0..]) { return false }
+        if get32(d&[0..], 44) == format { return true }
+    }
+    return false;
+};
+
+// The nearest size of a format, or `want` when the driver doesn't list
+// them; null when the camera hasn't the format.
+offer := proc(fd: c.int, format: u32, want: Size) -> ?Size {
+    if !has_format(fd, format) { return null }
+    sizes: [32]Size = undefined;
+    n := sizes_of(fd, format, sizes mut&);
+    if n == 0 { return want }
+    return nearest(sizes&[0..n], want);
+};
+
+Mapped := struct {
+    at: ?[*mut]u8 = null,
+    len: usize = 0,
+};
+
+// An opened camera.
+Camera := struct {
+    fd: c.int = -1,
+    about: CameraInfo = .{ },
+    format: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    stride: usize = 0,
+    buffers: [BUFFERS]Mapped = [Mapped{ }].repeat(BUFFERS),
+    count: usize = 0,
+    streaming: bool = false,
+    status: CameraState = .starting,
+    a: Allocator = std.heap.allocator,
+};
+
+// Opens a camera (`options.camera`, else the first there is) and starts
+// it at the size and rate it has nearest to the ones asked for.
+Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
+    id: u32 = 0;
+    if options.camera? => wanted: {
+        id = wanted;
+    } else {
+        list: [8]CameraInfo = undefined;
+        found := cameras(list mut&[0..]);
+        if found.len == 0 { return .{ .err = .{ .camera = "no camera"& } } }
+        id = found[0]*.id;
+    }
+    path := path_of(id);
+    fd := open(path.bytes&[0..].ptr, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if fd < 0 {
+        errno := __errno_location()*;
+        if errno == EACCES or errno == EPERM { return .{ .err = .{ .camera = "not allowed to open the camera (the video group)"& } } }
+        if errno == EBUSY { return .{ .err = .{ .camera = "the camera is in use"& } } }
+        return .{ .err = .{ .camera = "no such camera"& } };
+    }
+    this := Self{ .fd = fd, .about = .{ .id = id } };
+    if !capture_name(fd, this.about mut&) {
+        _ = close(fd);
+        return .{ .err = .{ .camera = "not a camera"& } };
+    }
+    want := Size{ .width = options.size[0], .height = options.size[1] };
+    y := offer(fd, YUYV, want);
+    m := offer(fd, MJPG, want);
+    format := choose(y, m, want);
+    if format == 0 {
+        _ = close(fd);
+        return .{ .err = .{ .camera = "the camera sends neither YUYV nor Motion JPEG"& } };
+    }
+    size := (y if format == YUYV else m)? orelse want;
+    // the format; the driver says what it gives
+    f: [0xd0]u8 = [0].repeat(0xd0);
+    put32(f mut&[0..], 0, BUF_TYPE_VIDEO_CAPTURE);
+    put32(f mut&[0..], 8, size.width);
+    put32(f mut&[0..], 12, size.height);
+    put32(f mut&[0..], 16, format);
+    put32(f mut&[0..], 20, FIELD_NONE);
+    if !call(fd, VIDIOC_S_FMT, f mut&[0..]) {
+        _ = close(fd);
+        return .{ .err = .{ .camera = "the camera refused the format"& } };
+    }
+    this.format = get32(f&[0..], 16);
+    this.width = get32(f&[0..], 8);
+    this.height = get32(f&[0..], 12);
+    this.stride = usize.from(get32(f&[0..], 24));
+    if this.format != format or this.width == 0 or this.height == 0 {
+        _ = close(fd);
+        return .{ .err = .{ .camera = "the camera refused the format"& } };
+    }
+    if this.stride < usize.from(this.width) * 2 { this.stride = usize.from(this.width) * 2 }
+    // the rate (a camera that can't choose keeps its own)
+    if options.fps > 0 {
+        p: [0xcc]u8 = [0].repeat(0xcc);
+        put32(p mut&[0..], 0, BUF_TYPE_VIDEO_CAPTURE);
+        put32(p mut&[0..], 12, 1);
+        put32(p mut&[0..], 16, options.fps);
+        _ = call(fd, VIDIOC_S_PARM, p mut&[0..]);
+    }
+    // the buffers, mapped and queued
+    r: [0x14]u8 = [0].repeat(0x14);
+    put32(r mut&[0..], 0, u32.from(BUFFERS));
+    put32(r mut&[0..], 4, BUF_TYPE_VIDEO_CAPTURE);
+    put32(r mut&[0..], 8, MEMORY_MMAP);
+    if !call(fd, VIDIOC_REQBUFS, r mut&[0..]) or get32(r&[0..], 0) == 0 {
+        _ = close(fd);
+        return .{ .err = .{ .camera = "the camera gave no buffers"& } };
+    }
+    this.count = std.math.min(usize.from(get32(r&[0..], 0)), BUFFERS);
+    for i: in 0..this.count {
+        b := buffer_of(u32.from(i));
+        if !call(fd, VIDIOC_QUERYBUF, b mut&[0..]) {
+            this mut&.close();
+            return .{ .err = .{ .camera = "the camera's buffers couldn't be asked for"& } };
+        }
+        len := usize.from(get32(b&[0..], 72));
+        offset := i64.from(get32(b&[0..], 64));
+        at := mmap(null, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
+        if at == null or usize.from(at?) == usize.max {
+            this mut&.close();
+            return .{ .err = .{ .camera = "the camera's buffers couldn't be mapped"& } };
+        }
+        this.buffers[i] = .{ .at = at, .len = len };
+        if !call(fd, VIDIOC_QBUF, b mut&[0..]) {
+            this mut&.close();
+            return .{ .err = .{ .camera = "the camera's buffers couldn't be queued"& } };
+        }
+    }
+    kind: [4]u8 = [0].repeat(4);
+    put32(kind mut&[0..], 0, BUF_TYPE_VIDEO_CAPTURE);
+    if !call(fd, VIDIOC_STREAMON, kind mut&[0..]) {
+        busy := __errno_location()* == EBUSY;
+        this mut&.close();
+        return .{ .err = .{ .camera = "the camera is in use"& if busy else "the camera didn't start"& } };
+    }
+    this.streaming = true;
+    return .{ .ok = this };
+};
+
+buffer_of := proc(index: u32) -> [0x58]u8 {
+    b: [0x58]u8 = [0].repeat(0x58);
+    put32(b mut&[0..], 0, index);
+    put32(b mut&[0..], 4, BUF_TYPE_VIDEO_CAPTURE);
+    put32(b mut&[0..], 60, MEMORY_MMAP);
+    return b;
+};
+
+// The camera's pictures' size, in pixels.
+Camera.size := proc(this: *Self) -> [2]u32 {
+    return [this*.width, this*.height];
+};
+
+// Where the camera is: `.starting` until the first picture, `.on`, or
+// `.gone` (unplugged).
+Camera.state := proc(this: *Self) -> CameraState {
+    return this*.status;
+};
+
+// Which camera this is (its name).
+Camera.info := proc(this: *Self) -> CameraInfo {
+    return this*.about;
+};
+
+// The newest picture since the last call, into `pixels` (`size()`'s
+// width x height, 0xFFRRGGBB, rows from the top, as `Window.present`
+// takes them); false when none came (`pixels` is left as it was).
+Camera.frame := proc(this: *mut Self, pixels: *mut []u32) -> bool {
+    if !this*.streaming { return false }
+    if pixels.len < usize.from(this*.width) * usize.from(this*.height) { return false }
+    // take every picture waiting, keep the newest
+    newest: ?[0x58]u8 = null;
+    while true {
+        b := buffer_of(0);
+        if call(this*.fd, VIDIOC_DQBUF, b mut&[0..]) {
+            if newest? => old: {
+                o := old;
+                _ = call(this*.fd, VIDIOC_QBUF, o mut&[0..]);
+            }
+            newest = b;
+            continue;
+        }
+        errno := __errno_location()*;
+        if errno != EAGAIN {
+            if errno == ENODEV or errno == 5 {       // EIO too: the camera went
+                this*.status = .gone;
+                this*.streaming = false;
+            }
+        }
+        break;
+    }
+    got := newest? orelse return false;
+    b := got;
+    index := usize.from(get32(b&[0..], 0));
+    used := usize.from(get32(b&[0..], 8));
+    flags := get32(b&[0..], 12);
+    ok := false;
+    if index < this*.count and flags & BUF_FLAG_ERROR == 0 {
+        m := this*.buffers[index];
+        if m.at? => at: {
+            bytes := at[0..std.math.min(used, m.len)];
+            if this*.format == YUYV {
+                ok = frames.yuyv(bytes, this*.width, this*.height, this*.stride, pixels);
+            } else {
+                ok = frames.mjpeg(this*.a, bytes, this*.width, this*.height, pixels);
+            }
+        }
+    }
+    _ = call(this*.fd, VIDIOC_QBUF, b mut&[0..]);
+    if ok and this*.streaming { this*.status = .on }
+    return ok;
+};
+
+// Stops the camera and lets it go.
+Camera.close := proc(this: *mut Self) {
+    if this*.fd < 0 { return }
+    if this*.streaming {
+        kind: [4]u8 = [0].repeat(4);
+        put32(kind mut&[0..], 0, BUF_TYPE_VIDEO_CAPTURE);
+        _ = call(this*.fd, VIDIOC_STREAMOFF, kind mut&[0..]);
+        this*.streaming = false;
+    }
+    for m: in this*.buffers mut& {
+        if m*.at? => at: { _ = munmap(at, m*.len) }
+        m* = .{ };
+    }
+    _ = close(this*.fd);
+    this*.fd = -1;
+};
