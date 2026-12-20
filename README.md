@@ -21,7 +21,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 | Library | What | State |
 |---|---|---|
 | `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
-| `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
+| `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), Ogg Opus (SILK, CELT and hybrid, up to 255 channels, as libopus decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
@@ -599,7 +599,7 @@ per voice, no lock the sound thread waits on.
 ```nox
 mixer := media.Mixer.new(48000, 2);
 speakers := try media.Speakers.open(.{ }, mixer mut&, media.Mixer.render);
-clip := try media.sound.decode(a, bytes);      // WAV, FLAC, Ogg Vorbis, MP3
+clip := try media.sound.decode(a, bytes);      // WAV, FLAC, Ogg Vorbis, Opus, MP3
 id := mixer mut&.play(clip&, .{ .volume = 0.8, .pan = -0.5 });  // null: no voice free
 if id? => v: { mixer mut&.set_pitch(v, 1.5) }
 ```
@@ -706,7 +706,7 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
 
 ```nox
 sound := import("../media/sound.nox");
-clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));    // WAV, FLAC, Ogg Vorbis or MP3, from its first bytes
+clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));    // WAV, FLAC, Ogg Vorbis, Opus or MP3, from its first bytes
 defer clip mut&.drop(a);
 // clip.rate, clip.channels, clip.samples: *mut []f32 (interleaved, -1 to 1)
 file := try sound.wav.encode(a, clip&, .pcm16);                        // or .float32
@@ -728,6 +728,21 @@ goes from stereo to mono keeps its first frame's channels (where minimp3
 stops). A 3-minute
 192 kbps song decodes in about 170 ms (`-O fast`), as fast as minimp3's
 C without its SIMD code.
+
+Opus is a port of libopus 1.5.2's float decoder (BSD, `sound/LICENSE-libopus`)
+and gives its samples bit for bit: speech (SILK, at 8 to 16 kHz inside),
+music (CELT) and both at once (hybrid), frames of 2.5 to 60 ms and packets
+of up to 120 ms, mono, stereo and multichannel streams (mapping families
+0, 1, 2 and 255: 5.1, 7.1, ambisonics), the cross-fades and redundant
+frames where a stream changes mode, lost packets (a packet of one byte, as
+DTX writes, or none) concealed as libopus conceals them, the header's
+output gain, the pre-skip and the end trimmed to the last granule. Sound
+comes out at 48 kHz, the rate Opus works at. 26,000 broken files give
+samples or an error, never a crash. A 3-minute stereo song at 128 kbps
+decodes in about 0.5 s (`-O fast`), as fast as libopus's plain C.
+Not read: the in-band FEC copies (only useful to a stream that knows a
+packet is lost before the next one comes, not to a file) and the deep
+learning concealment of libopus 1.5's optional DRED/LPCNet.
 
 ### Text
 
@@ -889,7 +904,7 @@ headless Chrome and keeps a picture of it.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
-- `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`).
+- `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
@@ -906,8 +921,10 @@ headless Chrome and keeps a picture of it.
   Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)
   against libvorbis's output, MP3s from LAME (MPEG-1, 2, 2.5; joint, plain,
   mono, VBR, no tag) and MP2s against ffmpeg's (the `.s16` files;
-  `tests/make_mpeg_audio.py` makes them), an MP3 between ID3 tags, and a
-  WAV round trip.
+  `tests/make_mpeg_audio.py` makes them), Opus files from libopus (each
+  mode, 2.5 to 60 ms frames, mono, stereo, 5.1, lost packets, an output
+  gain, modes switching) against libopus 1.5.2's output (`tests/make_opus.py`
+  with `tests/opus_ref.c`), an MP3 between ID3 tags, and a WAV round trip.
 - `tests/text_test.nox`: the Go fonts and Inter's Latin letters (`tests/fonts/`, their
   licences beside them) against what fontTools reads (`tests/make_text_refs.py`):
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,
