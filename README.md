@@ -258,7 +258,11 @@ switch e {
   `.mouse`. Wayland: `wl_touch` (no pressure) and tablet-v2 (every
   tool's axes, the eraser as its own tool type). Windows: `WM_POINTER`
   (Windows 8), the mouse's messages Windows makes of them marked by their
-  extra info. A page: Pointer Events' touch and pen pointers.
+  extra info. A page: Pointer Events' touch and pen pointers. macOS:
+  pens (tablet events and the mouse events a pen makes: pressure, tilt,
+  rotation, the eraser by its device type); Macs have no touch screens.
+  With no desktop (KMS): evdev's multi-touch screens (their slots) and
+  pen tablets and screens (tilt in degrees, as their drivers give it).
 
 ### The desktop: its look, power, languages and more
 
@@ -406,7 +410,8 @@ root), and no other program can hold the card.
 
 - Keys and mice: every keyboard and mouse under `/dev/input` (looked for
   again every two seconds), `.text` from a US layout; Ctrl+C and SIGTERM
-  come as `.quit`. Gamepads and joysticks as on X11 and Wayland.
+  come as `.quit`. Touch screens and pens too (below). Gamepads and
+  joysticks as on X11 and Wayland.
 - `display_modes` are the screen's modes; `fullscreen_mode` switches
   (`.resized` follows). Moving, titles, icons, other windows
   (`open_window` fails), the tray and dialogs have no meaning here.
@@ -1206,8 +1211,10 @@ headless Chrome and keeps a picture of it.
 - `tests/kms_test.nox`: the kernel's structs' sizes, the US layout; with
   `-- live` and `tests/fake_drm.c` (an `LD_PRELOAD` pretend graphics card
   and keyboard-mouse, in CI): the mode, what the screen shows (stretched
-  too), keys, text, the mouse and its wheel, another mode, the console's
-  picture back on close.
+  too), keys, text, the mouse and its wheel, another mode, a wake, the
+  console's picture back on close; with `-- touch` (and `FAKE_DRM_TOUCH`):
+  two fingers on a touch screen, a pen's tip and barrel button, both as
+  the mouse too.
 - `tests/mackeys_test.nox`: macOS's key codes both ways.
 - `tests/page-camera.mjs`: `examples/camera.nox` in headless Chrome with
   its pretend camera: pictures, the name, a refused camera.
