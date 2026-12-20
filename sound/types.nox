@@ -10,7 +10,7 @@ export {
     MAX_SAMPLES,
 }
 
-Format := union { wav:, flac:, ogg: };
+Format := union { wav:, flac:, ogg:, mpeg: };
 
 SoundError := union {
     unknown_format:,

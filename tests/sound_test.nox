@@ -1,7 +1,8 @@
 // media.sound: WAV and FLAC files made by ffmpeg (tests/sounds/), against
 // the samples Python's wave module reads from the WAVs (the .f32 files);
-// Ogg Vorbis files against what libvorbis decodes from them (the .s16
-// files); a WAV written and read back.
+// Ogg Vorbis files against what libvorbis decodes from them, MP3 and MP2
+// files (tests/make_mpeg_audio.py) against what ffmpeg decodes from them
+// (the .s16 files); a WAV written and read back.
 std := import("std.nox");
 using std.prelude;
 sound := import("../sound.nox");
@@ -12,7 +13,11 @@ read := proc(a: std.mem.Allocator, name: *str) -> *mut []u8 {
 
 // Decodes `name` and compares with `expect` (f32 samples) within `tolerance`.
 check := proc(a: std.mem.Allocator, name: *str, expect: *[]f32, tolerance: f32) -> bool {
-    switch sound.decode(a, read(a, name)) {
+    return check_bytes(a, name, read(a, name), expect, tolerance);
+};
+
+check_bytes := proc(a: std.mem.Allocator, name: *str, bytes: *[]u8, expect: *[]f32, tolerance: f32) -> bool {
+    switch sound.decode(a, bytes) {
         .ok => clip: do {
             c := clip;
             defer c mut&.drop(a);
@@ -69,6 +74,35 @@ main := proc() -> i32 {
         ogg := f"{name*}.ogg".allocate(a).ok orelse return 1;
         expect := f"{name*}.s16".allocate(a).ok orelse return 1;
         if !check(a, ogg, shorts(a, expect), 0.6 / 32767.0) { failed += 1 }
+    }
+    // MPEG audio against ffmpeg: within its 16-bit rounding and the float
+    // rounding where minimp3 and ffmpeg part (MPEG-1, 2 and 2.5 Layer III,
+    // joint, plain and mono, VBR, no Xing tag; Layer II at 48 and 24 kHz
+    // and a mono one with the low-rate tables)
+    for name: in ["tests/sounds/mp3_joint128.mp3"&, "tests/sounds/mp3_lr48.mp3"&, "tests/sounds/mp3_mono22_vbr.mp3"&,
+            "tests/sounds/mp3_stereo8k.mp3"&, "tests/sounds/mp3_mono32_notag.mp3"&, "tests/sounds/mp2_48.mp2"&,
+            "tests/sounds/mp2_24.mp2"&, "tests/sounds/mp2_mono48_low.mp2"&] {
+        stem := name[0..name.len - 4];
+        expect := f"{stem#s}.s16".allocate(a).ok orelse return 1;
+        if !check(a, name, shorts(a, expect), 2.0 / 32767.0) { failed += 1 }
+    }
+    // an MP3 between an ID3v2 tag and an ID3v1 tag
+    mp3_plain := read(a, "tests/sounds/mp3_joint128.mp3"&);
+    mp3_tagged := a.alloc(u8, 30 + mp3_plain.len + 128).ok orelse return 1;
+    for b: in mp3_tagged { b* = 0 }
+    for b: in "ID3"&, k: usize in 0.. { mp3_tagged[k]* = b* }
+    mp3_tagged[3]* = 3;
+    mp3_tagged[9]* = 20;
+    for b: in mp3_plain, k: usize in 30.. { mp3_tagged[k]* = b* }
+    for b: in "TAGsome title"&, k: usize in 30 + mp3_plain.len.. { mp3_tagged[k]* = b* }
+    if !check_bytes(a, "mp3 between ID3 tags"&, mp3_tagged, shorts(a, "tests/sounds/mp3_joint128.s16"&), 2.0 / 32767.0) { failed += 1 }
+    // not MPEG audio
+    header_only: [8]u8 = [0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0];
+    for junk: in [header_only&[0..], "ID3"&, "some text that is not a sound"&] {
+        if sound.format_of(junk) != null {
+            println(f"{junk.len} bytes of junk taken for a sound");
+            failed += 1;
+        }
     }
     // FLAC behind an ID3v2 tag (as some tools write them)
     plain := read(a, "tests/sounds/stereo16.flac"&);
