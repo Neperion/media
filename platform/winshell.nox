@@ -14,6 +14,8 @@ export {
     add_hdrop_at,
     choose,
     open_link,
+    set_progress,
+    message_box,
 }
 
 Object := [*mut]u8;
@@ -29,6 +31,8 @@ IID_IDropTarget := Guid{ .a = 0x00000122, .b = 0x0000, .c = 0x0000, .d = [0xc0, 
 CLSID_FileOpenDialog := Guid{ .a = 0xdc1c5a9c, .b = 0xe88a, .c = 0x4dde, .d = [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7] };
 IID_IFileOpenDialog := Guid{ .a = 0xd57c7288, .b = 0xd4ad, .c = 0x4768, .d = [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60] };
 CLSID_FileSaveDialog := Guid{ .a = 0xc0b4e2f3, .b = 0xba21, .c = 0x4773, .d = [0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b] };
+CLSID_TaskbarList := Guid{ .a = 0x56fdf344, .b = 0xfd6d, .c = 0x11d0, .d = [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90] };
+IID_ITaskbarList3 := Guid{ .a = 0xea1afb91, .b = 0x9e28, .c = 0x4b86, .d = [0x90, 0xe9, 0x9e, 0x9f, 0x8a, 0x5e, 0xef, 0xaf] };
 IID_IFileSaveDialog := Guid{ .a = 0x84bccd23, .b = 0x5fde, .c = 0x4cdb, .d = [0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab] };
 
 // FORMATETC and STGMEDIUM, on 64-bit Windows.
@@ -41,6 +45,7 @@ extern "ole32" RegisterDragDrop: proc.callconv(.winapi)(hwnd: Handle, target: *m
 extern "ole32" RevokeDragDrop: proc.callconv(.winapi)(hwnd: Handle) -> i32;
 extern "ole32" ReleaseStgMedium: proc.callconv(.winapi)(medium: *mut StgMedium);
 extern "ole32" CoCreateInstance: proc.callconv(.winapi)(clsid: *Guid, outer: ?Object, context: u32, iid: *Guid, out: *mut ?Object) -> i32;
+extern "ole32" CoInitializeEx: proc.callconv(.winapi)(reserved: ?[*mut]u8, model: u32) -> i32;
 extern "ole32" CoTaskMemFree: proc.callconv(.winapi)(p: ?[*mut]u8);
 extern "shell32" DragQueryFileW: proc.callconv(.winapi)(drop: Handle, index: u32, out: ?[*mut]u16, cap: u32) -> u32;
 extern "shell32" DragQueryPoint: proc.callconv(.winapi)(drop: Handle, point: *mut Point) -> i32;
@@ -424,6 +429,112 @@ add_item := proc(files: *mut FileList, a: std.mem.Allocator, item: Object) -> bo
 release := proc(o: Object) {
     f := (*proc.callconv(.C)(this: Object) -> u32).from(method(o, 2));
     _ = f*(o);
+};
+
+// ---- message boxes: MessageBoxW, its buttons renamed as it opens (a
+// CBT hook on this thread, for that one dialog)
+
+extern "user32" MessageBoxW: proc.callconv(.winapi)(owner: ?Handle, text: [*]u16, title: [*]u16, flags: u32) -> i32;
+extern "user32" SetWindowsHookExW: proc.callconv(.winapi)(kind: i32, hook: *proc.callconv(.winapi)(code: i32, wparam: usize, lparam: isize) -> isize, module: ?Handle, thread: u32) -> ?Handle;
+extern "user32" UnhookWindowsHookEx: proc.callconv(.winapi)(hook: Handle) -> i32;
+extern "user32" CallNextHookEx: proc.callconv(.winapi)(hook: ?Handle, code: i32, wparam: usize, lparam: isize) -> isize;
+extern "user32" SetDlgItemTextW: proc.callconv(.winapi)(dialog: Handle, id: i32, text: [*]u16) -> i32;
+extern "kernel32" GetCurrentThreadId: proc.callconv(.winapi)() -> u32;
+
+static box_hook: ?Handle = null;
+static box_labels: [3]?[*]u16 = [null, null, null];
+static box_ids: [3]i32 = [0, 0, 0];
+
+box_activated := proc.callconv(.winapi)(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code == 5 {                                      // HCBT_ACTIVATE: the box, about to show
+        dialog := ([*mut]u8).from(wparam);
+        for label: in box_labels&, id: in box_ids& {
+            if label*? => text: { _ = SetDlgItemTextW(dialog, id*, text) }
+        }
+        if box_hook? => h: { _ = UnhookWindowsHookEx(h) }
+        box_hook = null;
+        return 0;
+    }
+    return CallNextHookEx(box_hook, code, wparam, lparam);
+};
+
+// The button chosen (0 the first), null when it was closed.
+message_box := proc(owner: ?Handle, box: types.MessageBox) -> ?usize {
+    a := std.heap.allocator;
+    n := std.math.min(box.buttons.len, 3);
+    // MB_OK, MB_YESNO or MB_YESNOCANCEL: their buttons' ids, in order
+    flags: u32 = 0 if n <= 1 else 4 if n == 2 else 3;
+    box_ids = [1, 2, 0] if n <= 1 else [6, 7, 2];
+    switch box.kind {
+        .info do { flags |= 0x40 }
+        .warning do { flags |= 0x30 }
+        .error do { flags |= 0x10 }
+    }
+    if owner != null { flags |= 0x2000 } else { flags |= 0x40000 }       // MB_TASKMODAL, else MB_TOPMOST
+    text := to_wide(a, box.text)? orelse return null;
+    defer a.free(text);
+    title := to_wide(a, box.title)? orelse return null;
+    defer a.free(title);
+    labels: [3]?*mut []u16 = [null, null, null];
+    defer { for l: in labels& { if l*? => w: { a.free(w) } } }
+    for i: in 0..3 {
+        box_labels[i] = null;
+        if i < n {
+            labels[i] = to_wide(a, box.buttons[i]*);
+            if labels[i]? => w: { box_labels[i] = w.ptr }
+        }
+    }
+    box_hook = SetWindowsHookExW(5, box_activated&, null, GetCurrentThreadId());      // WH_CBT
+    got := MessageBoxW(owner, text.ptr, title.ptr, flags);
+    if box_hook? => h: { _ = UnhookWindowsHookEx(h) }
+    box_hook = null;
+    for i: in 0..n {
+        if got == box_ids[i] { return i }
+    }
+    return 0 if n == 0 and got == 1 else null;
+};
+
+// ---- the taskbar button's progress (ITaskbarList3)
+
+static taskbar: ?Object = null;
+
+set_progress := proc(hwnd: Handle, progress: types.Progress) {
+    if taskbar == null {
+        _ = CoInitializeEx(null, 2);                // apartment threaded (or already)
+        t: ?Object = null;
+        if CoCreateInstance(CLSID_TaskbarList&, null, CLSCTX_INPROC_SERVER, IID_ITaskbarList3&, t mut&) < 0 { return }
+        list := t? orelse return;
+        init := (*proc.callconv(.C)(this: Object) -> i32).from(method(list, 3));
+        if init*(list) < 0 {
+            release(list);
+            return;
+        }
+        taskbar = list;
+    }
+    list := taskbar? orelse return;
+    set_state := (*proc.callconv(.C)(this: Object, hwnd: Handle, flags: u32) -> i32).from(method(list, 10));
+    set_value := (*proc.callconv(.C)(this: Object, hwnd: Handle, done: u64, total: u64) -> i32).from(method(list, 9));
+    // TBPF_: NOPROGRESS 0, INDETERMINATE 1, NORMAL 2, ERROR 4, PAUSED 8
+    state: u32 = 0;
+    value: ?f32 = null;
+    switch progress {
+        .none do { state = 0 }
+        .busy do { state = 1 }
+        .value => v: do {
+            state = 2;
+            value = v;
+        }
+        .paused => v: do {
+            state = 8;
+            value = v;
+        }
+        .failed => v: do {
+            state = 4;
+            value = v;
+        }
+    }
+    _ = set_state*(list, hwnd, state);
+    if value? => v: { _ = set_value*(list, hwnd, u64.from(f64.from(std.math.clamp(v, 0.0, 1.0)) * 10000.0), 10000) }
 };
 
 // ---- links

@@ -40,7 +40,7 @@ const KEYS = (() => {
 const BUTTON = [1, 2, 3, 4, 5];
 
 const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
-    DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16;
+    DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20;
 
 // Gamepads, the Gamepad API's "standard" layout: its button i is
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
@@ -90,6 +90,28 @@ export class Media {
         this.findSoundDevices(true);
         navigator.mediaDevices?.addEventListener?.("devicechange", () => this.findSoundDevices(true));
         this.workletUrl = options.workletUrl ?? new URL("media-sound.js", import.meta.url);
+        // what each key types on the person's layout (Chrome and Edge only),
+        // by key number: Window.key_char
+        this.layout = new Map();
+        navigator.keyboard?.getLayoutMap?.().then((m) => {
+            for (const [code, text] of m) if (KEYS[code]) this.layout.set(KEYS[code], text);
+        }).catch(() => { });
+        // the battery (Chrome and Edge only; unknown elsewhere), kept up to date
+        this.battery = null;
+        navigator.getBattery?.().then((b) => { this.battery = b; }).catch(() => { });
+        // the look, followed once the program asks (Window.appearance)
+        this.watchingLook = false;
+        this.look = null;
+        for (const query of ["(prefers-color-scheme: dark)", "(prefers-color-scheme: light)", "(prefers-contrast: more)", "(forced-colors: active)"]) {
+            matchMedia(query).addEventListener?.("change", () => this.lookChanged());
+        }
+        // hidden (another tab, minimized) or shown again
+        document.addEventListener("visibilitychange", () => this.tell([OCCLUDED, document.hidden ? 1 : 0]));
+        // the window went to another screen, or the screens changed (where the browser says)
+        screen.addEventListener?.("change", () => this.tell([SCREEN_CHANGED]));
+        window.getScreenDetails && navigator.permissions?.query({ name: "window-management" }).then((p) => {
+            if (p.state === "granted") window.getScreenDetails().then((d) => d.addEventListener("screenschange", () => this.tell([SCREENS_CHANGED])));
+        }).catch(() => { });
         this.running = false;
         this.start0 = performance.now();
         // a page may only start sound or lock the pointer after a click or
@@ -144,6 +166,46 @@ export class Media {
                         "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "not-allowed", "none"];
                     if (w) w.canvas.style.cursor = css[shape] ?? "default";
                 },
+                media_window_cursor_picture(id, pixels, width, height, hotX, hotY) {
+                    const w = self.windows[id];
+                    if (!w) return 0;
+                    const from = new Uint32Array(self.memory.buffer, pixels >>> 0, width * height);
+                    const c = document.createElement("canvas");
+                    c.width = width;
+                    c.height = height;
+                    const ctx = c.getContext("2d");
+                    const image = ctx.createImageData(width, height);
+                    const to = new Uint32Array(image.data.buffer);
+                    for (let i = 0; i < from.length; i++) {
+                        const p = from[i];
+                        to[i] = ((p & 0xff000000) | ((p & 0xff) << 16) | (p & 0xff00) | ((p >>> 16) & 0xff)) >>> 0;
+                    }
+                    ctx.putImageData(image, 0, 0);
+                    w.canvas.style.cursor = `url(${c.toDataURL()}) ${hotX} ${hotY}, auto`;
+                    return 1;
+                },
+                media_message_box(textPtr, textLen, buttons) {
+                    const message = text(textPtr, textLen);
+                    if (buttons <= 1) {
+                        alert(message);
+                        return 0;
+                    }
+                    return confirm(message) ? 0 : 1;
+                },
+                media_key_char(key, shift) {
+                    let text = self.layout.get(key >>> 0);
+                    if (!text) return 0;
+                    if (shift) text = text.toUpperCase();
+                    return [...text].length === 1 ? text.codePointAt(0) : 0;
+                },
+                media_window_transparent(id, on) {
+                    const w = self.windows[id];
+                    if (w) w.transparent = Boolean(on);
+                },
+                media_window_opacity(id, opacity) {
+                    const w = self.windows[id];
+                    if (w) w.canvas.style.opacity = opacity >= 1 ? "" : String(opacity);
+                },
                 media_window_captured(id) {
                     return self.windows[id]?.wantCapture ? 1 : 0;
                 },
@@ -171,6 +233,26 @@ export class Media {
                     const o = new Float64Array(self.memory.buffer, out >>> 0, 9);
                     o.set([(s.left ?? 0) * k, (s.top ?? 0) * k, s.width * k, s.height * k,
                         (s.availLeft ?? 0) * k, (s.availTop ?? 0) * k, s.availWidth * k, s.availHeight * k, k]);
+                },
+                media_appearance(out) {
+                    self.watchingLook = true;
+                    self.look = self.readLook();
+                    new Float64Array(self.memory.buffer, out >>> 0, 4).set(self.look);
+                },
+                media_power(out) {
+                    // [state, percent (-1: not known), seconds (-1)]: media.PowerState's numbers
+                    const b = self.battery, o = new Float64Array(self.memory.buffer, out >>> 0, 3);
+                    if (!b) { o.set([0, -1, -1]); return; }
+                    const full = b.level >= 1;
+                    const state = b.charging ? (full ? 4 : 3) : 2;
+                    const seconds = !b.charging && Number.isFinite(b.dischargingTime) ? b.dischargingTime : -1;
+                    o.set([state, Math.round(b.level * 100), seconds]);
+                },
+                media_languages(out, cap) {
+                    const bytes = new TextEncoder().encode((navigator.languages ?? [navigator.language]).join("\0"));
+                    const n = Math.min(bytes.length, cap >>> 0);
+                    new Uint8Array(self.memory.buffer, out >>> 0, n).set(bytes.subarray(0, n));
+                    return n;
                 },
                 media_window_keep_awake(id, on) {
                     self.awake = Boolean(on);
@@ -780,6 +862,21 @@ export class Media {
         }
         const from = new Uint32Array(this.memory.buffer, address, width * height);
         const to = new Uint32Array(w.image.data.buffer);
+        if (w.transparent) {
+            // premultiplied 0xAARRGGBB to the canvas's straight RGBA
+            for (let i = 0; i < from.length; i++) {
+                const p = from[i];
+                const a = p >>> 24;
+                if (a === 0) { to[i] = 0; continue; }
+                const k = 255 / a;
+                const r = Math.min(255, Math.round(((p >>> 16) & 0xff) * k));
+                const g = Math.min(255, Math.round(((p >>> 8) & 0xff) * k));
+                const b = Math.min(255, Math.round((p & 0xff) * k));
+                to[i] = ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+            }
+            ctx.putImageData(w.image, 0, 0);
+            return;
+        }
         for (let i = 0; i < from.length; i++) {
             const p = from[i];
             // RGBA in memory is 0xAABBGGRR as a little-endian u32
@@ -813,6 +910,37 @@ export class Media {
         }
     }
 
+    // An event to every window.
+    tell(record) {
+        for (const w of this.windows) if (w && w.events.length < 4096) w.events.push(record);
+    }
+
+    // How the page should look: [known, dark, accent (-1: none), high contrast].
+    readLook() {
+        const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+        const light = matchMedia("(prefers-color-scheme: light)").matches;
+        const contrast = matchMedia("(prefers-contrast: more)").matches || matchMedia("(forced-colors: active)").matches;
+        // CSS's AccentColor, where the browser has it (Firefox, Safari)
+        let accent = -1;
+        if (CSS.supports?.("color", "AccentColor")) {
+            const probe = document.createElement("div");
+            probe.style.cssText = "color: AccentColor; display: none";
+            document.body.appendChild(probe);
+            const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(getComputedStyle(probe).color);
+            probe.remove();
+            if (m) accent = (Number(m[1]) << 16) | (Number(m[2]) << 8) | Number(m[3]);
+        }
+        return [dark || light ? 1 : 0, dark ? 1 : 0, accent, contrast ? 1 : 0];
+    }
+
+    lookChanged() {
+        if (!this.watchingLook) return;
+        const look = this.readLook();
+        if (this.look && look.every((v, i) => v === this.look[i])) return;
+        this.look = look;
+        this.tell([APPEARANCE, ...look]);
+    }
+
     // The browser's list; `tell`: a `.sound_devices` event to each window.
     async findSoundDevices(tell) {
         try {
@@ -820,7 +948,7 @@ export class Media {
         } catch {
             this.soundDevices = [];
         }
-        if (tell) for (const w of this.windows) if (w && w.events.length < 4096) w.events.push([SOUND_DEVICES]);
+        if (tell) this.tell([SOUND_DEVICES]);
     }
 
     // The microphone: the browser asks the person first (and which one).

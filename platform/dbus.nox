@@ -68,6 +68,12 @@ Writer.i32 := proc(this: *mut Self, v: i32) {
     this.u32(u32.bitcast(v));
 };
 
+Writer.f64 := proc(this: *mut Self, v: f64) {
+    this.align(8);
+    bits := u64.bitcast(v);
+    for i: in 0..8 { this.byte(u8.truncate(bits >> u64.truncate(i * 8))) }
+};
+
 Writer.boolean := proc(this: *mut Self, v: bool) {
     this.u32(1 if v else 0);
 };
@@ -162,6 +168,13 @@ Reader.u32 := proc(this: *mut Self) -> u32 {
     at := this*.at;
     this*.at += 4;
     return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8 | u32.from(b[at + 2]*) << 16 | u32.from(b[at + 3]*) << 24;
+};
+
+Reader.f64 := proc(this: *mut Self) -> f64 {
+    this.align(8);
+    low := u64.from(this.u32());
+    high := u64.from(this.u32());
+    return f64.bitcast(low | high << 32);
 };
 
 Reader.i32 := proc(this: *mut Self) -> i32 {
@@ -495,6 +508,20 @@ Bus.call := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interface: *[
         return 0;
     }
     return this*.serial;
+};
+
+// Sends a signal from `path`; false when the bus is gone.
+Bus.emit := proc(this: *mut Self, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) -> bool {
+    if this*.fd < 0 { return false }
+    this*.serial += 1;
+    out := Writer{ };
+    defer out mut&.drop();
+    encode(out mut&, SIGNAL, this*.serial, 0, ""&, path, interface, member, signature, body);
+    if !this.send(out.bytes.elems) {
+        this.close();
+        return false;
+    }
+    return true;
 };
 
 // A method call and its reply (or error), waiting `ms` at most; the

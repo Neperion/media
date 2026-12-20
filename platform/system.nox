@@ -1,0 +1,164 @@
+// What Linux says about the computer and the person, for X11 and Wayland
+// alike: the battery (/sys/class/power_supply), the languages (the
+// locale's environment variables).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    power,
+    power_at,
+    languages,
+    AppId,
+}
+
+// The program's id to the desktop (WindowOptions.app_id), kept with the
+// window, 0-terminated for the system calls.
+AppId := struct {
+    bytes: [129]u8 = [0].repeat(129),
+    len: usize = 0,
+};
+
+AppId.of := proc(chosen: ?*str) -> Self {
+    program: [std.os.path_max + 1]u8 = undefined;
+    path: *[]u8 = std.os.exe_path(program mut&).ok orelse "nox"&;
+    name: [128]u8 = undefined;
+    id := types.app_id(chosen, path, name mut&);
+    out := Self{ .len = id.len };
+    for b: in id, i: in 0.. { out.bytes[i] = b* }
+    return out;
+};
+
+AppId.text := proc(this: *Self) -> *[]u8 {
+    return this*.bytes&[0..this*.len];
+};
+
+POWER := "/sys/class/power_supply"&;
+
+// A small sysfs file's text without its line end ("" when it can't be read).
+read_text := proc(a: Allocator, root: *[]u8, dir: *[]u8, name: *[]u8, into: *mut [64]u8) -> *[]u8 {
+    path := f"{root#s}/{dir#s}/{name#s}".allocate(a).ok orelse return ""&;
+    defer a.free(path);
+    bytes := std.fs.read_file(std.Stream.blocking(), a, path).ok orelse return ""&;
+    defer a.free(bytes);
+    n: usize = 0;
+    for b: in bytes {
+        if b* == '\n' or n == into*.len { break }
+        into*[n] = b*;
+        n += 1;
+    }
+    return into[0..n];
+};
+
+read_number := proc(a: Allocator, root: *[]u8, dir: *[]u8, name: *[]u8) -> ?u64 {
+    room: [64]u8 = undefined;
+    text := read_text(a, root, dir, name, room mut&);
+    if text.len == 0 { return null }
+    return u64.parse(text).ok;
+};
+
+// The battery and the mains, as the kernel sees them: a battery that
+// powers the computer (not a mouse's: scope "Device"), and whether a
+// mains supply is online.
+power := proc() -> types.Power {
+    return power_at(POWER);
+};
+
+// The same from the supplies listed under `root` (tests give a made-up one).
+power_at := proc(root: *[]u8) -> types.Power {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    out := types.Power{ };
+    dir := std.fs.Dir.open(s, root).ok orelse return out;
+    defer dir mut&.close(s);
+    mains := false;
+    mains_seen := false;
+    battery := false;
+    status: [64]u8 = undefined;
+    status_len: usize = 0;
+    while dir mut&.next(s).ok => entry: {
+        e := entry? orelse break;
+        room: [64]u8 = undefined;
+        kind := read_text(a, root, e.name, "type"&, room mut&);
+        if kind.eq("Mains"&) {
+            mains_seen = true;
+            if read_number(a, root, e.name, "online"&) == 1 { mains = true }
+        } else if kind.eq("Battery"&) and !battery {
+            scope_room: [64]u8 = undefined;
+            if read_text(a, root, e.name, "scope"&, scope_room mut&).eq("Device"&) { continue }
+            battery = true;
+            if read_number(a, root, e.name, "capacity"&)? => percent: { out.percent = u8.from(std.math.min(percent, 100)) }
+            text := read_text(a, root, e.name, "status"&, status mut&);
+            status_len = text.len;
+            // how long it lasts: energy (µWh) over power (µW), or charge (µAh) over current (µA)
+            now := read_number(a, root, e.name, "energy_now"&);
+            rate := read_number(a, root, e.name, "power_now"&);
+            if now == null or rate == null {
+                now = read_number(a, root, e.name, "charge_now"&);
+                rate = read_number(a, root, e.name, "current_now"&);
+            }
+            if now? => n: { if rate? => r: {
+                if r > 0 { out.seconds = u32.from(std.math.min(n * 3600 / r, u64.from(u32.max))) }
+            } }
+        }
+    }
+    said := status&[0..status_len];
+    if battery {
+        if said.eq("Charging"&) {
+            out.state = .charging;
+        } else if said.eq("Full"&) or (said.eq("Not charging"&) and mains) {
+            out.state = .charged;
+        } else if said.eq("Discharging"&) {
+            out.state = .on_battery;
+        } else {
+            out.state = .charged if mains else .on_battery;
+        }
+        if out.state != .on_battery { out.seconds = null }
+    } else if mains_seen {
+        out.state = .no_battery;
+    } else {
+        // no supplies listed at all: most desktops (and virtual machines)
+        out.state = .no_battery;
+    }
+    return out;
+};
+
+// The languages the person reads, most wanted first, into `out`: the
+// filled part. LANGUAGE's list ("de_DE:de:en"), else the locale that
+// messages use (LC_ALL, LC_MESSAGES, LANG).
+languages := proc(out: *mut []types.Language) -> *mut []types.Language {
+    n: usize = 0;
+    add := proc(out: *mut []types.Language, n: *mut usize, text: *[]u8) {
+        if n* == out.len { return }
+        if types.parse_language(text)? => l: {
+            for i: in 0..n* {
+                if out[i]*&.tag().eq(l&.tag()) { return }
+            }
+            out[n*]* = l;
+            n* += 1;
+        }
+    };
+    locale: *[]u8 = ""&;
+    for name: in ["LC_ALL"&, "LC_MESSAGES"&, "LANG"&]& {
+        if std.os.getenv(name*)? => v: {
+            if v.len > 0 {
+                locale = v;
+                break;
+            }
+        }
+    }
+    // LANGUAGE counts only when the locale isn't C (as gettext does)
+    if !(locale.len == 0 or locale.eq("C"&) or locale.eq("POSIX"&)) {
+        if std.os.getenv("LANGUAGE"&)? => list: {
+            start: usize = 0;
+            for i: in 0..list.len + 1 {
+                if i == list.len or list[i]* == ':' {
+                    if i > start { add(out, n mut&, list[start..i]) }
+                    start = i + 1;
+                }
+            }
+        }
+    }
+    add(out, n mut&, locale);
+    return out[0..n];
+};

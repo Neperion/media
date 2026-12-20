@@ -14,6 +14,9 @@ export {
     sound_devices,
     seconds,
     register_frame,
+    power,
+    languages,
+    message_box,
 }
 
 Event := types.Event;
@@ -63,6 +66,14 @@ extern "media" media_choose_file: proc(id: u32, multiple: bool, accept: [*]u8, a
 extern "media" media_open_link: proc(url: [*]u8, url_len: u32) -> bool;
 extern "media" media_clipboard_length: proc() -> i32;
 extern "media" media_clipboard_copy: proc(out: [*mut]u8, len: u32);
+extern "media" media_window_cursor_picture: proc(id: u32, pixels: [*]u32, width: u32, height: u32, hot_x: u32, hot_y: u32) -> bool;
+extern "media" media_message_box: proc(text: [*]u8, text_len: u32, buttons: u32) -> i32;
+extern "media" media_key_char: proc(key: u32, shift: bool) -> u32;
+extern "media" media_window_transparent: proc(id: u32, on: bool);
+extern "media" media_window_opacity: proc(id: u32, opacity: f32);
+extern "media" media_appearance: proc(out: [*mut]f64);
+extern "media" media_power: proc(out: [*mut]f64);
+extern "media" media_languages: proc(out: [*mut]u8, cap: u32) -> u32;
 
 // Seconds since the page started (performance.now()).
 seconds := proc() -> f64 {
@@ -89,6 +100,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
         return .{ .window = "the page has no place for a canvas"& };
     }
     this := Self{ .id = id };
+    if options.transparent { media_window_transparent(id, true) }
     if options.fullscreen {
         this&.fullscreen(true);
     }
@@ -183,6 +195,65 @@ Window.set_on_top := proc(this: *mut Self, on: bool) {
 };
 Window.flash := proc(this: *mut Self) { _ = this };
 
+// What `key` types on the person's layout (with Shift: `shift`), null
+// when it types nothing or the browser doesn't say (only Chrome and Edge
+// tell a page the layout).
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+    _ = this;
+    ch := media_key_char(u32.from(Key.tag_of(key)), shift);
+    return null if ch == 0 else ch;
+};
+
+// The name to show for `key` on the person's layout, into `out`: what it
+// types ("Z", "Ö"), else its English name ("Left Shift", "F5").
+Window.key_name := proc(this: *Self, key: Key, out: *mut [32]u8) -> *str {
+    return types.key_name(key, this.key_char(key, false), out);
+};
+
+// The pointer over the canvas becomes this picture: `pixels` holds
+// `width` x `height` colours, rows from the top, each 0xAARRGGBB (not
+// premultiplied); `hot` is the pixel that points (CSS's url() cursor:
+// browsers take up to 128 x 128). `set_cursor` goes back to a shape.
+Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32, hot: [2]u32) -> bool {
+    if width == 0 or height == 0 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return false }
+    return media_window_cursor_picture(this*.id, pixels.ptr, width, height, std.math.min(hot[0], width - 1), std.math.min(hot[1], height - 1));
+};
+
+// A message box over the page: the browser's alert (one button) or
+// confirm (two or more: the first or the second). Browsers show their
+// own buttons and title: the labels and kind don't show.
+message_box := proc(box: types.MessageBox) -> ?usize {
+    got := media_message_box(box.text.ptr, u32.from(box.text.len), u32.from(box.buttons.len));
+    return null if got < 0 else usize.from(u32.bitcast(got));
+};
+
+Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
+    _ = this;
+    return message_box(box);
+};
+
+// A page has no taskbar button: nothing.
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
+    _ = this;
+    _ = progress;
+};
+
+// A page has no window frame to move: drag areas and the aspect do nothing.
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
+    _ = this;
+    _ = areas;
+};
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
+    _ = this;
+    _ = width;
+    _ = height;
+};
+
+// How opaque the canvas is, 0 to 1 (its CSS opacity).
+Window.set_opacity := proc(this: *mut Self, opacity: f32) {
+    media_window_opacity(this*.id, std.math.clamp(opacity, 0.0, 1.0));
+};
+
 // The page's icon (its tab's): `pixels` 0xAARRGGBB, rows from the top.
 Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     if width == 0 or height == 0 or width > 512 or height > 512 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return }
@@ -208,6 +279,29 @@ Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []type
     screen*.bounds = [i32.from(r[0]), i32.from(r[1]), i32.from(r[2]), i32.from(r[3])];
     screen*.usable = [i32.from(r[4]), i32.from(r[5]), i32.from(r[6]), i32.from(r[7])];
     return out[0..1];
+};
+
+// A page knows only the screen's own mode: its size in pixels.
+Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> *mut []types.DisplayMode {
+    screens: [1]types.Screen = undefined;
+    found := this.screens(screens mut&[0..]);
+    if found.len == 0 or out.len == 0 { return out[0..0] }
+    b := found[0]*.bounds;
+    k := found[0]*.scale;
+    out[0]* = .{ .size = [u32.from(f32.from(b[2]) * k + 0.5), u32.from(f32.from(b[3]) * k + 0.5)] };
+    return out[0..1];
+};
+
+// A page can't change the screen's mode: fullscreen at its own (null or
+// that mode), false for others.
+Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> bool {
+    if mode? => want: {
+        modes: [1]types.DisplayMode = undefined;
+        now := this.display_modes(modes mut&[0..]);
+        if now.len == 0 or now[0]*.size[0] != want.size[0] or now[0]*.size[1] != want.size[1] { return false }
+    }
+    this.fullscreen(true);
+    return true;
 };
 
 // A page can't move the pointer: false.
@@ -474,6 +568,51 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
 
 // Opens `url` in a new tab (only soon after a click or a key: else the
 // browser blocks it, and this says so).
+look_of := proc(known: f64, dark: f64, accent: f64, contrast: f64) -> types.Appearance {
+    return .{ .known = known != 0.0, .dark = dark != 0.0, .accent = null if accent < 0.0 else u32.from(accent), .high_contrast = contrast != 0.0 };
+};
+
+// How the page should look (CSS's prefers-color-scheme and
+// prefers-contrast; the accent colour where the browser gives CSS's
+// AccentColor). From the first call on, `.appearance` events say when it
+// changes.
+Window.appearance := proc(this: *mut Self) -> types.Appearance {
+    _ = this;
+    r: [4]f64 = [0.0].repeat(4);
+    media_appearance(r mut&[0..].ptr);
+    return look_of(r[0], r[1], r[2], r[3]);
+};
+
+// The battery, where the browser tells (Chrome and Edge).
+power := proc() -> types.Power {
+    r: [3]f64 = [0.0].repeat(3);
+    media_power(r mut&[0..].ptr);
+    out := types.Power{ .state = types.PowerState.from(u8.from(r[0])) };
+    if r[1] >= 0.0 { out.percent = u8.from(std.math.min(r[1], 100.0)) }
+    if r[2] >= 0.0 { out.seconds = u32.from(std.math.min(r[2], 4.0e9)) }
+    return out;
+};
+
+// navigator.languages, into `out`.
+languages := proc(out: *mut []types.Language) -> *mut []types.Language {
+    bytes: [512]u8 = undefined;
+    len := usize.from(media_languages(bytes mut&[0..].ptr, u32.from(bytes.len)));
+    n: usize = 0;
+    start: usize = 0;
+    for i: in 0..len + 1 {
+        if i == len or bytes[i] == 0 {
+            if i > start and n < out.len {
+                if types.parse_language(bytes&[start..i])? => l: {
+                    out[n]* = l;
+                    n += 1;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return out[0..n];
+};
+
 Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
     _ = this;
     if !media_open_link(url.ptr, u32.from(url.len)) { return .{ .window = "the browser blocked the new tab"& } }
@@ -515,6 +654,10 @@ decode := proc(r: *[6]f64) -> ?Event {
         14 do { return .drag_left }
         15 do { return Event{ .drop = [f32.from(r*[1]), f32.from(r*[2])] } }
         16 do { return Event{ .chosen = r*[1] != 0.0 } }
+        17 do { return Event{ .appearance = look_of(r*[1], r*[2], r*[3], r*[4]) } }
+        18 do { return .screen_changed }
+        19 do { return .screens_changed }
+        20 do { return Event{ .occluded = r*[1] != 0.0 } }
         else { return null }
     }
 };

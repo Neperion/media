@@ -61,6 +61,24 @@ export {
     FileList,
     FileDialog,
     FileFilter,
+    Appearance,
+    Power,
+    PowerState,
+    Language,
+    parse_language,
+    DragArea,
+    DragAreas,
+    Progress,
+    app_id,
+    key_name,
+    premultiplied,
+    MessageBox,
+    MessageKind,
+    DisplayMode,
+    EDGE_TOP,
+    EDGE_BOTTOM,
+    EDGE_LEFT,
+    EDGE_RIGHT,
 }
 
 // A key, by where it is on the keyboard, not by what it types: `.w` is the
@@ -633,6 +651,96 @@ Event := union {
     drag_left:,             // dragged away again without dropping
     drop: [2]f32,           // files or text dropped at this point: Window.files()
     chosen: bool,           // the file dialog closed: Window.files() has the files chosen (false: none, cancelled)
+    appearance: Appearance, // the desktop turned dark or light, or its accent colour changed (once `Window.appearance()` was asked)
+    screen_changed:,        // the window moved to another screen (its scale or refresh may differ)
+    screens_changed:,       // screens came, went or changed: Window.screens() again
+    occluded: bool,         // the window can't be seen at all (true: hidden behind others, on another desktop...) or can again
+};
+
+// A part of a window that acts as a frame would (`Window.set_drag_areas`):
+// a press there moves the window (`edges` 0; a double click maximizes
+// it), or resizes it by those edges (`EDGE_TOP | EDGE_LEFT`: the top
+// left corner). For borderless windows that draw their own title bar.
+DragArea := struct {
+    box: [4]f32,                    // x, y, width, height, in pixels
+    edges: u8 = 0,
+};
+
+EDGE_TOP: u8 = 1;
+EDGE_BOTTOM: u8 = 2;
+EDGE_LEFT: u8 = 4;
+EDGE_RIGHT: u8 = 8;
+MAX_DRAG_AREAS := 16;
+
+// The drag areas a window keeps (the first 16 given; later ones win
+// where they overlap).
+DragAreas := struct {
+    list: [MAX_DRAG_AREAS]DragArea = undefined,
+    count: usize = 0,
+};
+
+DragAreas.set := proc(this: *mut Self, areas: *[]DragArea) {
+    this*.count = std.math.min(areas.len, MAX_DRAG_AREAS);
+    for i: in 0..this*.count { this*.list[i] = areas[i]* }
+};
+
+// The area at (x, y): its edges (0: it moves the window), null: none.
+DragAreas.at := proc(this: *Self, x: f32, y: f32) -> ?u8 {
+    found: ?u8 = null;
+    for i: in 0..this*.count {
+        b := this*.list[i].box;
+        if x >= b[0] and y >= b[1] and x < b[0] + b[2] and y < b[1] + b[3] { found = this*.list[i].edges }
+    }
+    return found;
+};
+
+// How the desktop looks, as the person set it: `Window.appearance()`.
+Appearance := struct {
+    dark: bool = false,             // dark rather than light
+    known: bool = false,            // the system said (false: it didn't, and `dark` is false)
+    accent: ?u32 = null,            // the accent colour, 0xRRGGBB, where the system has one
+    high_contrast: bool = false,
+};
+
+// Where the computer's power comes from: `media.power()`.
+PowerState := union.open(u8) {
+    unknown: = 0,                   // the system doesn't say
+    no_battery: = 1,                // plugged in, no battery (a desktop computer)
+    on_battery: = 2,                // running on its battery
+    charging: = 3,
+    charged: = 4,                   // plugged in, the battery full
+};
+
+Power := struct {
+    state: PowerState = .unknown,
+    percent: ?u8 = null,            // how full the battery is
+    seconds: ?u32 = null,           // how long it lasts at this rate (on battery), where the system knows
+};
+
+// A language the person reads, as a BCP 47 tag ("de-DE", "pt-BR", "ja"):
+// `media.languages(list)`, the first the most preferred.
+Language := struct {
+    bytes: [32]u8 = [0].repeat(32),
+    len: usize = 0,
+};
+
+Language.tag := proc(this: *Self) -> *[]u8 {
+    return this*.bytes&[0..this*.len];
+};
+
+// A tag from the ways systems write them: "de_DE.UTF-8@euro" (POSIX
+// locales) or "de-DE" both give "de-DE"; null for "C" and "POSIX".
+parse_language := proc(text: *[]u8) -> ?Language {
+    out := Language{ };
+    for b: in text {
+        if b* == '.' or b* == '@' { break }
+        if out.len == out.bytes.len { break }
+        out.bytes[out.len] = '-' if b* == '_' else b*;
+        out.len += 1;
+    }
+    t := out&.tag();
+    if t.len == 0 or t.eq("C"&) or t.eq("POSIX"&) { return null }
+    return out;
 };
 
 // A screen (a monitor), as `Window.screens` lists them.
@@ -644,6 +752,13 @@ Screen := struct {
     primary: bool = false,
     name_bytes: [64]u8 = [0].repeat(64),
     name_len: usize = 0,
+};
+
+// A way a screen can be driven: its size in pixels and how often it is
+// redrawn (`Window.display_modes`, `Window.fullscreen_mode`).
+DisplayMode := struct {
+    size: [2]u32 = [0, 0],
+    refresh: f32 = 0.0,     // times a second (0: not known)
 };
 
 // What the system calls it ("DP-1", "DELL U2720Q"...).
@@ -691,6 +806,155 @@ WindowOptions := struct {
     max_size: [2]u32 = [0, 0],      // the largest (0: no limit)
     borderless: bool = false,       // no title bar or frame
     on_top: bool = false,           // above other windows
+    // the desktop shows through where the window's pixels aren't opaque:
+    // `present`'s top byte is then each pixel's alpha, its colour
+    // premultiplied by it (0x80402000: half see-through orange). Needs a
+    // compositing desktop; GPU programs draw with premultiplied alpha.
+    transparent: bool = false,
+    // the program's name to the desktop: its .desktop file's, without
+    // ".desktop" (Wayland's app id, X11's WM_CLASS). Taskbars group its
+    // windows, and find its icon and progress, by it. null: the program
+    // file's name. (Windows and pages don't use it.)
+    app_id: ?*str = null,
+};
+
+// A key's name to show a person, into `out`: what it types on their
+// layout when it types something (`typed`: `Window.key_char`'s, capital
+// letters: "Q", "Ä", "Ñ"), else its English name ("Left Shift", "Keypad
+// Enter", "F5").
+key_name := proc(key: Key, typed: ?u32, out: *mut [32]u8) -> *str {
+    n: usize = 0;
+    tag := Key.tag_of(key);
+    keypad := tag >= 84 and tag <= 99 or tag == 103;      // named as keypad keys, whatever they type
+    if typed? => ch: {
+        if ch > 0x20 and ch != 0x7f and !keypad {
+            up := ch;
+            if ch >= 'a' and ch <= 'z' or ch >= 0xe0 and ch <= 0xfe and ch != 0xf7 { up = ch - 32 }
+            else if ch >= 0x3b1 and ch <= 0x3c9 and ch != 0x3c2 { up = ch - 32 }       // Greek
+            else if ch >= 0x430 and ch <= 0x44f { up = ch - 32 }                        // Cyrillic
+            bytes: [4]u8 = undefined;
+            switch std.unicode.utf8_encode(up, bytes mut&) {
+                .ok => k: do {
+                    for i: in 0..k { out*[i] = bytes[i] }
+                    return (*str).from_unchecked(out[0..k]);
+                }
+                .err do { }
+            }
+        }
+    }
+    // (an open union: a key without a name here has none to give)
+    name: *[]u8 = ""&;
+    for v: in Key.variants {
+        if v.active(key) { name = v.name& }
+    }
+    special: ?*[]u8 = null;
+    switch key {
+        .unknown do { special = "Unknown"& }
+        .n1, .n2, .n3, .n4, .n5, .n6, .n7, .n8, .n9, .n0 do { special = name[1..] }
+        .kp_divide do { special = "Keypad /"& }
+        .kp_multiply do { special = "Keypad *"& }
+        .kp_minus do { special = "Keypad -"& }
+        .kp_plus do { special = "Keypad +"& }
+        .kp_period do { special = "Keypad ."& }
+        .kp_equals do { special = "Keypad ="& }
+        .non_us_backslash do { special = "Non-US \\"& }
+        .grave do { special = "`"& }
+        .page_up do { special = "Page Up"& }
+        .page_down do { special = "Page Down"& }
+        else { }
+    }
+    if special? => text: {
+        for b: in text { if n < out*.len { out*[n] = b*; n += 1 } }
+        return (*str).from_unchecked(out[0..n]);
+    }
+    if name.len == 0 {
+        // a key without a name here: its number
+        switch f"Key {Key.tag_of(key)}".write_to(out[0..]) {
+            .ok => t: do { return t }
+            .err do { return "Key"& }
+        }
+    }
+    // "left_shift" -> "Left Shift", "kp_enter" -> "Keypad Enter"
+    from: usize = 0;
+    if name.len > 3 and name[0..3].eq("kp_"&) {
+        for b: in "Keypad "& { out*[n] = b*; n += 1 }
+        from = 3;
+    }
+    start := true;
+    for b: in name[from..] {
+        if n == out*.len { break }
+        if b* == '_' {
+            out*[n] = ' ';
+            start = true;
+        } else {
+            out*[n] = b* - 32 if start and b* >= 'a' and b* <= 'z' else b*;
+            start = false;
+        }
+        n += 1;
+    }
+    return (*str).from_unchecked(out[0..n]);
+};
+
+// A message box's look: its icon (and its sound, on Windows).
+MessageKind := union { info:, warning:, error: };
+
+// A message the person reads and answers with a button
+// (`media.message_box`, `Window.message_box`): modal, it returns when
+// they choose. Up to 3 buttons, in the order shown; the first is the
+// default.
+MessageBox := struct {
+    title: *str = "Nox"&,
+    text: *str = ""&,
+    kind: MessageKind = .info,
+    buttons: *[]*str = OK&[..],
+};
+
+OK: [1]*str = ["OK"&];
+
+// 0xAARRGGBB with its colour times its alpha (as compositors blend).
+premultiplied := proc(p: u32) -> u32 {
+    a := p >> 24;
+    if a == 255 { return p }
+    r := ((p >> 16 & 0xff) * a + 127) / 255;
+    g := ((p >> 8 & 0xff) * a + 127) / 255;
+    b := ((p & 0xff) * a + 127) / 255;
+    return a << 24 | r << 16 | g << 8 | b;
+};
+
+// What the window's taskbar button shows (`Window.set_progress`).
+Progress := union {
+    none:,                  // nothing
+    busy:,                  // working, how far along unknown
+    value: f32,             // this much done, 0 to 1
+    paused: f32,            // stopped this far (Windows: yellow)
+    failed: f32,            // stopped this far, with an error (Windows: red)
+};
+
+// The id `WindowOptions.app_id` gives, or the program file's name, into
+// `out` (letters, digits, '.', '-', '_' kept; "nox" when nothing is left).
+app_id := proc(chosen: ?*str, program: *[]u8, out: *mut [128]u8) -> *[]u8 {
+    from: *[]u8 = program;
+    if chosen? => id: { from = id }
+    // the file's name: after the last '/' or '\', without ".exe"
+    start: usize = 0;
+    for b: in from, i: in 0.. {
+        if b* == '/' or b* == '\\' { start = i + 1 }
+    }
+    name := from[start..];
+    if name.len > 4 and name[name.len - 4..].eq(".exe"&) { name = name[0..name.len - 4] }
+    n: usize = 0;
+    for b: in name {
+        ok := b* >= 'a' and b* <= 'z' or b* >= 'A' and b* <= 'Z' or b* >= '0' and b* <= '9' or b* == '.' or b* == '-' or b* == '_';
+        if ok and n < out*.len {
+            out*[n] = b*;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        for b: in "nox"&, i: in 0.. { out*[i] = b* }
+        n = 3;
+    }
+    return out[0..n];
 };
 
 // What a GPU library needs to draw in a window: std's WindowHandle (the

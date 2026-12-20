@@ -12,11 +12,24 @@ winjoy := import("winjoy.nox");
 keymap := import("keymap.nox");
 wasapi := import("wasapi.nox");
 winshell := import("winshell.nox");
+winsystem := import("winsystem.nox");
 
 export {
     Window,
     seconds,
+    power,
+    languages,
+    message_box,
 }
+
+power := winsystem.power;
+languages := winsystem.languages;
+
+// A message box of its own (no window over it): the button chosen, null
+// when it was closed.
+message_box := proc(box: types.MessageBox) -> ?usize {
+    return winshell.message_box(null, box);
+};
 
 Event := types.Event;
 Key := types.Key;
@@ -100,6 +113,7 @@ extern "user32" DestroyWindow: proc.callconv(.winapi)(hwnd: Handle) -> i32;
 extern "user32" ShowWindow: proc.callconv(.winapi)(hwnd: Handle, cmd: i32) -> i32;
 extern "user32" EnumDisplayMonitors: proc.callconv(.winapi)(dc: ?Handle, clip: ?*Rect, each: *proc.callconv(.winapi)(monitor: Handle, dc: ?Handle, rect: *Rect, data: isize) -> i32, data: isize) -> i32;
 extern "user32" EnumDisplaySettingsW: proc.callconv(.winapi)(device: [*]u16, mode: u32, out: [*mut]u8) -> i32;
+extern "user32" ChangeDisplaySettingsExW: proc.callconv(.winapi)(device: [*]u16, mode: ?[*]u8, hwnd: ?Handle, flags: u32, param: ?[*mut]u8) -> i32;
 extern "user32" EnumDisplayDevicesW: proc.callconv(.winapi)(device: [*]u16, index: u32, out: [*mut]u8, flags: u32) -> i32;
 extern "shcore" GetDpiForMonitor: proc.callconv(.winapi)(monitor: Handle, kind: u32, x: *mut u32, y: *mut u32) -> i32;
 extern "user32" IsIconic: proc.callconv(.winapi)(hwnd: Handle) -> i32;
@@ -107,6 +121,7 @@ extern "user32" IsZoomed: proc.callconv(.winapi)(hwnd: Handle) -> i32;
 extern "user32" FlashWindowEx: proc.callconv(.winapi)(info: *FlashInfo) -> i32;
 extern "user32" SendMessageW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
 extern "user32" CreateIconFromResourceEx: proc.callconv(.winapi)(bits: [*]u8, size: u32, icon: i32, version: u32, width: i32, height: i32, flags: u32) -> ?Handle;
+extern "user32" DestroyCursor: proc.callconv(.winapi)(cursor: Handle) -> i32;
 extern "user32" DestroyIcon: proc.callconv(.winapi)(icon: Handle) -> i32;
 extern "kernel32" SetThreadExecutionState: proc.callconv(.winapi)(flags: u32) -> u32;
 extern "user32" DefWindowProcW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
@@ -136,6 +151,9 @@ extern "imm32" ImmSetCompositionWindow: proc.callconv(.winapi)(imc: Handle, form
 extern "imm32" ImmSetCandidateWindow: proc.callconv(.winapi)(imc: Handle, form: *CandidateForm) -> i32;
 extern "imm32" ImmAssociateContextEx: proc.callconv(.winapi)(hwnd: Handle, imc: ?Handle, flags: u32) -> i32;
 extern "imm32" ImmNotifyIME: proc.callconv(.winapi)(imc: Handle, action: u32, index: u32, value: u32) -> i32;
+extern "user32" SetLayeredWindowAttributes: proc.callconv(.winapi)(hwnd: Handle, key: u32, alpha: u8, flags: u32) -> i32;
+extern "user32" MapVirtualKeyW: proc.callconv(.winapi)(code: u32, map: u32) -> u32;
+extern "user32" ToUnicode: proc.callconv(.winapi)(vk: u32, scan: u32, state: *[256]u8, out: [*mut]u16, cap: i32, flags: u32) -> i32;
 extern "user32" GetCursorPos: proc.callconv(.winapi)(point: *mut Point) -> i32;
 extern "user32" GetSystemMetrics: proc.callconv(.winapi)(index: i32) -> i32;
 extern "user32" SetTimer: proc.callconv(.winapi)(hwnd: Handle, id: usize, ms: u32, callback: ?[*mut]u8) -> usize;
@@ -161,6 +179,13 @@ extern "user32" ReleaseDC: proc.callconv(.winapi)(hwnd: Handle, dc: Handle) -> i
 extern "user32" SetProcessDpiAwarenessContext: proc.callconv(.winapi)(context: isize) -> i32;
 extern "user32" GetDpiForWindow: proc.callconv(.winapi)(hwnd: Handle) -> u32;
 extern "user32" AdjustWindowRectExForDpi: proc.callconv(.winapi)(rect: *mut Rect, style: u32, menu: i32, ex_style: u32, dpi: u32) -> i32;
+extern "gdi32" CreateCompatibleDC: proc.callconv(.winapi)(dc: ?Handle) -> ?Handle;
+extern "gdi32" CreateDIBSection: proc.callconv(.winapi)(dc: ?Handle, info: *BitmapInfoHeader, usage: u32, bits: *mut ?[*mut]u32, section: ?Handle, offset: u32) -> ?Handle;
+extern "gdi32" SelectObject: proc.callconv(.winapi)(dc: Handle, object: Handle) -> ?Handle;
+extern "gdi32" DeleteObject: proc.callconv(.winapi)(object: Handle) -> i32;
+extern "gdi32" DeleteDC: proc.callconv(.winapi)(dc: Handle) -> i32;
+extern "user32" UpdateLayeredWindow: proc.callconv(.winapi)(hwnd: Handle, dst_dc: ?Handle, dst: ?*Point, size: *Point, src_dc: Handle, src: *Point, key: u32, blend: *Blend, flags: u32) -> i32;
+Blend := struct.ordered { op: u8, flags: u8, alpha: u8, format: u8 };
 extern "gdi32" SetDIBitsToDevice: proc.callconv(.winapi)(dc: Handle, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: [*]u8, info: *BitmapInfoHeader, usage: u32) -> i32;
 
 WM_SIZE: u32 = 0x0005;
@@ -169,8 +194,16 @@ WM_KILLFOCUS: u32 = 0x0008;
 WM_CLOSE: u32 = 0x0010;
 WM_ERASEBKGND: u32 = 0x0014;
 WM_SETCURSOR: u32 = 0x0020;
+WM_NCHITTEST: u32 = 0x0084;
+WM_DISPLAYCHANGE: u32 = 0x007e;
+WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
+WM_SIZING: u32 = 0x0214;
+WS_EX_LAYERED: isize = 0x00080000;
 WM_MOUSELEAVE: u32 = 0x02a3;
 WM_DPICHANGED: u32 = 0x02e0;
+WM_SETTINGCHANGE: u32 = 0x001a;
+WM_SYSCOLORCHANGE: u32 = 0x0015;
+WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 TME_LEAVE: u32 = 2;
 
 // TRACKMOUSEEVENT: asks for WM_MOUSELEAVE when the pointer leaves the window.
@@ -267,6 +300,7 @@ State := struct {
     composing_len: usize = 0,
     composing_caret: usize = 0,
     cursor: ?Handle = null,         // the pointer's look over the window (null: none)
+    custom: ?Handle = null,         // the cursor set_cursor_picture made
     shape: types.Cursor = .arrow,
     fullscreen: bool = false,
     saved_style: isize = 0,
@@ -279,6 +313,27 @@ State := struct {
     winjoy: winjoy.WinJoy = .{ },   // other HID game controllers: wheels, sticks, other pads
     file_list: types.FileList = .{ },   // the last drop or dialog's (Window.files)
     drops: ?*mut winshell.Target = null,    // null: drops come as WM_DROPFILES
+    look: types.Appearance = .{ },  // the desktop's look, as last read
+    watching_look: bool = false,    // the program asked: `.appearance` events
+    drag_areas: types.DragAreas = .{ },     // what moves or resizes the window (set_drag_areas)
+    aspect: [2]u32 = [0, 0],        // the drawable area's width to height (0: any)
+    transparent: bool = false,      // WindowOptions.transparent: a layered window `present` fills
+    alpha: u8 = 255,                // its opacity (set_opacity)
+    layer_dc: ?Handle = null,       // the picture it shows: a memory DC with a DIB section
+    layer_bitmap: ?Handle = null,
+    layer_old: ?Handle = null,      // what the DC held before
+    layer_bits: ?[*mut]u32 = null,
+    layer_size: [2]u32 = [0, 0],
+    monitor: ?Handle = null,        // the monitor it is mostly on, as last told (`.screen_changed`)
+    mode_device: ?[32]u16 = null,   // the display fullscreen_mode changed the mode of
+    occluded: bool = false,         // minimized, as last told (`.occluded`)
+};
+
+// Whether the window went to another monitor: `.screen_changed`.
+State.check_monitor := proc(this: *mut Self) {
+    now := MonitorFromWindow(this*.hwnd, 2);         // MONITOR_DEFAULTTONEAREST
+    if this*.monitor != null and now != this*.monitor { this.push(.screen_changed) }
+    this*.monitor = now;
 };
 
 State.push := proc(this: *mut Self, e: Event) {
@@ -372,8 +427,10 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     }
     width := std.math.max(options.size[0], 1);
     height := std.math.max(options.size[1], 1);
-    style := style_for(options.resizable, options.borderless);
+    // a transparent window is a layered one: Windows draws no frame for it
+    style := style_for(options.resizable and !options.transparent, options.borderless or options.transparent);
     ex_style := WS_EX_TOPMOST if options.on_top else 0;
+    if options.transparent { ex_style |= u32.from(WS_EX_LAYERED) }
     frame := Rect{ .left = 0, .top = 0, .right = i32.from(width), .bottom = i32.from(height) };
     _ = AdjustWindowRectEx(frame mut&, style, 0, ex_style);
     x := CW_USEDEFAULT;
@@ -404,7 +461,9 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     state*.scaled = options.scaled;
     state*.min_size = options.min_size;
     state*.max_size = options.max_size;
-    state*.borderless = options.borderless;
+    state*.borderless = options.borderless or options.transparent;
+    state*.transparent = options.transparent;
+    state*.monitor = MonitorFromWindow(hwnd, 2);
     state*.resizable = options.resizable;
     client := Rect{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
     _ = GetClientRect(hwnd, client mut&);
@@ -415,6 +474,9 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     mouse := RawInputDevice{ .usage_page = 1, .usage = 2, .flags = 0, .target = hwnd };
     _ = RegisterRawInputDevices(mouse&, 1, u32.from(RawInputDevice.size));
     state*.drops = winshell.start_drops(hwnd, state*.file_list mut&);
+    // the title bar dark when apps are
+    state*.look = winsystem.appearance();
+    winsystem.dark_title_bar(hwnd, state*.look.dark);
     _ = ShowWindow(hwnd, 5);
     this := Self{ .state = state };
     if options.fullscreen {
@@ -428,6 +490,9 @@ Window.close := proc(this: *mut Self) {
         this.capture(false);
     }
     state := this*.state;
+    drop_layer(state);
+    restore_mode(state);
+    if state*.custom? => c: { _ = DestroyCursor(c) }
     state*.hid mut&.close_all();
     state*.winjoy mut&.close_all();
     state*.pads.mappings mut&.drop();
@@ -486,6 +551,7 @@ Window.fullscreen := proc(this: *Self, on: bool) {
     if on == s*.fullscreen {
         return;
     }
+    if !on { restore_mode(s) }
     if on {
         s*.saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         _ = GetWindowRect(hwnd, s*.saved_rect mut&);
@@ -502,6 +568,101 @@ Window.fullscreen := proc(this: *Self, on: bool) {
         _ = SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_FRAMECHANGED);
     }
     s*.fullscreen = on;
+};
+
+// The device of the monitor the window is mostly on ("\\.\DISPLAY1").
+device_of := proc(hwnd: Handle) -> ?[32]u16 {
+    monitor := MonitorFromWindow(hwnd, 2)? orelse return null;
+    info := MonitorInfoEx{ .size = u32.from(MonitorInfoEx.size), .monitor = std.mem.zeroes(Rect), .work = std.mem.zeroes(Rect), .flags = 0, .device = [0].repeat(32) };
+    if GetMonitorInfoW(monitor, (*mut MonitorInfo).from(info mut&)) == 0 { return null }
+    return info.device;
+};
+
+// DEVMODEW's numbers: bits a pixel (168), width (172), height (176),
+// refresh (184).
+mode_word := proc(mode: *[220]u8, at: usize) -> u32 {
+    return u32.from(mode*[at]) | u32.from(mode*[at + 1]) << 8 | u32.from(mode*[at + 2]) << 16 | u32.from(mode*[at + 3]) << 24;
+};
+
+// The modes the screen the window is on can be driven at (its
+// resolutions and refresh rates), into `out`: the filled part.
+Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> *mut []types.DisplayMode {
+    device := device_of(this*.state*.hwnd)? orelse return out[0..0];
+    n: usize = 0;
+    i: u32 = 0;
+    while n < out.len {
+        mode: [220]u8 = [0].repeat(220);
+        mode[68] = 220;                             // dmSize
+        if EnumDisplaySettingsW(device&[0..].ptr, i, mode mut&[0..].ptr) == 0 { break }
+        i += 1;
+        if mode_word(mode&, 168) != 32 { continue }
+        m := types.DisplayMode{ .size = [mode_word(mode&, 172), mode_word(mode&, 176)], .refresh = f32.from(mode_word(mode&, 184)) };
+        seen := false;
+        for d: in out[0..n] { if d*.size[0] == m.size[0] and d*.size[1] == m.size[1] and d*.refresh == m.refresh { seen = true } }
+        if !seen {
+            out[n]* = m;
+            n += 1;
+        }
+    }
+    return out[0..n];
+};
+
+// Fullscreen at another display mode (one of `display_modes`): the
+// screen changes to it while the window is fullscreen, and goes back when
+// it leaves fullscreen or closes. Null: fullscreen at the desktop's own
+// mode. False when the system refused.
+Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> bool {
+    s := this*.state;
+    want := mode? orelse return this.fullscreen_at_desktop();
+    device := device_of(s*.hwnd)? orelse return false;
+    // the mode of that size nearest that refresh rate
+    best: ?[220]u8 = null;
+    off: f32 = 1.0e9;
+    i: u32 = 0;
+    while true {
+        m: [220]u8 = [0].repeat(220);
+        m[68] = 220;
+        if EnumDisplaySettingsW(device&[0..].ptr, i, m mut&[0..].ptr) == 0 { break }
+        i += 1;
+        if mode_word(m&, 168) != 32 or mode_word(m&, 172) != want.size[0] or mode_word(m&, 176) != want.size[1] { continue }
+        d := std.math.abs(f32.from(mode_word(m&, 184)) - want.refresh);
+        if d < off {
+            off = d;
+            best = m;
+        }
+    }
+    chosen := best? orelse return false;
+    // only these fields: DM_BITSPERPEL, DM_PELSWIDTH, DM_PELSHEIGHT, DM_DISPLAYFREQUENCY
+    fields: u32 = 0x40000 | 0x80000 | 0x100000 | 0x400000;
+    for k: in 0..4 { chosen[72 + k] = u8.truncate(fields >> u32.truncate(k * 8)) }
+    if ChangeDisplaySettingsExW(device&[0..].ptr, chosen&[0..].ptr, null, 4, null) != 0 { return false }      // CDS_FULLSCREEN
+    if s*.mode_device == null { s*.mode_device = device }
+    if s*.fullscreen {
+        // already fullscreen: over the monitor's new size
+        info := MonitorInfo{ .size = u32.from(MonitorInfo.size), .monitor = std.mem.zeroes(Rect), .work = std.mem.zeroes(Rect), .flags = 0 };
+        if MonitorFromWindow(s*.hwnd, 2)? => monitor: {
+            if GetMonitorInfoW(monitor, info mut&) != 0 {
+                r := info.monitor;
+                _ = SetWindowPos(s*.hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+            }
+        }
+        return true;
+    }
+    this.fullscreen(true);
+    return true;
+};
+
+Window.fullscreen_at_desktop := proc(this: *mut Self) -> bool {
+    restore_mode(this*.state);
+    this.fullscreen(true);
+    return true;
+};
+
+// The display mode fullscreen_mode changed, back as it was.
+restore_mode := proc(s: *mut State) {
+    device := s*.mode_device? orelse return;
+    s*.mode_device = null;
+    _ = ChangeDisplaySettingsExW(device&[0..].ptr, null, null, 0, null);
 };
 
 // Where the drawable area's top left is on the desktop, in pixels.
@@ -553,6 +714,73 @@ Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
 limit := proc(n: u32, s: *State) -> u32 {
     if n == 0 { return 0 }
     return scaled_size(n, s*.scale) if s*.scaled else n;
+};
+
+// What `key` types on the person's keyboard layout (with Shift held:
+// `shift`), null when it types nothing (Enter, arrows, F1...): to label
+// keys as the person sees them ("Press Z" on AZERTY for `.w`).
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+    _ = this;
+    // the keys that type: their scan codes (set 1) are Linux's numbers
+    scan := keymap.evdev_of(key)? orelse return null;
+    if scan >= 0x47 and key != .non_us_backslash { return null }       // the keypad and beyond
+    vk := MapVirtualKeyW(scan, 3);                  // MAPVK_VSC_TO_VK_EX
+    if vk == 0 { return null }
+    state: [256]u8 = [0].repeat(256);
+    if shift { state[0x10] = 0x80 }                 // VK_SHIFT
+    out: [4]u16 = [0].repeat(4);
+    // flag 4: leaves the keyboard's state (a dead key's) as it was
+    n := ToUnicode(vk, scan, state&, out mut&[0..].ptr, 4, 4);
+    if n == 0 { return null }
+    ch := u32.from(out[0]);
+    if ch < 0x20 or ch == 0x7f { return null }
+    return ch;
+};
+
+// The name to show for `key` on the person's layout, into `out`: what it
+// types ("Z", "Ö"), else its English name ("Left Shift", "F5").
+Window.key_name := proc(this: *Self, key: Key, out: *mut [32]u8) -> *str {
+    return types.key_name(key, this.key_char(key, false), out);
+};
+
+// A message box over the window (modal to it): the button chosen, null
+// when it was closed.
+Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
+    return winshell.message_box(this*.state*.hwnd, box);
+};
+
+// What the taskbar button shows: how far a long task is.
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
+    winshell.set_progress(this*.state*.hwnd, progress);
+};
+
+// Where a press moves or resizes the window (a borderless one draws its
+// own title bar): WM_NCHITTEST answers from these.
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
+    this*.state*.drag_areas mut&.set(areas);
+};
+
+// Keeps the drawable area's width to height at `width` to `height` while
+// the person resizes it (0, 0: any).
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
+    this*.state*.aspect = [width, height];
+};
+
+// How opaque the whole window is, 0 to 1 (a layered window below 1).
+Window.set_opacity := proc(this: *mut Self, opacity: f32) {
+    hwnd := this*.state*.hwnd;
+    v := std.math.clamp(opacity, 0.0, 1.0);
+    if this*.state*.transparent {
+        this*.state*.alpha = u8.truncate(u32.from(f64.from(v) * 255.0 + 0.5));     // the next present's
+        return;
+    }
+    ex := GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if v >= 1.0 {
+        if ex & WS_EX_LAYERED != 0 { _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED) }
+        return;
+    }
+    if ex & WS_EX_LAYERED == 0 { _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED) }
+    _ = SetLayeredWindowAttributes(hwnd, 0, u8.truncate(u32.from(f64.from(v) * 255.0 + 0.5)), 2);     // LWA_ALPHA
 };
 
 Window.minimize := proc(this: *mut Self) { _ = ShowWindow(this*.state*.hwnd, 6) };      // SW_MINIMIZE
@@ -804,13 +1032,62 @@ CURSOR_IDS: [types.CURSORS]usize = [32512, 32513, 32649, 32514, 32650, 32515, 32
 // How the pointer looks over the window (while it isn't captured).
 Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
     s := this*.state;
-    if shape == s*.shape { return }
+    if shape == s*.shape and s*.custom == null { return }
     s*.shape = shape;
     at := usize.from(types.Cursor.tag_of(shape));
     id := CURSOR_IDS[at] if at < types.CURSORS else IDC_ARROW;
     s*.cursor = LoadCursorW(null, id) if id != 0 else null;
-    // now, if the pointer is over the window's inside (else at its
-    // next WM_SETCURSOR)
+    show_cursor(s);
+    if s*.custom? => old: { _ = DestroyCursor(old) }
+    s*.custom = null;
+};
+
+// The pointer over the window becomes this picture: `pixels` holds
+// `width` x `height` colours, rows from the top, each 0xAARRGGBB (not
+// premultiplied); `hot` is the pixel that points. `set_cursor` goes back
+// to a system shape. False when the system can't make it.
+Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32, hot: [2]u32) -> bool {
+    s := this*.state;
+    if width == 0 or height == 0 or width > 256 or height > 256 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return false }
+    // a cursor resource in memory: the hot spot, then as set_icon's
+    a := std.heap.allocator;
+    mask_row := ((width + 31) / 32) * 4;
+    size := 4 + 40 + usize.from(width * height * 4) + usize.from(mask_row * height);
+    bytes := a.alloc(u8, size).ok orelse return false;
+    defer a.free(bytes);
+    std.mem.set(bytes, 0);
+    put16 := proc(b: *mut []u8, at: usize, v: u32) {
+        b[at]* = u8.truncate(v);
+        b[at + 1]* = u8.truncate(v >> 8);
+    };
+    put16(bytes, 0, std.math.min(hot[0], width - 1));
+    put16(bytes, 2, std.math.min(hot[1], height - 1));
+    put16(bytes, 4, 40);
+    put16(bytes, 8, width);
+    put16(bytes, 12, height * 2);
+    bytes[16]* = 1;                             // planes
+    bytes[18]* = 32;                            // bits a pixel
+    put16(bytes, 24, width * height * 4);
+    put16(bytes, 26, (width * height * 4) >> 16);
+    for y: in 0..height {
+        for x: in 0..width {
+            v := pixels[usize.from(y * width + x)]*;
+            at := 44 + usize.from(((height - 1 - y) * width + x) * 4);
+            put16(bytes, at, v);
+            put16(bytes, at + 2, v >> 16);
+        }
+    }
+    made := CreateIconFromResourceEx(bytes.ptr, u32.from(size), 0, 0x00030000, i32.from(width), i32.from(height), 0)? orelse return false;
+    if s*.custom? => old: { _ = DestroyCursor(old) }
+    s*.custom = made;
+    s*.cursor = made;
+    show_cursor(s);
+    return true;
+};
+
+// The window's cursor now, if the pointer is over the window's inside
+// (else at its next WM_SETCURSOR).
+show_cursor := proc(s: *mut State) {
     if s*.captured { return }
     p := Point{ .x = 0, .y = 0 };
     if GetCursorPos(p mut&) == 0 { return }
@@ -854,6 +1131,10 @@ Window.handle := proc(this: *Self) -> WindowHandle {
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     hwnd := this*.state*.hwnd;
+    if this*.state*.transparent {
+        present_layered(this*.state, pixels, width, height);
+        return;
+    }
     dc := GetDC(hwnd)? orelse return;
     info := BitmapInfoHeader{
         .size = u32.from(BitmapInfoHeader.size),
@@ -870,6 +1151,60 @@ Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32)
     };
     _ = SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, ([*]u8).from(pixels.ptr), info&, 0);
     _ = ReleaseDC(hwnd, dc);
+};
+
+// A transparent window's picture: copied into a DIB section, which
+// UpdateLayeredWindow shows with its alpha (premultiplied, as given).
+present_layered := proc(s: *mut State, pixels: *[]u32, width: u32, height: u32) {
+    if width == 0 or height == 0 { return }
+    if s*.layer_size[0] != width or s*.layer_size[1] != height or s*.layer_dc == null {
+        drop_layer(s);
+        info := BitmapInfoHeader{
+            .size = u32.from(BitmapInfoHeader.size),
+            .width = i32.from(width),
+            .height = -i32.from(height),
+            .planes = 1,
+            .bit_count = 32,
+            .compression = 0,
+            .size_image = 0,
+            .x_ppm = 0,
+            .y_ppm = 0,
+            .clr_used = 0,
+            .clr_important = 0,
+        };
+        dc := CreateCompatibleDC(null)? orelse return;
+        bits: ?[*mut]u32 = null;
+        if CreateDIBSection(dc, info&, 0, bits mut&, null, 0)? => bitmap: {
+            s*.layer_old = SelectObject(dc, bitmap);
+            s*.layer_bitmap = bitmap;
+        } else {
+            _ = DeleteDC(dc);
+            return;
+        }
+        s*.layer_dc = dc;
+        s*.layer_bits = bits;
+        s*.layer_size = [width, height];
+    }
+    to := s*.layer_bits? orelse return;
+    count := usize.from(width) * usize.from(height);
+    std.mem.copy(to[0..count], pixels[0..count]);
+    size := Point{ .x = i32.from(width), .y = i32.from(height) };
+    origin := Point{ .x = 0, .y = 0 };
+    blend := Blend{ .op = 0, .flags = 0, .alpha = s*.alpha, .format = 1 };       // AC_SRC_OVER, AC_SRC_ALPHA
+    _ = UpdateLayeredWindow(s*.hwnd, null, null, size&, s*.layer_dc?, origin&, 0, blend&, 2);        // ULW_ALPHA
+};
+
+drop_layer := proc(s: *mut State) {
+    if s*.layer_dc? => dc: {
+        if s*.layer_old? => old: { _ = SelectObject(dc, old) }
+        if s*.layer_bitmap? => bitmap: { _ = DeleteObject(bitmap) }
+        _ = DeleteDC(dc);
+    }
+    s*.layer_dc = null;
+    s*.layer_bitmap = null;
+    s*.layer_old = null;
+    s*.layer_bits = null;
+    s*.layer_size = [0, 0];
 };
 
 Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
@@ -974,6 +1309,49 @@ Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, e
     return this*.state*.hid mut&.trigger_effect(pad, which, effect);
 };
 
+// WM_NCHITTEST's answer for a drag area's edges (0: the title bar's).
+hit_of := proc(edges: u8, resizable: bool) -> isize {
+    if edges == 0 { return 2 }                              // HTCAPTION
+    if !resizable { return 1 }                              // HTCLIENT: the program's press
+    switch edges {
+        1 do { return 12 }                                  // HTTOP
+        2 do { return 15 }                                  // HTBOTTOM
+        4 do { return 10 }                                  // HTLEFT
+        8 do { return 11 }                                  // HTRIGHT
+        5 do { return 13 }                                  // HTTOPLEFT
+        9 do { return 14 }                                  // HTTOPRIGHT
+        6 do { return 16 }                                  // HTBOTTOMLEFT
+        10 do { return 17 }                                 // HTBOTTOMRIGHT
+        else { return 1 }
+    }
+};
+
+// WM_SIZING: makes the window rectangle `r` the one whose drawable area
+// has `aspect`'s ratio, moving the side the person drags (`side`: WMSZ_*).
+keep_aspect := proc(hwnd: Handle, r: *mut Rect, side: usize, aspect: [2]u32) {
+    outer := Rect{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+    inner := outer;
+    _ = GetWindowRect(hwnd, outer mut&);
+    _ = GetClientRect(hwnd, inner mut&);
+    frame_w := (outer.right - outer.left) - (inner.right - inner.left);
+    frame_h := (outer.bottom - outer.top) - (inner.bottom - inner.top);
+    w := i64.from(std.math.max(r*.right - r*.left - frame_w, 1));
+    h := i64.from(std.math.max(r*.bottom - r*.top - frame_h, 1));
+    a := i64.from(aspect[0]);
+    b := i64.from(aspect[1]);
+    if side == 3 or side == 6 {
+        // the top or bottom edge: the width follows
+        r*.right = r*.left + i32.truncate((h * a + b / 2) / b) + frame_w;
+        return;
+    }
+    nh := i32.truncate((w * b + a / 2) / a) + frame_h;
+    if side == 4 or side == 5 {
+        r*.top = r*.bottom - nh;                            // a top corner
+    } else {
+        r*.bottom = r*.top + nh;
+    }
+};
+
 low := proc(x: isize) -> i32 {
     return i32.from(i16.bitcast(u16.truncate(usize.bitcast(x))));
 };
@@ -1014,6 +1392,12 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             if wparam <= SIZE_MAXIMIZED and wparam != s*.shown {
                 s*.shown = wparam;
                 s.push(.minimized if wparam == SIZE_MINIMIZED else .maximized if wparam == SIZE_MAXIMIZED else .restored);
+                // minimized: nothing of it can be seen
+                hidden := wparam == SIZE_MINIMIZED;
+                if hidden != s*.occluded {
+                    s*.occluded = hidden;
+                    s.push(.{ .occluded = hidden });
+                }
             }
             size := [u32.from(low(lparam) & 0xffff), u32.from(high(lparam) & 0xffff)];
             if size[0] > 0 and size[1] > 0 and (size[0] != s*.area[0] or size[1] != s*.area[1]) {
@@ -1029,6 +1413,18 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
                 s.push(.{ .focus = true });
             }
             return 0;
+        }
+        WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED do {
+            if msg == WM_SETTINGCHANGE and wparam == 0x2f { s.push(.screens_changed) }      // SPI_SETWORKAREA: a taskbar moved
+            // the look, again: the title bar follows; the program hears when it asked
+            look := winsystem.appearance();
+            was := s*.look;
+            s*.look = look;
+            if look.dark != was.dark { winsystem.dark_title_bar(hwnd, look.dark) }
+            if s*.watching_look and (look.dark != was.dark or look.known != was.known or look.accent != was.accent or look.high_contrast != was.high_contrast) {
+                s.push(.{ .appearance = look });
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_DPICHANGED do {
             dpi := u32.from(wparam >> 16 & 0xffff);
@@ -1072,6 +1468,31 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
                 s.push(.{ .focus = false });
             }
             return 0;
+        }
+        WM_NCHITTEST do {
+            // the frame's own parts first; in the drawable area, the drag areas
+            hit := DefWindowProcW(hwnd, msg, wparam, lparam);
+            if hit != 1 or s*.drag_areas.count == 0 or s*.fullscreen { return hit }
+            p := Point{ .x = low(lparam), .y = high(lparam) };
+            _ = ScreenToClient(hwnd, p mut&);
+            if s*.drag_areas&.at(f32.from(p.x), f32.from(p.y))? => edges: {
+                return hit_of(edges, s*.resizable and s*.shown != SIZE_MAXIMIZED);
+            }
+            return hit;
+        }
+        WM_NCLBUTTONDBLCLK do {
+            // a double click on a drag area that moves: maximize or restore
+            // (a borderless window has no maximize box for Windows to do it)
+            if wparam == 2 and s*.drag_areas.count > 0 {
+                _ = ShowWindow(hwnd, 9 if IsZoomed(hwnd) != 0 else 3);
+                return 0;
+            }
+        }
+        WM_SIZING do {
+            if s*.aspect[0] > 0 and s*.aspect[1] > 0 {
+                keep_aspect(hwnd, (*mut Rect).from(usize.bitcast(lparam)), wparam, s*.aspect);
+                return 1;
+            }
         }
         WM_ERASEBKGND do { return 1 }
         WM_SETCURSOR do {
@@ -1140,8 +1561,14 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
         WM_MOVE do {
             if IsIconic(hwnd) == 0 {
                 s.push(.{ .moved = [i32.from(low(lparam)), i32.from(high(lparam))] });
+                s.check_monitor();
             }
             return 0;
+        }
+        WM_DISPLAYCHANGE do {
+            s.push(.screens_changed);
+            s.check_monitor();
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_GETMINMAXINFO do {
             info := (*mut MinMaxInfo).from(usize.bitcast(lparam));
@@ -1409,6 +1836,16 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
 
 // Opens `url` (https://, mailto:, a file:...) with the program the system
 // opens it with: the browser for a web page.
+// How the desktop looks: apps' dark or light, the accent colour, high
+// contrast. From the first call on, `.appearance` events say when it
+// changes.
+Window.appearance := proc(this: *mut Self) -> types.Appearance {
+    s := this*.state;
+    s*.watching_look = true;
+    s*.look = winsystem.appearance();
+    return s*.look;
+};
+
 Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
     _ = this;
     if !winshell.open_link(url) { return .{ .window = "can't open the link"& } }

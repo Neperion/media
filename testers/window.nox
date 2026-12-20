@@ -1,6 +1,8 @@
 // Window tester: the window's size in pixels and in normal pixels, its
-// screen's scale, focus and fullscreen, its title, the clipboard, and what
-// happened to it lately. Corner marks show the drawable area's edges, and
+// screen's scale, focus and fullscreen, its title, the clipboard, the
+// desktop's look, the battery and languages, see-through, taskbar
+// progress, a message box, a pointer of its own, and what happened to it
+// lately. Corner marks show the drawable area's edges, and
 // a patch of single-pixel lines shows whether pixels arrive sharp.
 //
 //     nox run testers/window.nox           (close the window to quit)
@@ -39,6 +41,13 @@ App := struct {
     on_top: bool = false,
     awake: bool = false,
     flash_at: f64 = -1.0,           // when to ask for attention (-1: not asked)
+    look: media.Appearance = .{ },
+    power: media.Power = .{ },
+    langs: [64]u8 = [0].repeat(64),
+    langs_len: usize = 0,
+    faded: bool = false,
+    progress: usize = 0,            // which of PROGRESS the taskbar shows
+    picture: bool = false,          // the pointer is the tester's own picture
     // the pictures' boxes
     title_box: u32 = 0,
     size_box: u32 = 0,
@@ -79,6 +88,14 @@ App.step := proc(this: *mut Self) -> bool {
             .maximized do { this.note("Maximized", L.warn) }
             .restored do { this.note("Restored", L.warn) }
             .pointer_inside => on: do { this.note("The pointer came in" if on else "The pointer left", L.faint) }
+            .appearance => look: do {
+                this*.look = look;
+                this.note("The desktop turned dark" if look.dark else "The desktop turned light", L.accent);
+                s.invalidate();
+            }
+            .screen_changed do { this.note("On another screen", L.warn) }
+            .screens_changed do { this.note("The screens changed", L.warn) }
+            .occluded => hidden: do { this.note("Hidden from view" if hidden else "In view again", L.faint) }
             else { }
         }
     }
@@ -103,6 +120,54 @@ App.step := proc(this: *mut Self) -> bool {
     return s.next();
 };
 
+PROGRESS: [5]*str = ["none"&, "40%"&, "paused at 60%"&, "failed at 80%"&, "busy"&];
+
+App.next_progress := proc(this: *mut Self) {
+    this*.progress = (this*.progress + 1) % PROGRESS.len;
+    p: media.Progress = .none;
+    switch this*.progress {
+        1 do { p = .{ .value = 0.4 } }
+        2 do { p = .{ .paused = 0.6 } }
+        3 do { p = .{ .failed = 0.8 } }
+        4 do { p = .busy }
+        else { }
+    }
+    this*.shell.win mut&.set_progress(p);
+    this.note(f"Taskbar progress: {PROGRESS[this*.progress]}", L.accent);
+};
+
+App.ask := proc(this: *mut Self) {
+    buttons: [3]*str = ["Yes"&, "No"&, "Not sure"&];
+    got := media.message_box(.{ .title = "Window tester"&, .text = "Does this box look like your desktop's?"&, .kind = .info, .buttons = buttons&[..] });
+    if got? => i: {
+        this.note(f"The box said: {buttons[i]}", L.good);
+    } else {
+        this.note("The box was closed (or can't show here)", L.faint);
+    }
+};
+
+App.toggle_picture := proc(this: *mut Self) {
+    this*.picture = !this*.picture;
+    if !this*.picture {
+        this*.shell.win mut&.set_cursor(.arrow);
+        return;
+    }
+    // a ring in the accent colour, pointing from its middle
+    pic: [32 * 32]u32 = [0].repeat(32 * 32);
+    for y: in 0..32 {
+        for x: in 0..32 {
+            dx := i32.from(x) - 16;
+            dy := i32.from(y) - 16;
+            d := dx * dx + dy * dy;
+            if d < 196 and d > 100 { pic[y * 32 + x] = 0xff6c9cff } else if d <= 4 { pic[y * 32 + x] = 0xffffffff }
+        }
+    }
+    if !this*.shell.win mut&.set_cursor_picture(pic&[0..], 32, 32, [16, 16]) {
+        this*.picture = false;
+        this.note("This system can't show a pointer picture", L.bad);
+    }
+};
+
 App.toggle_full := proc(this: *mut Self) {
     this*.full = !this*.full;
     this*.shell.win&.fullscreen(this*.full);
@@ -123,6 +188,46 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
             u.column(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
                 u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0) }), proc() {
                     this*.size_box = s.place("size"&, .{ .width = .grow, .height = .grow });
+                });
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                    u.heading("Desktop");
+                    look := this*.look;
+                    shade: *str = ("dark"& if look.dark else "light"&) if look.known else "not said"&;
+                    contrast: *str = ", high contrast"& if look.high_contrast else ""&;
+                    if look.accent? => accent: {
+                        u.label(f"Look: {shade}, accent #{accent#06x}{contrast}");
+                    } else {
+                        u.label(f"Look: {shade}{contrast}");
+                    }
+                    pw := this*.power;
+                    state: *str = "on battery"&;
+                    switch pw.state {
+                        .unknown do { state = "not known"& }
+                        .no_battery do { state = "no battery"& }
+                        .on_battery do { state = "on battery"& }
+                        .charging do { state = "charging"& }
+                        .charged do { state = "charged"& }
+                        else { state = "?"& }
+                    }
+                    if pw.percent? => pct: {
+                        if pw.seconds? => left: {
+                            u.label(f"Power: {state}, {pct}%, {left / 60} min left");
+                        } else {
+                            u.label(f"Power: {state}, {pct}%");
+                        }
+                    } else {
+                        u.label(f"Power: {state}");
+                    }
+                    u.label(f"Languages: {(*str).from_unchecked(this*.langs&[0..this*.langs_len])}");
+                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                        if u.button_styled("See-through", u*.theme.primary if this*.faded else u*.theme.button) {
+                            this*.faded = !this*.faded;
+                            s*.win mut&.set_opacity(0.75 if this*.faded else 1.0);
+                        }
+                        if u.button(f"Taskbar: {PROGRESS[this*.progress]}") { this.next_progress() }
+                        if u.button("Message box") { this.ask() }
+                        if u.button_styled("Own pointer", u*.theme.primary if this*.picture else u*.theme.button) { this.toggle_picture() }
+                    });
                 });
                 u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 200.0 }, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                     u.heading("Lately");
@@ -328,7 +433,7 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
 static app: App = undefined;
 
 main := proc() -> i32 {
-    app = .{ .shell = kit.Shell.open("Window"&, [1080, 700])? orelse return 1 };
+    app = .{ .shell = kit.Shell.open("Window"&, [1080, 800])? orelse return 1 };
     app.shell mut&.use_clipboard();
     _ = app.title mut&.append(std.heap.allocator, "Window"&);
     _ = app.clip mut&.append(std.heap.allocator, "Hello from Nox"&);
@@ -356,6 +461,22 @@ main := proc() -> i32 {
         }
     }
     app.shell.win mut&.set_icon(icon&[0..], 32, 32);
+    // the desktop: its look (followed from now on), power, languages
+    app.look = app.shell.win mut&.appearance();
+    app.power = media.power();
+    langs: [6]media.Language = undefined;
+    for l: in media.languages(langs mut&[0..]) {
+        tag := l.tag();
+        if app.langs_len > 0 and app.langs_len + 2 <= app.langs.len {
+            app.langs[app.langs_len] = ',';
+            app.langs[app.langs_len + 1] = ' ';
+            app.langs_len += 2;
+        }
+        for b: in tag { if app.langs_len < app.langs.len { app.langs[app.langs_len] = b*; app.langs_len += 1 } }
+    }
+    if app.langs_len == 0 {
+        for b: in "not said"& { app.langs[app.langs_len] = b*; app.langs_len += 1 }
+    }
     media.run(app mut&, App.step);
     return 0;
 };

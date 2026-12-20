@@ -10,7 +10,19 @@ export {
     from_x11,
     from_windows,
     keysym_char,
+    evdev_of,
 }
+
+// The Linux key code of a key (the other way from `from_evdev`); null
+// when Linux has none for it.
+evdev_of := proc(key: Key) -> ?u32 {
+    want := Key.tag_of(key);
+    if want == 0 { return null }
+    for v: in EVDEV&, code: in 0.. {
+        if v* == want { return u32.from(code) }
+    }
+    return null;
+};
 
 // Linux's key codes (linux/input-event-codes.h) to HID usages, filled
 // while compiling.
