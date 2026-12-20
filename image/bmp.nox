@@ -6,6 +6,7 @@ types := import("types.nox");
 
 export {
     decode,
+    decode_dib,
     encode,
 }
 
@@ -51,16 +52,27 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
     if bytes[0]* != 'B' or bytes[1]* != 'M' {
         return .unknown_format;
     }
-    data_at := usize.from(le32(bytes, 10));
-    header := le32(bytes, 14);
+    return decode_dib(a, bytes, 14, usize.from(le32(bytes, 10)), false);
+};
+
+// The bitmap whose header (BITMAPINFOHEADER or later) is at `h` and whose
+// pixels are at `data_at` (0: right after the header and palette). In an
+// icon (`icon`) the header gives twice the height, the 32-bit pixels
+// carry opacity, and a 1-bit mask after the pixels hides the rest.
+decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: usize, icon: bool) -> Result(ImageError, Image) {
+    if bytes.len < h + 40 {
+        return .truncated;
+    }
+    header := le32(bytes, h);
     if header < 40 {
         return .{ .unsupported = "OS/2 bitmaps"& };
     }
-    width_raw := i32.bitcast(le32(bytes, 18));
-    height_raw := i32.bitcast(le32(bytes, 22));
-    bpp := le16(bytes, 28);
-    compression := le32(bytes, 30);
-    colors_used := le32(bytes, 46);
+    width_raw := i32.bitcast(le32(bytes, h + 4));
+    height_raw := i32.bitcast(le32(bytes, h + 8));
+    bpp := le16(bytes, h + 14);
+    compression := le32(bytes, h + 16);
+    colors_used := le32(bytes, h + 32);
+    if icon { height_raw /= 2 }
     if width_raw <= 0 or height_raw == 0 {
         return .{ .corrupt = "a bitmap with no pixels"& };
     }
@@ -73,11 +85,11 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
     blue := Channel.of(0);
     alpha := Channel.of(0);
     if compression == 3 or compression == 6 {
-        if bytes.len < 14 + 40 + 16 { return .truncated }
-        red = Channel.of(le32(bytes, 54));
-        green = Channel.of(le32(bytes, 58));
-        blue = Channel.of(le32(bytes, 62));
-        if header >= 56 or compression == 6 { alpha = Channel.of(le32(bytes, 66)) }
+        if bytes.len < h + 40 + 16 { return .truncated }
+        red = Channel.of(le32(bytes, h + 40));
+        green = Channel.of(le32(bytes, h + 44));
+        blue = Channel.of(le32(bytes, h + 48));
+        if header >= 56 or compression == 6 { alpha = Channel.of(le32(bytes, h + 52)) }
     } else if compression == 0 {
         if bpp == 16 {
             red = Channel.of(0x7c00);
@@ -87,7 +99,8 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
             red = Channel.of(0x00ff0000);
             green = Channel.of(0x0000ff00);
             blue = Channel.of(0x000000ff);
-            if header >= 56 { alpha = Channel.of(le32(bytes, 66)) }
+            if header >= 56 { alpha = Channel.of(le32(bytes, h + 52)) }
+            if icon { alpha = Channel.of(0xff000000) }
         }
     } else {
         return .{ .unsupported = "compressed bitmaps (RLE, JPEG, PNG inside)"& };
@@ -97,14 +110,19 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
     }
     // the palette, for 8 bits and fewer: blue, green, red, unused
     palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256);
+    count: usize = 0;
     if bpp <= 8 {
-        count := usize.from(colors_used) if colors_used > 0 else usize.from(1) << usize.from(bpp);
-        at := 14 + usize.from(header);
+        count = usize.from(colors_used) if colors_used > 0 else usize.from(1) << usize.from(bpp);
+        at := h + usize.from(header);
         if count > 256 or at + count * 4 > bytes.len { return .truncated }
         for i: in 0..count {
             e := at + i * 4;
             palette[i] = .{ .r = bytes[e + 2]*, .g = bytes[e + 1]*, .b = bytes[e]*, .a = 255 };
         }
+    }
+    data_at := data_at_given;
+    if data_at == 0 {
+        data_at = h + usize.from(header) + count * 4 + (12 if compression == 3 and header == 40 else 0);
     }
     stride := ((usize.from(width) * usize.from(bpp) + 31) / 32) * 4;
     if data_at > bytes.len or (bytes.len - data_at) / stride < usize.from(height) {
@@ -142,6 +160,21 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
     }
     if alpha.bits > 0 and !any_alpha {
         for p: in image.pixels { p*.a = 255 }
+    }
+    if icon and !any_alpha {
+        // the mask: a set bit is see-through
+        mask_at := data_at + stride * usize.from(height);
+        mask_stride := ((usize.from(width) + 31) / 32) * 4;
+        if mask_at + mask_stride * usize.from(height) <= bytes.len {
+            for y: in 0..usize.from(height) {
+                row := mask_at + mask_stride * (y if top_down else usize.from(height) - 1 - y);
+                for x: in 0..usize.from(width) {
+                    if (bytes[row + x / 8]* >> u8.truncate(7 - x % 8)) & 1 == 1 {
+                        image.pixels[y * usize.from(width) + x]*.a = 0;
+                    }
+                }
+            }
+        }
     }
     return image;
 };

@@ -20,7 +20,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 
 | Library | What | State |
 |---|---|---|
-| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF (with its animation), QOI, BMP: read; PNG (stored, not compressed yet), QOI, BMP: write | works |
+| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it): read; WAV (16-bit or float): write | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name | works |
 
@@ -583,14 +583,41 @@ state must outlive `main` (a `static`, or allocated).
 ```nox
 image := import("../media/image.nox");
 bytes := try std.fs.read_file(s, a, "sprites.png"&);
-pic := try image.decode(a, bytes);          // PNG, JPEG, GIF, QOI or BMP, from its first bytes
+pic := try image.decode(a, bytes);          // PNG, JPEG, GIF, WebP, QOI, BMP, TGA, ICO/CUR or HDR, from its first bytes
 defer pic mut&.drop(a);
 // pic.width, pic.height, pic.pixels: *mut []image.Rgba (r, g, b, a: what GPUs call RGBA8)
 pic&.to_rgb(screen, .{ .r = 0, .g = 0, .b = 0, .a = 255 });   // for Window.present
-file := try image.qoi.encode(a, pic&);      // also image.png.encode, image.bmp.encode
-anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, .delay in ms), .loops (0: forever)
-defer anim mut&.drop(a);
+file := try image.qoi.encode(a, pic&);      // also image.png/bmp/tga.encode, image.ico.encode(a, sizes)
+anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, .delay in seconds), .loops (0: forever)
+defer anim mut&.drop(a);                    // image.webp.decode_frames the same
+icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
+sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
+small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .default, .best
 ```
+
+- PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
+  and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
+  the fixed codes or with its own, whichever is smallest), in the smallest
+  colour layout the pixels allow (a palette for 256 colours or fewer,
+  grey, no opacity channel when all are opaque), each row with the filter
+  libpng's heuristic picks. Within 1 to 4 % of zlib's sizes; a 1080p
+  picture in about 1.4 s at `.default`, 0.3 s at `.fast` (-O fast).
+  `image.deflate.zlib`/`deflate` are there for other uses.
+- WebP: lossless (every transform, colour cache, codes per tile) and lossy
+  (VP8 key frames: both loop filters, segments, all partitions; chroma
+  upsampled as libwebp's "fancy" upsampler), opacity beside lossy
+  pictures (plain or lossless, with its filters), animations composed as
+  libwebp's WebPAnimDecoder does. Pixel for pixel what libwebp gives, a
+  1080p picture in about 40 ms (-O fast). VP8's tables come from libwebp
+  (`image/LICENSE-libwebp`).
+- TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
+  not, any corner first; written run-length coded with a TGA 2 footer.
+  TGA has no magic number, so `decode` tries it last, when its header
+  makes sense.
+- ICO/CUR: PNG pictures and bitmaps with their masks (1 to 32 bits);
+  `entries` lists the sizes; written with PNG pictures.
+- Radiance HDR: run-length coded (new and old) and flat rows, any
+  direction; written run-length coded from `image.FloatImage`.
 
 - JPEG: baseline and progressive, any chroma subsampling (smoothly
   upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
@@ -745,7 +772,7 @@ headless Chrome and keeps a picture of it.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
-- `image.nox`, `image/`: media.image (`types.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `qoi.nox`, `bmp.nox`).
+- `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`).
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `raster.nox`, `atlas.nox`, `layout.nox`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
@@ -753,8 +780,11 @@ headless Chrome and keeps a picture of it.
 - `examples/clipboard.nox`: copy and paste from the command line.
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
-  ImageMagick (JPEGs within 3 levels of Pillow's, GIF frames and loops) (`tests/make_images.py` makes them; `--check` reads back what the
-  test wrote).
+  ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
+  loops, HDR within 3 levels of the floats read in Python), and what the
+  encoders write read back (PNG in each colour layout, TGA, ICO and CUR
+  hot spots, HDR within RGBE's precision) (`tests/make_images.py` makes
+  them; `--check` has Pillow read back what the test wrote).
 - `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
   against the samples Python's `wave` module reads (the `.f32` files), Ogg
   Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)

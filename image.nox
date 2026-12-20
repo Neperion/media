@@ -1,6 +1,6 @@
-// media.image: pictures read from and written to files, in Nox: PNG, QOI
-// and BMP (read and written), JPEG and GIF (read). Usable without the rest of the media
-// library.
+// media.image: pictures read from and written to files, in Nox: PNG, QOI,
+// BMP, TGA, ICO/CUR and Radiance HDR (read and written), JPEG, GIF and
+// WebP (read, with their animations). Usable without the rest of the media library.
 //
 //     image := import("media/image.nox");
 //     pic := try image.decode(a, bytes);        // the format from its first bytes
@@ -14,6 +14,11 @@ bmp_codec := import("image/bmp.nox");
 png_codec := import("image/png.nox");
 jpeg_codec := import("image/jpeg.nox");
 gif_codec := import("image/gif.nox");
+tga_codec := import("image/tga.nox");
+ico_codec := import("image/ico.nox");
+hdr_codec := import("image/hdr.nox");
+webp_codec := import("image/webp.nox");
+deflate_codec := import("image/deflate.nox");
 
 export {
     Image,
@@ -27,6 +32,12 @@ export {
     png,
     jpeg,
     gif,
+    tga,
+    ico,
+    hdr,
+    webp,
+    deflate,
+    FloatImage,
 }
 
 Image := types.Image;
@@ -38,6 +49,12 @@ bmp := bmp_codec;
 png := png_codec;
 jpeg := jpeg_codec;
 gif := gif_codec;
+tga := tga_codec;
+ico := ico_codec;
+hdr := hdr_codec;
+webp := webp_codec;
+deflate := deflate_codec;
+FloatImage := hdr_codec.FloatImage;
 
 // Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {
@@ -56,6 +73,19 @@ format_of := proc(bytes: *[]u8) -> ?Format {
     if bytes.starts_with("GIF87a"&) or bytes.starts_with("GIF89a"&) {
         return .gif;
     }
+    if bytes.len >= 6 and bytes[0]* == 0 and bytes[1]* == 0 and (bytes[2]* == 1 or bytes[2]* == 2) and bytes[3]* == 0 and (bytes[4]* != 0 or bytes[5]* != 0) {
+        return .ico;
+    }
+    if webp.looks_like(bytes) {
+        return .webp;
+    }
+    if hdr.looks_like(bytes) {
+        return .hdr;
+    }
+    // TGA has no magic number: last, when its header makes sense
+    if tga.looks_like(bytes) {
+        return .tga;
+    }
     return null;
 };
 
@@ -68,5 +98,9 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
         .png do { return png.decode(a, bytes) }
         .jpeg do { return jpeg.decode(a, bytes) }
         .gif do { return gif.decode(a, bytes) }
+        .tga do { return tga.decode(a, bytes) }
+        .ico do { return ico.decode(a, bytes) }
+        .hdr do { return hdr.decode(a, bytes) }
+        .webp do { return webp.decode(a, bytes) }
     }
 };

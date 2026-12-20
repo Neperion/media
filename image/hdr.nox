@@ -1,0 +1,298 @@
+// Radiance HDR (.hdr, .pic): pictures brighter than white, as RGBE
+// (shared exponent) pixels, run-length coded or flat. Read as linear
+// floating-point colours, or as 8-bit sRGB (everything brighter than 1
+// clipped); written run-length coded.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    FloatImage,
+    decode,
+    decode_float,
+    encode_float,
+    looks_like,
+}
+
+Image := types.Image;
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+// Linear light, red, green and blue a pixel (3 floats each), rows from the top.
+FloatImage := struct {
+    width: u32,
+    height: u32,
+    pixels: *mut []f32,
+};
+
+FloatImage.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.pixels);
+    this* = undefined;
+};
+
+looks_like := proc(bytes: *[]u8) -> bool {
+    return bytes.starts_with("#?RADIANCE"&) or bytes.starts_with("#?RGBE"&);
+};
+
+// A line of the header: from `at` to its newline (not included).
+line_end := proc(bytes: *[]u8, at: usize) -> usize {
+    e := at;
+    while e < bytes.len and bytes[e]* != '\n' { e += 1 }
+    return e;
+};
+
+number := proc(text: *[]u8) -> ?u32 {
+    if text.len == 0 or text.len > 6 { return null }
+    v: u32 = 0;
+    for c: in text {
+        if c* < '0' or c* > '9' { return null }
+        v = v * 10 + u32.from(c* - '0');
+    }
+    return v;
+};
+
+// The RGBE pixels, 4 bytes each, rows from the top as the file orders
+// them (`flip_y`, `flip_x`: the file's rows go up, its columns left).
+Rgbe := struct {
+    width: u32,
+    height: u32,
+    bytes: *mut []u8,
+};
+
+read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
+    if !looks_like(bytes) {
+        return .unknown_format;
+    }
+    at := line_end(bytes, 0) + 1;
+    // header lines up to an empty one
+    while true {
+        if at >= bytes.len { return .truncated }
+        e := line_end(bytes, at);
+        text := bytes[at..e];
+        if text.len == 0 {
+            at = e + 1;
+            break;
+        }
+        if text.starts_with("FORMAT="&) and !text.eq("FORMAT=32-bit_rle_rgbe"&) {
+            return .{ .unsupported = "HDR files in a format other than 32-bit_rle_rgbe (XYZE)"& };
+        }
+        at = e + 1;
+    }
+    // the size: "-Y height +X width" (or + and - the other way)
+    if at >= bytes.len { return .truncated }
+    e := line_end(bytes, at);
+    size_line := bytes[at..e];
+    at = e + 1;
+    parts: [4]*[]u8 = undefined;
+    n: usize = 0;
+    i: usize = 0;
+    while i < size_line.len and n < 4 {
+        while i < size_line.len and size_line[i]* == ' ' { i += 1 }
+        j := i;
+        while j < size_line.len and size_line[j]* != ' ' { j += 1 }
+        if j > i {
+            parts[n] = size_line[i..j];
+            n += 1;
+        }
+        i = j;
+    }
+    if n != 4 or !(parts[0].eq("-Y"&) or parts[0].eq("+Y"&)) or !(parts[2].eq("+X"&) or parts[2].eq("-X"&)) {
+        return .{ .unsupported = "HDR files whose rows are columns"& };
+    }
+    height := number(parts[1])? orelse return .{ .corrupt = "an HDR size that isn't a number"& };
+    width := number(parts[3])? orelse return .{ .corrupt = "an HDR size that isn't a number"& };
+    if width == 0 or height == 0 { return .{ .corrupt = "an HDR picture with no pixels"& } }
+    if u64.from(width) * u64.from(height) > 1 << 28 { return .too_large }
+    flip_y := parts[0].eq("+Y"&);
+    flip_x := parts[2].eq("-X"&);
+    w := usize.from(width);
+    h := usize.from(height);
+    out := a.alloc(u8, w * h * 4).ok orelse return .out_of_memory;
+    for y: in 0..h {
+        row := out[y * w * 4..(y + 1) * w * 4];
+        if at + 4 > bytes.len { return fail(a, out, .truncated) }
+        if w >= 8 and w <= 0x7fff and bytes[at]* == 2 and bytes[at + 1]* == 2 and bytes[at + 2]* & 0x80 == 0 {
+            if (usize.from(bytes[at + 2]*) << 8 | usize.from(bytes[at + 3]*)) != w {
+                return fail(a, out, .{ .corrupt = "an HDR row of the wrong width"& });
+            }
+            at += 4;
+            // each channel in turn, run-length coded
+            for c: in 0..4 {
+                x: usize = 0;
+                while x < w {
+                    if at >= bytes.len { return fail(a, out, .truncated) }
+                    count := usize.from(bytes[at]*);
+                    at += 1;
+                    if count > 128 {
+                        count -= 128;
+                        if x + count > w or at >= bytes.len { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
+                        v := bytes[at]*;
+                        at += 1;
+                        for k: in x..x + count { row[k * 4 + c]* = v }
+                    } else {
+                        if count == 0 or x + count > w { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
+                        if at + count > bytes.len { return fail(a, out, .truncated) }
+                        for k: in 0..count { row[(x + k) * 4 + c]* = bytes[at + k]* }
+                        at += count;
+                    }
+                    x += count;
+                }
+            }
+        } else {
+            // flat pixels, where 1 1 1 n repeats the one before (the old coding)
+            x: usize = 0;
+            shift: u32 = 0;
+            while x < w {
+                if at + 4 > bytes.len { return fail(a, out, .truncated) }
+                if bytes[at]* == 1 and bytes[at + 1]* == 1 and bytes[at + 2]* == 1 and x > 0 {
+                    count := usize.from(bytes[at + 3]*) << usize.from(shift);
+                    at += 4;
+                    if x + count > w { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
+                    for k: in x..x + count {
+                        for c: in 0..4 { row[k * 4 + c]* = row[(x - 1) * 4 + c]* }
+                    }
+                    x += count;
+                    shift += 8;
+                    continue;
+                }
+                for c: in 0..4 { row[x * 4 + c]* = bytes[at + c]* }
+                at += 4;
+                x += 1;
+                shift = 0;
+            }
+        }
+    }
+    if flip_y or flip_x {
+        turned := a.alloc(u8, out.len).ok orelse return fail(a, out, .out_of_memory);
+        for y: in 0..h {
+            for x: in 0..w {
+                from := ((h - 1 - y if flip_y else y) * w + (w - 1 - x if flip_x else x)) * 4;
+                std.mem.copy(turned[(y * w + x) * 4..(y * w + x) * 4 + 4], out[from..from + 4]);
+            }
+        }
+        a.free(out);
+        out = turned;
+    }
+    return Rgbe{ .width = width, .height = height, .bytes = out };
+};
+
+fail := proc(a: Allocator, out: *mut []u8, why: ImageError) -> Result(ImageError, Rgbe) {
+    a.free(out);
+    return why;
+};
+
+// 2^e as a float.
+power_of_two := proc(e: i32) -> f32 {
+    return f32.from(f64.bitcast(u64.from(u32.bitcast(e + 1023)) << 52));
+};
+
+decode_float := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, FloatImage) {
+    rgbe := try read_rgbe(a, bytes);
+    defer a.free(rgbe.bytes);
+    pixels := a.alloc(f32, rgbe.bytes.len / 4 * 3).ok orelse return .out_of_memory;
+    for i: in 0..rgbe.bytes.len / 4 {
+        e := rgbe.bytes[i * 4 + 3]*;
+        scale: f32 = 0;
+        if e != 0 { scale = power_of_two(i32.from(e) - 136) }
+        for c: in 0..3 { pixels[i * 3 + c]* = (f32.from(rgbe.bytes[i * 4 + c]*) + 0.5) * scale if e != 0 else 0 }
+    }
+    return FloatImage{ .width = rgbe.width, .height = rgbe.height, .pixels = pixels };
+};
+
+// As 8-bit sRGB, opaque; colours brighter than white clipped.
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    float := try decode_float(a, bytes);
+    defer float mut&.drop(a);
+    image := Image.new(a, float.width, float.height).ok orelse return .out_of_memory;
+    // linear to sRGB through a table of 4096 steps
+    static table: [4097]u8 = undefined;
+    static ready: bool = false;
+    if !ready {
+        for v: in table mut&, i: in 0.. {
+            x := f64.from(i) / 4096.0;
+            s := x * 12.92 if x <= 0.0031308 else 1.055 * std.math.pow(x, 1.0 / 2.4) - 0.055;
+            v* = u8.from(std.math.clamp(s * 255.0 + 0.5, 0.0, 255.0));
+        }
+        ready = true;
+    }
+    for p: in image.pixels, i: in 0.. {
+        level := proc(table: *[4097]u8, x: f32) -> u8 {
+            return table[usize.from(std.math.clamp(x, 0.0, 1.0) * 4096.0 + 0.5)]*;
+        };
+        p* = .{ .r = level(table&, float.pixels[i * 3]*), .g = level(table&, float.pixels[i * 3 + 1]*), .b = level(table&, float.pixels[i * 3 + 2]*), .a = 255 };
+    }
+    return image;
+};
+
+// The picture as a run-length coded Radiance file, allocated with `a`.
+encode_float := proc(a: Allocator, image: *FloatImage) -> Result(ImageError, *mut []u8) {
+    w := usize.from(image*.width);
+    h := usize.from(image*.height);
+    if w == 0 or h == 0 or w > 0x7fff or h > 0x7fffffff {
+        return .{ .unsupported = "HDR pictures this library writes are 1 to 32767 pixels wide"& };
+    }
+    out := std.List(u8){ };
+    ok := true;
+    header := f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n".allocate(a).ok orelse return .out_of_memory;
+    defer a.free(header);
+    ok = out mut&.extend(a, header.bytes_unchecked()).ok;
+    row := a.alloc(u8, w * 4).ok orelse return .out_of_memory;
+    defer a.free(row);
+    for y: in 0..h {
+        for x: in 0..w {
+            at := (y * w + x) * 3;
+            r := std.math.max(image*.pixels[at]*, 0.0);
+            g := std.math.max(image*.pixels[at + 1]*, 0.0);
+            b := std.math.max(image*.pixels[at + 2]*, 0.0);
+            v := std.math.max(r, std.math.max(g, b));
+            if !(v >= 1e-32) or v > 1e38 {
+                for c: in 0..4 { row[x * 4 + c]* = 0 }
+                continue;
+            }
+            // v = m * 2^e with m in [0.5, 1)
+            bits := u64.bitcast(f64.from(v));
+            e := i32.truncate(i64.from((bits >> 52) & 0x7ff)) - 1022;
+            scale := 256.0 / power_of_two(e);
+            row[x * 4]* = u8.from(std.math.min(r * scale, 255.0));
+            row[x * 4 + 1]* = u8.from(std.math.min(g * scale, 255.0));
+            row[x * 4 + 2]* = u8.from(std.math.min(b * scale, 255.0));
+            row[x * 4 + 3]* = u8.from(e + 128);
+        }
+        if w < 8 {
+            ok = ok and out mut&.extend(a, row).ok;
+            continue;
+        }
+        for b: u8 in [2, 2, u8.truncate(w >> 8), u8.truncate(w)] { ok = ok and out mut&.append(a, b).ok }
+        for c: in 0..4 {
+            // runs of 4 or more as runs, the rest as literal pieces of up to 128
+            x: usize = 0;
+            while x < w {
+                run_at := x;
+                run: usize = 0;
+                while run_at < w {
+                    run = 1;
+                    while run_at + run < w and run < 127 and row[(run_at + run) * 4 + c]* == row[run_at * 4 + c]* { run += 1 }
+                    if run >= 4 { break }
+                    run_at += run;
+                    run = 0;
+                }
+                while x < run_at {
+                    n := std.math.min(run_at - x, 128);
+                    ok = ok and out mut&.append(a, u8.truncate(n)).ok;
+                    for k: in x..x + n { ok = ok and out mut&.append(a, row[k * 4 + c]*).ok }
+                    x += n;
+                }
+                if run >= 4 {
+                    ok = ok and out mut&.append(a, u8.truncate(128 + run)).ok;
+                    ok = ok and out mut&.append(a, row[x * 4 + c]*).ok;
+                    x += run;
+                }
+            }
+        }
+    }
+    if !ok {
+        out mut&.drop(a);
+        return .out_of_memory;
+    }
+    return out mut&.to_owned_slice(a).ok orelse .out_of_memory;
+};

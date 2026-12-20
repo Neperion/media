@@ -14,7 +14,7 @@ export {
 // premultiplied).
 Rgba := struct.ordered { r: u8, g: u8, b: u8, a: u8 };
 
-Format := union { qoi:, bmp:, png:, jpeg:, gif: };
+Format := union { qoi:, bmp:, png:, jpeg:, gif:, tga:, ico:, hdr:, webp: };
 
 ImageError := union {
     unknown_format:,

@@ -1,0 +1,553 @@
+// DEFLATE (RFC 1951) compression, and zlib's wrapping of it (RFC 1950),
+// for writing PNG files: LZ77 over a 32 KB window (hash chains, lazy
+// matching, as zlib's default level does), then each block in whichever
+// of its three forms is smallest: stored, the fixed codes, or Huffman
+// codes made for it (length-limited by package-merge). std.compress
+// reads what this writes.
+std := import("std.nox");
+using std.prelude;
+compress := std.compress;
+Allocator := std.mem.Allocator;
+
+export {
+    deflate,
+    zlib,
+    Level,
+}
+
+// How hard to look for repeats: `.fast` follows 4 links of each hash
+// chain, `.default` 128 (and checks whether a longer match starts at the
+// next byte, as zlib's level 6), `.best` 1024.
+Level := union { fast:, default:, best: };
+
+WINDOW: usize = 32768;
+HASH_BITS: u32 = 15;
+HASH_SIZE: usize = 1 << 15;
+MIN_MATCH: usize = 3;
+MAX_MATCH: usize = 258;
+BLOCK_SYMBOLS: usize = 16384;           // symbols per block before it is written
+
+// Lengths 3..258 as codes 257..285: the first length of each code, and
+// how many extra bits follow it.
+LENGTH_BASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+LENGTH_EXTRA: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+DIST_BASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+DIST_EXTRA: [30]u8 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+// the order the code-length code's lengths are written in
+CL_ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// ---------------------------------------------------------------- bits
+
+Bits := struct {
+    out: std.List(u8) = .{ },
+    a: Allocator,
+    acc: u64 = 0,
+    count: u32 = 0,
+    ok: bool = true,
+};
+
+Bits.put := proc(this: *mut Self, value: u32, n: u32) {
+    this*.acc |= u64.from(value) << u64.from(this*.count);
+    this*.count += n;
+    while this*.count >= 8 {
+        this*.ok = this*.ok and this*.out mut&.append(this*.a, u8.truncate(this*.acc)).ok;
+        this*.acc >>= 8;
+        this*.count -= 8;
+    }
+};
+
+// A Huffman code's bits go most significant first: reversed here.
+Bits.code := proc(this: *mut Self, code: u16, length: u8) {
+    r: u32 = 0;
+    for i: in 0..u32.from(length) { r |= ((u32.from(code) >> i) & 1) << (u32.from(length) - 1 - i) }
+    this.put(r, u32.from(length));
+};
+
+Bits.flush := proc(this: *mut Self) {
+    if this*.count > 0 { this.put(0, 8 - this*.count) }
+};
+
+Bits.byte := proc(this: *mut Self, b: u8) {
+    this*.ok = this*.ok and this*.out mut&.append(this*.a, b).ok;
+};
+
+// ---------------------------------------------------------------- Huffman codes
+
+MAX_SYMBOLS: usize = 288;
+
+// A code: each symbol's length (0: unused) and bits.
+Code := struct {
+    lengths: [MAX_SYMBOLS]u8 = [0].repeat(MAX_SYMBOLS),
+    codes: [MAX_SYMBOLS]u16 = [0].repeat(MAX_SYMBOLS),
+};
+
+// A package-merge node: a leaf (a symbol) or two nodes of the level below.
+Node := struct {
+    weight: u64,
+    leaf: i32,                      // the symbol, or -1 for a package
+    left: u32,                      // a package's parts, in the level below
+    right: u32,
+};
+
+// The lengths of an optimal code with none longer than `limit`, for
+// `freqs` (package-merge), then its canonical bits.
+Code.build := proc(this: *mut Self, freqs: *[]u32, limit: u32) {
+    n := freqs.len;
+    for i: in 0..MAX_SYMBOLS {
+        this*.lengths[i] = 0;
+        this*.codes[i] = 0;
+    }
+    // the symbols used, by weight
+    leaves: [MAX_SYMBOLS]Node = undefined;
+    count: usize = 0;
+    for f: in freqs, s: in 0.. {
+        if f* > 0 {
+            leaves[count] = .{ .weight = u64.from(f*), .leaf = i32.from(s), .left = 0, .right = 0 };
+            count += 1;
+        }
+    }
+    if count == 0 { return }
+    if count == 1 {
+        this*.lengths[usize.from(leaves[0].leaf)] = 1;
+        this.assign(n);
+        return;
+    }
+    // insertion sort (few symbols)
+    for i: in 1..count {
+        x := leaves[i];
+        j := i;
+        while j > 0 and leaves[j - 1].weight > x.weight {
+            leaves[j] = leaves[j - 1];
+            j -= 1;
+        }
+        leaves[j] = x;
+    }
+    // levels from the longest length up: each the leaves merged with the
+    // pairs of the level before
+    static levels: [16][MAX_SYMBOLS * 2]Node = undefined;
+    sizes: [16]usize = [0].repeat(16);
+    for i: in 0..count { levels[0][i] = leaves[i] }
+    sizes[0] = count;
+    for level: in 1..usize.from(limit) {
+        below := sizes[level - 1];
+        pairs := below / 2;
+        li: usize = 0;
+        pi: usize = 0;
+        k: usize = 0;
+        while li < count or pi < pairs {
+            take_leaf := false;
+            if pi == pairs {
+                take_leaf = true;
+            } else if li < count {
+                pw := levels[level - 1][pi * 2].weight + levels[level - 1][pi * 2 + 1].weight;
+                take_leaf = leaves[li].weight <= pw;
+            }
+            if take_leaf {
+                levels[level][k] = leaves[li];
+                li += 1;
+            } else {
+                pw := levels[level - 1][pi * 2].weight + levels[level - 1][pi * 2 + 1].weight;
+                levels[level][k] = .{ .weight = pw, .leaf = -1, .left = u32.truncate(pi * 2), .right = u32.truncate(pi * 2 + 1) };
+                pi += 1;
+            }
+            k += 1;
+        }
+        sizes[level] = k;
+    }
+    // the first 2n - 2 nodes of the last level: each leaf in them, however
+    // deep, adds one to its symbol's length
+    top := usize.from(limit) - 1;
+    for i: in 0..std.math.min(2 * count - 2, sizes[top]) { this.count_leaves(levels&[0..], top, u32.truncate(i)) }
+    this.assign(n);
+};
+
+Code.count_leaves := proc(this: *mut Self, levels: *[][MAX_SYMBOLS * 2]Node, level: usize, i: u32) {
+    node := levels[level][usize.from(i)];
+    if node*.leaf >= 0 {
+        this*.lengths[usize.from(node*.leaf)] += 1;
+        return;
+    }
+    this.count_leaves(levels, level - 1, node*.left);
+    this.count_leaves(levels, level - 1, node*.right);
+};
+
+// Canonical codes from the lengths (RFC 1951 3.2.2).
+Code.assign := proc(this: *mut Self, n: usize) {
+    counts: [16]u16 = [0].repeat(16);
+    for i: in 0..n { counts[usize.from(this*.lengths[i])] += 1 }
+    counts[0] = 0;
+    next: [16]u16 = [0].repeat(16);
+    code: u16 = 0;
+    for bits: in 1..16 {
+        code = (code + counts[bits - 1]) << 1;
+        next[bits] = code;
+    }
+    for i: in 0..n {
+        len := usize.from(this*.lengths[i]);
+        if len > 0 {
+            this*.codes[i] = next[len];
+            next[len] += 1;
+        }
+    }
+};
+
+// The fixed codes (RFC 1951 3.2.6).
+fixed_literals := proc() -> Code {
+    c := Code{ };
+    for i: in 0..288 { c.lengths[i] = 8 if i < 144 else 9 if i < 256 else 7 if i < 280 else 8 }
+    c mut&.assign(288);
+    return c;
+};
+
+fixed_distances := proc() -> Code {
+    c := Code{ };
+    for i: in 0..30 { c.lengths[i] = 5 }
+    c mut&.assign(30);
+    return c;
+};
+
+// Codes by length, and by distance (1..256 directly, beyond by 128s).
+static LENGTH_CODES: [259]u8 = undefined;
+static DIST_NEAR: [257]u8 = undefined;
+static DIST_FAR: [257]u8 = undefined;
+static codes_ready: bool = false;
+
+make_codes := proc() {
+    for length: in 3..259 {
+        k: usize = 0;
+        while k < 28 and usize.from(LENGTH_BASE[k + 1]) <= length { k += 1 }
+        LENGTH_CODES[length] = u8.truncate(k);
+    }
+    slow := proc(distance: usize) -> u8 {
+        k: usize = 0;
+        while k < 29 and usize.from(DIST_BASE[k + 1]) <= distance { k += 1 }
+        return u8.truncate(k);
+    };
+    for d: in 1..257 { DIST_NEAR[d] = slow(d) }
+    for i: in 2..257 { DIST_FAR[i] = slow(i * 128 + 1) }
+    codes_ready = true;
+};
+
+length_code := proc(length: usize) -> usize {
+    return usize.from(LENGTH_CODES[length]);
+};
+
+dist_code := proc(distance: usize) -> usize {
+    if distance <= 256 { return usize.from(DIST_NEAR[distance]) }
+    return usize.from(DIST_FAR[(distance - 1) >> 7]);
+};
+
+// ---------------------------------------------------------------- blocks
+
+// A symbol: a literal byte (length 0) or a match (length, distance).
+Symbol := struct { length: u16, value: u16 };
+
+Block := struct {
+    symbols: std.List(Symbol) = .{ },
+    start: usize = 0,               // the data it covers (for a stored block)
+    end: usize = 0,
+};
+
+// Writes the block in the smallest of its three forms.
+write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool) {
+    lit_freq: [286]u32 = [0].repeat(286);
+    dist_freq: [30]u32 = [0].repeat(30);
+    for s: in block*.symbols.elems {
+        if s*.length == 0 {
+            lit_freq[usize.from(s*.value)] += 1;
+        } else {
+            lit_freq[257 + length_code(usize.from(s*.length))] += 1;
+            dist_freq[dist_code(usize.from(s*.value))] += 1;
+        }
+    }
+    lit_freq[256] = 1;
+    static lit: Code = undefined;
+    static dist: Code = undefined;
+    lit mut&.build(lit_freq&[0..], 15);
+    dist mut&.build(dist_freq&[0..], 15);
+    // the lengths, run-length coded with 16/17/18
+    hlit: usize = 286;
+    while hlit > 257 and lit.lengths[hlit - 1] == 0 { hlit -= 1 }
+    hdist: usize = 30;
+    while hdist > 1 and dist.lengths[hdist - 1] == 0 { hdist -= 1 }
+    all: [316]u8 = undefined;
+    for i: in 0..hlit { all[i] = lit.lengths[i] }
+    for i: in 0..hdist { all[hlit + i] = dist.lengths[i] }
+    total := hlit + hdist;
+    runs: [316]Symbol = undefined;          // (length: the code-length symbol, value: its extra bits)
+    run_count: usize = 0;
+    cl_freq: [19]u32 = [0].repeat(19);
+    i: usize = 0;
+    while i < total {
+        v := all[i];
+        j := i;
+        while j < total and all[j] == v { j += 1 }
+        n := j - i;
+        if v == 0 and n >= 3 {
+            while n >= 3 {
+                take := std.math.min(n, 138);
+                if take >= 11 {
+                    runs[run_count] = .{ .length = 18, .value = u16.truncate(take - 11) };
+                } else {
+                    runs[run_count] = .{ .length = 17, .value = u16.truncate(take - 3) };
+                }
+                cl_freq[usize.from(runs[run_count].length)] += 1;
+                run_count += 1;
+                n -= take;
+            }
+        } else if n >= 4 {
+            runs[run_count] = .{ .length = u16.from(v), .value = 0 };
+            cl_freq[usize.from(v)] += 1;
+            run_count += 1;
+            n -= 1;
+            while n >= 3 {
+                take := std.math.min(n, 6);
+                runs[run_count] = .{ .length = 16, .value = u16.truncate(take - 3) };
+                cl_freq[16] += 1;
+                run_count += 1;
+                n -= take;
+            }
+        }
+        for _ in 0..n {
+            runs[run_count] = .{ .length = u16.from(v), .value = 0 };
+            cl_freq[usize.from(v)] += 1;
+            run_count += 1;
+        }
+        i = j;
+    }
+    cl := Code{ };
+    cl mut&.build(cl_freq&[0..], 7);
+    hclen: usize = 19;
+    while hclen > 4 and cl.lengths[usize.from(CL_ORDER[hclen - 1])] == 0 { hclen -= 1 }
+    // sizes in bits
+    extra_bits := proc(code: *Code, dcode: *Code, symbols: *[]Symbol) -> u64 {
+        bits: u64 = 0;
+        for s: in symbols {
+            if s*.length == 0 {
+                bits += u64.from(code*.lengths[usize.from(s*.value)]);
+            } else {
+                k := length_code(usize.from(s*.length));
+                d := dist_code(usize.from(s*.value));
+                bits += u64.from(code*.lengths[257 + k]) + u64.from(LENGTH_EXTRA[k]) + u64.from(dcode*.lengths[d]) + u64.from(DIST_EXTRA[d]);
+            }
+        }
+        return bits + u64.from(code*.lengths[256]);
+    };
+    dynamic := 3 + 14 + u64.from(hclen) * 3 + extra_bits(lit&, dist&, block*.symbols.elems);
+    for r: in runs&[0..run_count] {
+        dynamic += u64.from(cl.lengths[usize.from(r*.length)]);
+        if r*.length == 16 { dynamic += 2 } else if r*.length == 17 { dynamic += 3 } else if r*.length == 18 { dynamic += 7 }
+    }
+    static fixed_lit: Code = undefined;
+    static fixed_dist: Code = undefined;
+    static fixed_ready: bool = false;
+    if !fixed_ready {
+        fixed_lit = fixed_literals();
+        fixed_dist = fixed_distances();
+        fixed_ready = true;
+    }
+    fixed := 3 + extra_bits(fixed_lit&, fixed_dist&, block*.symbols.elems);
+    raw := block*.end - block*.start;
+    stored := u64.from(raw) * 8 + u64.from(std.math.max((raw + 65534) / 65535, 1)) * 40 + 8;
+    if stored <= fixed and stored <= dynamic {
+        // stored: in pieces of at most 65535 bytes
+        at := block*.start;
+        while true {
+            n := std.math.min(block*.end - at, 65535);
+            final := last and at + n == block*.end;
+            out.put(1 if final else 0, 3);
+            out.flush();
+            out.byte(u8.truncate(n));
+            out.byte(u8.truncate(n >> 8));
+            out.byte(u8.truncate(~n));
+            out.byte(u8.truncate(~n >> 8));
+            for b: in data[at..at + n] { out.byte(b*) }
+            at += n;
+            if at >= block*.end { break }
+        }
+        return;
+    }
+    use_fixed := fixed <= dynamic;
+    out.put((u32.from(1) if last else 0) | (u32.from(2) if use_fixed else 4), 3);
+    lc := fixed_lit& if use_fixed else lit&;
+    dc := fixed_dist& if use_fixed else dist&;
+    if !use_fixed {
+        out.put(u32.truncate(hlit - 257), 5);
+        out.put(u32.truncate(hdist - 1), 5);
+        out.put(u32.truncate(hclen - 4), 4);
+        for k: in 0..hclen { out.put(u32.from(cl.lengths[usize.from(CL_ORDER[k])]), 3) }
+        for r: in runs&[0..run_count] {
+            sym := usize.from(r*.length);
+            out.code(cl.codes[sym], cl.lengths[sym]);
+            if sym == 16 { out.put(u32.from(r*.value), 2) } else if sym == 17 { out.put(u32.from(r*.value), 3) } else if sym == 18 { out.put(u32.from(r*.value), 7) }
+        }
+    }
+    for s: in block*.symbols.elems {
+        if s*.length == 0 {
+            v := usize.from(s*.value);
+            out.code(lc*.codes[v], lc*.lengths[v]);
+        } else {
+            length := usize.from(s*.length);
+            k := length_code(length);
+            out.code(lc*.codes[257 + k], lc*.lengths[257 + k]);
+            if LENGTH_EXTRA[k] > 0 { out.put(u32.truncate(length - usize.from(LENGTH_BASE[k])), u32.from(LENGTH_EXTRA[k])) }
+            distance := usize.from(s*.value);
+            d := dist_code(distance);
+            out.code(dc*.codes[d], dc*.lengths[d]);
+            if DIST_EXTRA[d] > 0 { out.put(u32.truncate(distance - usize.from(DIST_BASE[d])), u32.from(DIST_EXTRA[d])) }
+        }
+    }
+    out.code(lc*.codes[256], lc*.lengths[256]);
+};
+
+// ---------------------------------------------------------------- LZ77
+
+hash3 := proc(data: *[]u8, i: usize) -> usize {
+    v := u32.from(data[i]*) << 16 | u32.from(data[i + 1]*) << 8 | u32.from(data[i + 2]*);
+    return usize.from(u32.wrapping.mul(v, 2654435761) >> (32 - HASH_BITS));
+};
+
+// How long the data at `a` and `b` (a < b) agree, up to `limit`.
+// (`limit` keeps both inside the data: unchecked reads)
+match_length := proc(data: *[]u8, a: usize, b: usize, limit: usize) -> usize {
+    p := ([*]u8).from(data.ptr);
+    n: usize = 0;
+    while n < limit and p[a + n]* == p[b + n]* { n += 1 }
+    return n;
+};
+
+// The raw DEFLATE stream of `data`, allocated with `a`; null when out of memory.
+deflate := proc(a: Allocator, data: *[]u8, level: Level) -> ?*mut []u8 {
+    if !codes_ready { make_codes() }
+    // zlib's levels 1, 6 and 9 (less of the chain at 9): links followed,
+    // the match long enough to stop looking, the longest one still
+    // checked against the next byte's, and the one after which only a
+    // quarter of the chain is
+    chain_limit: usize = 128;
+    nice: usize = 128;
+    max_lazy: usize = 16;
+    good: usize = 8;
+    switch level {
+        .fast do {
+            chain_limit = 4;
+            nice = 8;
+            max_lazy = 0;
+            good = 4;
+        }
+        .default do { }
+        .best do {
+            chain_limit = 1024;
+            nice = 258;
+            max_lazy = 258;
+            good = 32;
+        }
+    }
+    out := Bits{ .a = a };
+    head := a.alloc(i32, HASH_SIZE).ok orelse return null;
+    defer a.free(head);
+    prev := a.alloc(i32, WINDOW).ok orelse return null;
+    defer a.free(prev);
+    for h: in head { h* = -1 }
+    block := Block{ };
+    defer block.symbols mut&.drop(a);
+    insert := proc(data: *[]u8, head: *mut []i32, prev: *mut []i32, i: usize) {
+        if i + MIN_MATCH > data.len { return }
+        h := hash3(data, i);
+        prev[i % WINDOW]* = head[h]*;
+        head[h]* = i32.truncate(i);
+    };
+    // the longest earlier match for position i
+    best := proc(data: *[]u8, head: *[]i32, prev: *[]i32, i: usize, chain_limit: usize, nice: usize) -> [2]usize {
+        if i + MIN_MATCH > data.len { return [0, 0] }
+        limit := std.math.min(MAX_MATCH, data.len - i);
+        found: usize = 0;
+        distance: usize = 0;
+        candidate := head[hash3(data, i)]*;
+        p := ([*]u8).from(data.ptr);
+        links := ([*]i32).from(prev.ptr);
+        for _ in 0..chain_limit {
+            if candidate < 0 { break }
+            c := usize.from(candidate);
+            if c >= i or i - c > WINDOW - 1 { break }
+            // (found < limit, so both reads are inside the data)
+            if p[c + found]* == p[i + found]* and p[c]* == p[i]* {
+                n := match_length(data, c, i, limit);
+                if n > found {
+                    found = n;
+                    distance = i - c;
+                    if n >= limit or n >= nice { break }
+                }
+            }
+            next := links[c & (WINDOW - 1)]*;
+            if next >= candidate { break }      // (an old link from a slot reused)
+            candidate = next;
+        }
+        return [found, distance];
+    };
+    i: usize = 0;
+    block.start = 0;
+    while i < data.len {
+        m := best(data, head, prev, i, chain_limit, nice);
+        if m[0] >= MIN_MATCH and !(m[0] == MIN_MATCH and m[1] > 4096) {
+            if m[0] < max_lazy and i + 1 < data.len {
+                insert(data, head, prev, i);
+                next := best(data, head, prev, i + 1, chain_limit / 4 if m[0] >= good else chain_limit, nice);
+                if next[0] > m[0] {
+                    // a longer one starts at the next byte: this one is a literal
+                    _ = block.symbols mut&.append(a, .{ .length = 0, .value = u16.from(data[i]*) });
+                    i += 1;
+                    m = next;
+                } else {
+                    i += 1;             // (inserted already)
+                    _ = block.symbols mut&.append(a, .{ .length = u16.truncate(m[0]), .value = u16.truncate(m[1]) });
+                    for k: in i..i + m[0] - 1 { insert(data, head, prev, k) }
+                    i += m[0] - 1;
+                    if block.symbols.elems.len >= BLOCK_SYMBOLS {
+                        block.end = i;
+                        write_block(out mut&, data, block&, false);
+                        block.symbols mut&.clear();
+                        block.start = i;
+                    }
+                    continue;
+                }
+            }
+            _ = block.symbols mut&.append(a, .{ .length = u16.truncate(m[0]), .value = u16.truncate(m[1]) });
+            for k: in i..i + m[0] { insert(data, head, prev, k) }
+            i += m[0];
+        } else {
+            _ = block.symbols mut&.append(a, .{ .length = 0, .value = u16.from(data[i]*) });
+            insert(data, head, prev, i);
+            i += 1;
+        }
+        if block.symbols.elems.len >= BLOCK_SYMBOLS {
+            block.end = i;
+            write_block(out mut&, data, block&, false);
+            block.symbols mut&.clear();
+            block.start = i;
+        }
+    }
+    block.end = data.len;
+    write_block(out mut&, data, block&, true);
+    out mut&.flush();
+    if !out.ok {
+        out.out mut&.drop(a);
+        return null;
+    }
+    return out.out mut&.to_owned_slice(a).ok orelse null;
+};
+
+// `data` as a zlib stream: a 2-byte header, the DEFLATE stream, and the
+// Adler-32 of `data`.
+zlib := proc(a: Allocator, data: *[]u8, level: Level) -> ?*mut []u8 {
+    body := deflate(a, data, level)? orelse return null;
+    defer a.free(body);
+    out := a.alloc(u8, body.len + 6).ok orelse return null;
+    out[0]* = 0x78;
+    out[1]* = 0x9c;                     // (31 - 0x789c % 31 makes it a multiple of 31)
+    std.mem.copy(out[2..2 + body.len], body);
+    adler: compress.Adler32 = .{ };
+    adler mut&.update(data);
+    v := adler&.value();
+    for k: in 0..4 { out[2 + body.len + k]* = u8.truncate(v >> u32.truncate((3 - k) * 8)) }
+    return out;
+};

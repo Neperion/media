@@ -1,0 +1,1120 @@
+// VP8 key frames, WebP's lossy coding (RFC 6386): the boolean entropy
+// decoder, segments, the macroblock modes (16x16, 4x4 and chroma
+// predictions), coefficient tokens over up to 8 partitions, the inverse
+// Walsh-Hadamard and DCT transforms, the simple and normal loop filters,
+// and YUV 4:2:0 to RGB with chroma upsampled as libwebp's "fancy"
+// upsampler does (so pixels match what libwebp gives).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+tables := import("vp8_tables.nox");
+
+export {
+    decode,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+// ---------------------------------------------------------------- the boolean decoder
+
+Bool := struct {
+    data: *[]u8,
+    at: usize = 0,
+    value: u32 = 0,
+    range: u32 = 255,
+    bit_count: u32 = 0,
+    over: bool = false,
+};
+
+Bool.start := proc(data: *[]u8) -> Self {
+    b := Self{ .data = data };
+    b.value = u32.from(b mut&.byte()) << 8;
+    b.value |= u32.from(b mut&.byte());
+    return b;
+};
+
+Bool.byte := proc(this: *mut Self) -> u8 {
+    if this*.at >= this*.data.len {
+        // (a little past the end reads as zeros; much more is a broken file)
+        if this*.at > this*.data.len + 8 { this*.over = true }
+        this*.at += 1;
+        return 0;
+    }
+    b := this*.data[this*.at]*;
+    this*.at += 1;
+    return b;
+};
+
+Bool.get := proc(this: *mut Self, prob: u32) -> u32 {
+    split := 1 + (((this*.range - 1) * prob) >> 8);
+    big := split << 8;
+    bit: u32 = 0;
+    if this*.value >= big {
+        bit = 1;
+        this*.range -= split;
+        this*.value -= big;
+    } else {
+        this*.range = split;
+    }
+    while this*.range < 128 {
+        this*.value <<= 1;
+        this*.range <<= 1;
+        this*.bit_count += 1;
+        if this*.bit_count == 8 {
+            this*.bit_count = 0;
+            this*.value |= u32.from(this.byte());
+        }
+    }
+    return bit;
+};
+
+Bool.flag := proc(this: *mut Self) -> bool {
+    return this.get(128) == 1;
+};
+
+Bool.number := proc(this: *mut Self, bits: u32) -> u32 {
+    v: u32 = 0;
+    for _ in 0..bits { v = v << 1 | this.get(128) }
+    return v;
+};
+
+Bool.signed := proc(this: *mut Self, bits: u32) -> i32 {
+    v := i32.bitcast(this.number(bits));
+    return -v if this.flag() else v;
+};
+
+// ---------------------------------------------------------------- tables
+
+BANDS: [17]u8 = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+ZIGZAG: [16]u8 = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+CAT3: [3]u8 = [173, 148, 140];
+CAT4: [4]u8 = [176, 155, 140, 135];
+CAT5: [5]u8 = [180, 157, 141, 134, 130];
+CAT6: [11]u8 = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
+
+// prediction modes (libwebp's numbers: 4x4 ones, and 16x16/chroma ones
+// sharing the first four)
+B_DC: u8 = 0;
+B_TM: u8 = 1;
+B_VE: u8 = 2;
+B_HE: u8 = 3;
+B_RD: u8 = 4;
+B_VR: u8 = 5;
+B_LD: u8 = 6;
+B_VL: u8 = 7;
+B_HD: u8 = 8;
+B_HU: u8 = 9;
+
+// ---------------------------------------------------------------- the decoder
+
+Quant := struct { y1: [2]i32, y2: [2]i32, uv: [2]i32 };
+
+// What the loop filter does on one macroblock.
+Filter := struct { limit: i32 = 0, inner_level: i32 = 0, hev: i32 = 0, inner: bool = false };
+
+Decoder := struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    mb_w: usize = 0,
+    mb_h: usize = 0,
+    // segments
+    use_segment: bool = false,
+    update_map: bool = false,
+    absolute: bool = true,
+    seg_quant: [4]i32 = [0].repeat(4),
+    seg_filter: [4]i32 = [0].repeat(4),
+    seg_probs: [3]u32 = [255].repeat(3),
+    // loop filter
+    simple: bool = false,
+    level: i32 = 0,
+    sharpness: i32 = 0,
+    use_lf_delta: bool = false,
+    ref_delta: [4]i32 = [0].repeat(4),
+    mode_delta: [4]i32 = [0].repeat(4),
+    strengths: [4][2]Filter = undefined,
+    quants: [4]Quant = undefined,
+    probs: [1056]u8 = undefined,
+    use_skip: bool = false,
+    skip_prob: u32 = 0,
+    parts: [8]Bool = undefined,
+    part_count: usize = 1,
+    // the planes, whole macroblocks
+    y: *mut []u8 = undefined,
+    u: *mut []u8 = undefined,
+    v: *mut []u8 = undefined,
+    y_stride: usize = 0,
+    uv_stride: usize = 0,
+    // per macroblock column: the 4x4 modes along the bottom of the row
+    // above, and which blocks there had coefficients
+    top_modes: *mut []u8 = undefined,
+    top_nz: *mut []u8 = undefined,
+    top_nz_dc: *mut []u8 = undefined,
+    left_modes: [4]u8 = [0].repeat(4),
+    left_nz: u8 = 0,
+    left_nz_dc: u8 = 0,
+    filters: *mut []Filter = undefined,
+};
+
+clip := proc(v: i32, most: i32) -> i32 {
+    return 0 if v < 0 else most if v > most else v;
+};
+
+clip8 := proc(v: i32) -> u8 {
+    return u8.truncate(u32.bitcast(0 if v < 0 else 255 if v > 255 else v));
+};
+
+decode := proc(a: Allocator, chunk: *[]u8) -> Result(ImageError, Image) {
+    if chunk.len < 10 { return .truncated }
+    tag := u32.from(chunk[0]*) | u32.from(chunk[1]*) << 8 | u32.from(chunk[2]*) << 16;
+    if tag & 1 != 0 { return .{ .corrupt = "a WebP whose VP8 frame isn't a key frame"& } }
+    if (tag >> 1) & 7 > 3 { return .{ .unsupported = "VP8 profiles past 3"& } }
+    if (tag >> 4) & 1 == 0 { return .{ .corrupt = "a VP8 frame not to be shown"& } }
+    first_size := usize.from(tag >> 5);
+    if chunk[3]* != 0x9d or chunk[4]* != 0x01 or chunk[5]* != 0x2a {
+        return .{ .corrupt = "a VP8 frame without its start code"& };
+    }
+    d := Decoder{ };
+    d.width = (u32.from(chunk[6]*) | u32.from(chunk[7]*) << 8) & 0x3fff;
+    d.height = (u32.from(chunk[8]*) | u32.from(chunk[9]*) << 8) & 0x3fff;
+    if d.width == 0 or d.height == 0 { return .{ .corrupt = "a VP8 frame with no pixels"& } }
+    rest := chunk[10..];
+    if first_size > rest.len { return .truncated }
+    d.mb_w = (usize.from(d.width) + 15) / 16;
+    d.mb_h = (usize.from(d.height) + 15) / 16;
+    br := Bool.start(rest[0..first_size]);
+    _ = br mut&.flag();                 // colour space
+    _ = br mut&.flag();                 // clamping needed
+    d mut&.segment_header(br mut&);
+    d mut&.filter_header(br mut&);
+    // the token partitions: their sizes, 3 bytes each but the last's
+    tokens := rest[first_size..];
+    d.part_count = usize.from(1) << usize.from(br mut&.number(2));
+    sizes_len := 3 * (d.part_count - 1);
+    if tokens.len < sizes_len { return .truncated }
+    at := sizes_len;
+    for p: in 0..d.part_count {
+        size := tokens.len - at;
+        if p + 1 < d.part_count {
+            s := usize.from(tokens[p * 3]*) | usize.from(tokens[p * 3 + 1]*) << 8 | usize.from(tokens[p * 3 + 2]*) << 16;
+            size = std.math.min(s, tokens.len - at);
+        }
+        d.parts[p] = Bool.start(tokens[at..at + size]);
+        at += size;
+    }
+    d mut&.quant_header(br mut&);
+    _ = br mut&.flag();                 // keep the probabilities (one frame: no matter)
+    for p: in d.probs mut&, i: in 0.. {
+        p* = u8.truncate(br mut&.number(8)) if br mut&.get(u32.from(tables.COEFF_UPDATE_PROBS[i])) == 1 else tables.COEFF_PROBS[i];
+    }
+    d.use_skip = br mut&.flag();
+    if d.use_skip { d.skip_prob = br mut&.number(8) }
+    d mut&.filter_strengths();
+    // the planes and the rows' state
+    d.y_stride = d.mb_w * 16;
+    d.uv_stride = d.mb_w * 8;
+    d.y = a.alloc(u8, d.y_stride * d.mb_h * 16).ok orelse return .out_of_memory;
+    defer a.free(d.y);
+    d.u = a.alloc(u8, d.uv_stride * d.mb_h * 8).ok orelse return .out_of_memory;
+    defer a.free(d.u);
+    d.v = a.alloc(u8, d.uv_stride * d.mb_h * 8).ok orelse return .out_of_memory;
+    defer a.free(d.v);
+    d.top_modes = a.alloc(u8, d.mb_w * 4).ok orelse return .out_of_memory;
+    defer a.free(d.top_modes);
+    d.top_nz = a.alloc(u8, d.mb_w).ok orelse return .out_of_memory;
+    defer a.free(d.top_nz);
+    d.top_nz_dc = a.alloc(u8, d.mb_w).ok orelse return .out_of_memory;
+    defer a.free(d.top_nz_dc);
+    d.filters = a.alloc(Filter, d.mb_w * d.mb_h).ok orelse return .out_of_memory;
+    defer a.free(d.filters);
+    for m: in d.top_modes { m* = B_DC }
+    for n: in d.top_nz { n* = 0 }
+    for n: in d.top_nz_dc { n* = 0 }
+    for my: in 0..d.mb_h {
+        for m: in d.left_modes mut& { m* = B_DC }
+        d.left_nz = 0;
+        d.left_nz_dc = 0;
+        tokens_br := d.parts[my & (d.part_count - 1)] mut&;
+        for mx: in 0..d.mb_w {
+            d mut&.macroblock(br mut&, tokens_br, mx, my);
+        }
+        if br.over or tokens_br*.over { return .{ .corrupt = "a VP8 frame that ends too soon"& } }
+    }
+    d mut&.loop_filter();
+    return d&.to_rgba(a);
+};
+
+Decoder.segment_header := proc(this: *mut Self, br: *mut Bool) {
+    this*.use_segment = br.flag();
+    if !this*.use_segment { return }
+    this*.update_map = br.flag();
+    if br.flag() {
+        this*.absolute = br.flag();
+        for q: in this*.seg_quant mut& { q* = br.signed(7) if br.flag() else 0 }
+        for f: in this*.seg_filter mut& { f* = br.signed(6) if br.flag() else 0 }
+    }
+    if this*.update_map {
+        for p: in this*.seg_probs mut& { p* = br.number(8) if br.flag() else 255 }
+    }
+};
+
+Decoder.filter_header := proc(this: *mut Self, br: *mut Bool) {
+    this*.simple = br.flag();
+    this*.level = i32.bitcast(br.number(6));
+    this*.sharpness = i32.bitcast(br.number(3));
+    this*.use_lf_delta = br.flag();
+    if this*.use_lf_delta and br.flag() {
+        for r: in this*.ref_delta mut& {
+            if br.flag() { r* = br.signed(6) }
+        }
+        for m: in this*.mode_delta mut& {
+            if br.flag() { m* = br.signed(6) }
+        }
+    }
+};
+
+Decoder.quant_header := proc(this: *mut Self, br: *mut Bool) {
+    base := i32.bitcast(br.number(7));
+    delta := proc(br: *mut Bool) -> i32 { return br.signed(4) if br.flag() else 0 };
+    y1_dc := delta(br);
+    y2_dc := delta(br);
+    y2_ac := delta(br);
+    uv_dc := delta(br);
+    uv_ac := delta(br);
+    for s: in 0..4 {
+        q := base;
+        if this*.use_segment {
+            q = this*.seg_quant[s];
+            if !this*.absolute { q += base }
+        }
+        dc := proc(i: i32) -> i32 { return i32.from(tables.DC_STEPS[usize.from(i)]) };
+        ac := proc(i: i32) -> i32 { return i32.from(tables.AC_STEPS[usize.from(i)]) };
+        m := Quant{ .y1 = [0, 0], .y2 = [0, 0], .uv = [0, 0] };
+        m.y1 = [dc(clip(q + y1_dc, 127)), ac(clip(q, 127))];
+        m.y2 = [dc(clip(q + y2_dc, 127)) * 2, std.math.max((ac(clip(q + y2_ac, 127)) * 101581) >> 16, 8)];
+        m.uv = [dc(clip(q + uv_dc, 117)), ac(clip(q + uv_ac, 127))];
+        this*.quants[s] = m;
+    }
+};
+
+Decoder.filter_strengths := proc(this: *mut Self) {
+    for s: in 0..4 {
+        base := this*.level;
+        if this*.use_segment {
+            base = this*.seg_filter[s];
+            if !this*.absolute { base += this*.level }
+        }
+        for four: in 0..2 {
+            level := base;
+            if this*.use_lf_delta {
+                level += this*.ref_delta[0];
+                if four == 1 { level += this*.mode_delta[0] }
+            }
+            level = clip(level, 63);
+            f := Filter{ .inner = four == 1 };
+            if level > 0 and this*.level > 0 {
+                inner_level := level;
+                if this*.sharpness > 0 {
+                    inner_level >>= 2 if this*.sharpness > 4 else 1;
+                    inner_level = std.math.min(inner_level, 9 - this*.sharpness);
+                }
+                inner_level = std.math.max(inner_level, 1);
+                f.inner_level = inner_level;
+                f.limit = 2 * level + inner_level;
+                f.hev = 2 if level >= 40 else 1 if level >= 15 else 0;
+            }
+            this*.strengths[s][four] = f;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- one macroblock
+
+Decoder.macroblock := proc(this: *mut Self, br: *mut Bool, tokens: *mut Bool, mx: usize, my: usize) {
+    segment: usize = 0;
+    if this*.update_map {
+        if br.get(this*.seg_probs[0]) == 0 {
+            segment = usize.from(br.get(this*.seg_probs[1]));
+        } else {
+            segment = usize.from(br.get(this*.seg_probs[2])) + 2;
+        }
+    }
+    skip := this*.use_skip and br.get(this*.skip_prob) == 1;
+    is_i4 := br.get(145) == 0;
+    modes: [16]u8 = [0].repeat(16);
+    ymode: u8 = 0;
+    top := this*.top_modes[mx * 4..mx * 4 + 4];
+    if !is_i4 {
+        if br.get(156) == 1 {
+            ymode = B_TM if br.get(128) == 1 else B_HE;
+        } else {
+            ymode = B_VE if br.get(163) == 1 else B_DC;
+        }
+        for t: in top { t* = ymode }
+        for l: in this*.left_modes mut& { l* = ymode }
+    } else {
+        for yb: in 0..4 {
+            m := this*.left_modes[yb];
+            for xb: in 0..4 {
+                base := (usize.from(top[xb]*) * 10 + usize.from(m)) * 9;
+                p := tables.BMODE_PROBS&[base..base + 9];
+                get := proc(br: *mut Bool, p: *[]u8, i: usize) -> bool { return br.get(u32.from(p[i]*)) == 1 };
+                if !get(br, p, 0) {
+                    m = B_DC;
+                } else if !get(br, p, 1) {
+                    m = B_TM;
+                } else if !get(br, p, 2) {
+                    m = B_VE;
+                } else if !get(br, p, 3) {
+                    if !get(br, p, 4) {
+                        m = B_HE;
+                    } else {
+                        m = B_RD if !get(br, p, 5) else B_VR;
+                    }
+                } else if !get(br, p, 6) {
+                    m = B_LD;
+                } else if !get(br, p, 7) {
+                    m = B_VL;
+                } else {
+                    m = B_HD if !get(br, p, 8) else B_HU;
+                }
+                top[xb]* = m;
+                modes[yb * 4 + xb] = m;
+            }
+            this*.left_modes[yb] = m;
+        }
+    }
+    uvmode := B_DC;
+    if br.get(142) == 1 {
+        if br.get(114) == 0 {
+            uvmode = B_VE;
+        } else {
+            uvmode = B_TM if br.get(183) == 1 else B_HE;
+        }
+    }
+    // the coefficients
+    static coeffs: [384]i16 = undefined;
+    for c: in coeffs mut& { c* = 0 }
+    codes: [24]u8 = [0].repeat(24);      // per block: 0 none, else a transform is needed
+    any := false;
+    if !skip {
+        any = this.residuals(tokens, mx, segment, is_i4, coeffs mut&, codes mut&);
+    } else {
+        this*.top_nz[mx]* = 0;
+        this*.left_nz = 0;
+        if !is_i4 {
+            this*.top_nz_dc[mx]* = 0;
+            this*.left_nz_dc = 0;
+        }
+    }
+    // prediction, and the residuals added
+    x0 := mx * 16;
+    y0 := my * 16;
+    if is_i4 {
+        for n: in 0..16 {
+            xb := n % 4;
+            yb := n / 4;
+            this.predict4(mx, my, xb, yb, modes[n]);
+            if codes[n] != 0 { add_transform(coeffs&[n * 16..n * 16 + 16], this*.y, (y0 + yb * 4) * this*.y_stride + x0 + xb * 4, this*.y_stride) }
+        }
+    } else {
+        predict_block(this*.y, this*.y_stride, x0, y0, 16, ymode);
+        for n: in 0..16 {
+            if codes[n] != 0 { add_transform(coeffs&[n * 16..n * 16 + 16], this*.y, (y0 + (n / 4) * 4) * this*.y_stride + x0 + (n % 4) * 4, this*.y_stride) }
+        }
+    }
+    for plane: in 0..2 {
+        p := this*.u if plane == 0 else this*.v;
+        predict_block(p, this*.uv_stride, mx * 8, my * 8, 8, uvmode);
+        for n: in 0..4 {
+            k := 16 + plane * 4 + n;
+            if codes[k] != 0 { add_transform(coeffs&[k * 16..k * 16 + 16], p, (my * 8 + (n / 2) * 4) * this*.uv_stride + mx * 8 + (n % 2) * 4, this*.uv_stride) }
+        }
+    }
+    // what the loop filter will do here
+    if this*.level > 0 {
+        f := this*.strengths[segment][1 if is_i4 else 0];
+        f.inner = f.inner or any;
+        this*.filters[my * this*.mb_w + mx]* = f;
+    } else {
+        this*.filters[my * this*.mb_w + mx]* = .{ };
+    }
+};
+
+// The coefficient tokens of block `out` (type `t`, starting at `n`),
+// dequantized; returns the position after the last one read.
+get_coeffs := proc(br: *mut Bool, probs: *[1056]u8, t: usize, ctx0: usize, dc: i32, ac: i32, first: usize, out: *mut []i16) -> usize {
+    n := first;
+    p := ((t * 8 + usize.from(BANDS[n])) * 3 + ctx0) * 11;
+    while n < 16 {
+        if br.get(u32.from(probs[p]*)) == 0 { return n }
+        while br.get(u32.from(probs[p + 1]*)) == 0 {
+            n += 1;
+            if n == 16 { return 16 }
+            p = ((t * 8 + usize.from(BANDS[n])) * 3) * 11;
+        }
+        v: i32 = 0;
+        ctx: usize = 0;
+        if br.get(u32.from(probs[p + 2]*)) == 0 {
+            v = 1;
+            ctx = 1;
+        } else {
+            v = large_value(br, probs, p);
+            ctx = 2;
+        }
+        if br.get(128) == 1 { v = -v }
+        out[usize.from(ZIGZAG[n])]* = i16.truncate(v * (dc if n == 0 else ac));
+        n += 1;
+        p = ((t * 8 + usize.from(BANDS[n])) * 3 + ctx) * 11;
+    }
+    return 16;
+};
+
+large_value := proc(br: *mut Bool, probs: *[1056]u8, p: usize) -> i32 {
+    get := proc(br: *mut Bool, prob: u8) -> i32 { return i32.bitcast(br.get(u32.from(prob))) };
+    if get(br, probs[p + 3]*) == 0 {
+        if get(br, probs[p + 4]*) == 0 { return 2 }
+        return 3 + get(br, probs[p + 5]*);
+    }
+    if get(br, probs[p + 6]*) == 0 {
+        if get(br, probs[p + 7]*) == 0 { return 5 + get(br, 159) }
+        v := 7 + 2 * get(br, 165);
+        return v + get(br, 145);
+    }
+    bit1 := get(br, probs[p + 8]*);
+    bit0 := get(br, probs[p + 9 + usize.from(bit1)]*);
+    cat := 2 * bit1 + bit0;
+    v: i32 = 0;
+    if cat == 0 {
+        for q: in CAT3& { v = v + v + get(br, q*) }
+    } else if cat == 1 {
+        for q: in CAT4& { v = v + v + get(br, q*) }
+    } else if cat == 2 {
+        for q: in CAT5& { v = v + v + get(br, q*) }
+    } else {
+        for q: in CAT6& { v = v + v + get(br, q*) }
+    }
+    return v + 3 + (8 << cat);
+};
+
+// All of a macroblock's coefficients; `codes` marks the blocks that need
+// a transform. Returns whether any coefficient is nonzero.
+Decoder.residuals := proc(this: *mut Self, br: *mut Bool, mx: usize, segment: usize, is_i4: bool, coeffs: *mut [384]i16, codes: *mut [24]u8) -> bool {
+    q := this*.quants[segment];
+    probs := this*.probs&;
+    first: usize = 0;
+    t: usize = 3;
+    any := false;
+    if !is_i4 {
+        dc: [16]i16 = [0].repeat(16);
+        ctx := usize.from(this*.top_nz_dc[mx]* + this*.left_nz_dc);
+        nz := get_coeffs(br, probs, 1, ctx, q.y2[0], q.y2[1], 0, dc mut&);
+        flag: u8 = 1 if nz > 0 else 0;
+        this*.top_nz_dc[mx]* = flag;
+        this*.left_nz_dc = flag;
+        if nz > 1 {
+            inverse_wht(dc&, coeffs);
+        } else {
+            dc0 := i16.truncate((i32.from(dc[0]) + 3) >> 3);
+            for i: in 0..16 { coeffs[i * 16]* = dc0 }
+        }
+        first = 1;
+        t = 0;
+    }
+    tnz := this*.top_nz[mx]* & 0x0f;
+    lnz := this*.left_nz & 0x0f;
+    out_tnz: u8 = 0;
+    out_lnz: u8 = 0;
+    for y: in 0..4 {
+        l := (lnz >> u8.truncate(y)) & 1;
+        for x: in 0..4 {
+            ctx := usize.from(l + ((tnz >> u8.truncate(x)) & 1));
+            k := y * 4 + x;
+            block := ([*mut]i16).from(coeffs)[k * 16..k * 16 + 16];
+            nz := get_coeffs(br, probs, t, ctx, q.y1[0], q.y1[1], first, block);
+            l = 1 if nz > first else 0;
+            tnz = (tnz & ~(u8.from(1) << u8.truncate(x))) | (l << u8.truncate(x));
+            codes[k]* = 3 if nz > 3 else 2 if nz > 1 else 1 if block[0]* != 0 else 0;
+            any = any or codes[k]* != 0;
+        }
+        out_lnz |= l << u8.truncate(y);
+    }
+    out_tnz = tnz;
+    for ch: in 0..2 {
+        ct := (this*.top_nz[mx]* >> u8.truncate(4 + ch * 2)) & 3;
+        cl := (this*.left_nz >> u8.truncate(4 + ch * 2)) & 3;
+        for y: in 0..2 {
+            l := (cl >> u8.truncate(y)) & 1;
+            for x: in 0..2 {
+                ctx := usize.from(l + ((ct >> u8.truncate(x)) & 1));
+                k := 16 + ch * 4 + y * 2 + x;
+                block := ([*mut]i16).from(coeffs)[k * 16..k * 16 + 16];
+                nz := get_coeffs(br, probs, 2, ctx, q.uv[0], q.uv[1], 0, block);
+                l = 1 if nz > 0 else 0;
+                ct = (ct & ~(u8.from(1) << u8.truncate(x))) | (l << u8.truncate(x));
+                codes[k]* = 3 if nz > 3 else 2 if nz > 1 else 1 if block[0]* != 0 else 0;
+                any = any or codes[k]* != 0;
+            }
+            cl = (cl & ~(u8.from(1) << u8.truncate(y))) | (l << u8.truncate(y));
+        }
+        out_tnz |= ct << u8.truncate(4 + ch * 2);
+        out_lnz |= cl << u8.truncate(4 + ch * 2);
+    }
+    this*.top_nz[mx]* = out_tnz;
+    this*.left_nz = out_lnz;
+    return any;
+};
+
+// ---------------------------------------------------------------- transforms
+
+inverse_wht := proc(input: *[16]i16, out: *mut [384]i16) {
+    tmp: [16]i32 = [0].repeat(16);
+    for i: in 0..4 {
+        a0 := i32.from(input[i]*) + i32.from(input[12 + i]*);
+        a1 := i32.from(input[4 + i]*) + i32.from(input[8 + i]*);
+        a2 := i32.from(input[4 + i]*) - i32.from(input[8 + i]*);
+        a3 := i32.from(input[i]*) - i32.from(input[12 + i]*);
+        tmp[i] = a0 + a1;
+        tmp[8 + i] = a0 - a1;
+        tmp[4 + i] = a3 + a2;
+        tmp[12 + i] = a3 - a2;
+    }
+    for i: in 0..4 {
+        dc := tmp[i * 4] + 3;
+        a0 := dc + tmp[3 + i * 4];
+        a1 := tmp[1 + i * 4] + tmp[2 + i * 4];
+        a2 := tmp[1 + i * 4] - tmp[2 + i * 4];
+        a3 := dc - tmp[3 + i * 4];
+        // block i*4 + 0..3, each its DC
+        out[(i * 4) * 16]* = i16.truncate((a0 + a1) >> 3);
+        out[(i * 4 + 1) * 16]* = i16.truncate((a3 + a2) >> 3);
+        out[(i * 4 + 2) * 16]* = i16.truncate((a0 - a1) >> 3);
+        out[(i * 4 + 3) * 16]* = i16.truncate((a3 - a2) >> 3);
+    }
+};
+
+mul1 := proc(a: i32) -> i32 { return ((a * 20091) >> 16) + a };
+mul2 := proc(a: i32) -> i32 { return (a * 35468) >> 16 };
+
+// The inverse DCT of `input`, added to the 4x4 pixels at `at`.
+add_transform := proc(input: *[]i16, plane: *mut []u8, at: usize, stride: usize) {
+    tmp: [16]i32 = [0].repeat(16);
+    for i: in 0..4 {
+        a := i32.from(input[i]*) + i32.from(input[8 + i]*);
+        b := i32.from(input[i]*) - i32.from(input[8 + i]*);
+        c := mul2(i32.from(input[4 + i]*)) - mul1(i32.from(input[12 + i]*));
+        d := mul1(i32.from(input[4 + i]*)) + mul2(i32.from(input[12 + i]*));
+        tmp[i * 4] = a + d;
+        tmp[i * 4 + 1] = b + c;
+        tmp[i * 4 + 2] = b - c;
+        tmp[i * 4 + 3] = a - d;
+    }
+    for i: in 0..4 {
+        dc := tmp[i] + 4;
+        a := dc + tmp[8 + i];
+        b := dc - tmp[8 + i];
+        c := mul2(tmp[4 + i]) - mul1(tmp[12 + i]);
+        d := mul1(tmp[4 + i]) + mul2(tmp[12 + i]);
+        row := at + i * stride;
+        plane[row]* = clip8(i32.from(plane[row]*) + ((a + d) >> 3));
+        plane[row + 1]* = clip8(i32.from(plane[row + 1]*) + ((b + c) >> 3));
+        plane[row + 2]* = clip8(i32.from(plane[row + 2]*) + ((b - c) >> 3));
+        plane[row + 3]* = clip8(i32.from(plane[row + 3]*) + ((a - d) >> 3));
+    }
+};
+
+// ---------------------------------------------------------------- prediction
+
+// Edge samples: above the picture 127, left of it 129 (above wins).
+edge := proc(plane: *[]u8, stride: usize, x: i64, y: i64) -> i32 {
+    if y < 0 { return 127 }
+    if x < 0 { return 129 }
+    return i32.from(plane[usize.from(y) * stride + usize.from(x)]*);
+};
+
+// A 16x16 luma or 8x8 chroma prediction at (x0, y0).
+predict_block := proc(plane: *mut []u8, stride: usize, x0: usize, y0: usize, size: usize, mode: u8) {
+    x := i64.from(x0);
+    y := i64.from(y0);
+    if mode == B_DC {
+        sum: i32 = 0;
+        shift: u32 = 0;
+        has_top := y0 > 0;
+        has_left := x0 > 0;
+        for i: in 0..size {
+            if has_top { sum += edge(plane, stride, x + i64.from(i), y - 1) }
+            if has_left { sum += edge(plane, stride, x - 1, y + i64.from(i)) }
+        }
+        bits: u32 = 4 if size == 16 else 3;     // log2 of size
+        value: i32 = 128;
+        if has_top and has_left {
+            shift = bits + 1;
+            value = (sum + (i32.from(1) << (shift - 1))) >> shift;
+        } else if has_top or has_left {
+            shift = bits;
+            value = (sum + (i32.from(1) << (shift - 1))) >> shift;
+        }
+        for j: in 0..size {
+            for i: in 0..size { plane[(y0 + j) * stride + x0 + i]* = u8.truncate(u32.bitcast(value)) }
+        }
+        return;
+    }
+    corner := edge(plane, stride, x - 1, y - 1);
+    for j: in 0..size {
+        left := edge(plane, stride, x - 1, y + i64.from(j));
+        for i: in 0..size {
+            top := edge(plane, stride, x + i64.from(i), y - 1);
+            v: i32 = 0;
+            if mode == B_TM {
+                v = top + left - corner;
+            } else if mode == B_VE {
+                v = top;
+            } else {
+                v = left;
+            }
+            plane[(y0 + j) * stride + x0 + i]* = clip8(v);
+        }
+    }
+};
+
+// A 4x4 luma prediction: block (xb, yb) of macroblock (mx, my).
+Decoder.predict4 := proc(this: *mut Self, mx: usize, my: usize, xb: usize, yb: usize, mode: u8) {
+    plane := this*.y;
+    stride := this*.y_stride;
+    x0 := mx * 16 + xb * 4;
+    y0 := my * 16 + yb * 4;
+    x := i64.from(x0);
+    y := i64.from(y0);
+    // above: 4, then 4 more to the right; left: 4; the corner
+    t: [8]i32 = [0].repeat(8);
+    for i: in 0..4 { t[i] = edge(plane, stride, x + i64.from(i), y - 1) }
+    if xb < 3 {
+        for i: in 0..4 { t[4 + i] = edge(plane, stride, x + 4 + i64.from(i), y - 1) }
+    } else {
+        // the right column takes the macroblock's top right, from the row above
+        for i: in 0..4 {
+            if my == 0 {
+                t[4 + i] = 127;
+            } else if mx + 1 == this*.mb_w {
+                t[4 + i] = edge(plane, stride, i64.from(mx * 16 + 15), i64.from(my * 16) - 1);
+            } else {
+                t[4 + i] = edge(plane, stride, i64.from(mx * 16 + 16 + i), i64.from(my * 16) - 1);
+            }
+        }
+    }
+    l: [4]i32 = [0].repeat(4);
+    for j: in 0..4 { l[j] = edge(plane, stride, x - 1, y + i64.from(j)) }
+    c := edge(plane, stride, x - 1, y - 1);
+    out: [16]i32 = [0].repeat(16);
+    avg3 := proc(a: i32, b: i32, c: i32) -> i32 { return (a + 2 * b + c + 2) >> 2 };
+    avg2 := proc(a: i32, b: i32) -> i32 { return (a + b + 1) >> 1 };
+    set := proc(out: *mut [16]i32, x: usize, y: usize, v: i32) { out[y * 4 + x]* = v };
+    switch mode {
+        0 do {
+            dc: i32 = 4;
+            for i: in 0..4 { dc += t[i] + l[i] }
+            for k: in 0..16 { out[k] = dc >> 3 }
+        }
+        1 do {
+            for j: in 0..4 {
+                for i: in 0..4 { out[j * 4 + i] = i32.from(clip8(t[i] + l[j] - c)) }
+            }
+        }
+        2 do {
+            vals: [4]i32 = [avg3(c, t[0], t[1]), avg3(t[0], t[1], t[2]), avg3(t[1], t[2], t[3]), avg3(t[2], t[3], t[4])];
+            for j: in 0..4 {
+                for i: in 0..4 { out[j * 4 + i] = vals[i] }
+            }
+        }
+        3 do {
+            rows: [4]i32 = [avg3(c, l[0], l[1]), avg3(l[0], l[1], l[2]), avg3(l[1], l[2], l[3]), avg3(l[2], l[3], l[3])];
+            for j: in 0..4 {
+                for i: in 0..4 { out[j * 4 + i] = rows[j] }
+            }
+        }
+        4 do {
+            // down-right
+            i_ := l[0];
+            j_ := l[1];
+            k_ := l[2];
+            l_ := l[3];
+            set(out mut&, 0, 3, avg3(j_, k_, l_));
+            v := avg3(i_, j_, k_);
+            set(out mut&, 1, 3, v);
+            set(out mut&, 0, 2, v);
+            v = avg3(c, i_, j_);
+            set(out mut&, 2, 3, v);
+            set(out mut&, 1, 2, v);
+            set(out mut&, 0, 1, v);
+            v = avg3(t[0], c, i_);
+            set(out mut&, 3, 3, v);
+            set(out mut&, 2, 2, v);
+            set(out mut&, 1, 1, v);
+            set(out mut&, 0, 0, v);
+            v = avg3(t[1], t[0], c);
+            set(out mut&, 3, 2, v);
+            set(out mut&, 2, 1, v);
+            set(out mut&, 1, 0, v);
+            v = avg3(t[2], t[1], t[0]);
+            set(out mut&, 3, 1, v);
+            set(out mut&, 2, 0, v);
+            set(out mut&, 3, 0, avg3(t[3], t[2], t[1]));
+        }
+        5 do {
+            // vertical-right
+            i_ := l[0];
+            j_ := l[1];
+            k_ := l[2];
+            v := avg2(c, t[0]);
+            set(out mut&, 0, 0, v);
+            set(out mut&, 1, 2, v);
+            v = avg2(t[0], t[1]);
+            set(out mut&, 1, 0, v);
+            set(out mut&, 2, 2, v);
+            v = avg2(t[1], t[2]);
+            set(out mut&, 2, 0, v);
+            set(out mut&, 3, 2, v);
+            set(out mut&, 3, 0, avg2(t[2], t[3]));
+            set(out mut&, 0, 3, avg3(k_, j_, i_));
+            set(out mut&, 0, 2, avg3(j_, i_, c));
+            v = avg3(i_, c, t[0]);
+            set(out mut&, 0, 1, v);
+            set(out mut&, 1, 3, v);
+            v = avg3(c, t[0], t[1]);
+            set(out mut&, 1, 1, v);
+            set(out mut&, 2, 3, v);
+            v = avg3(t[0], t[1], t[2]);
+            set(out mut&, 2, 1, v);
+            set(out mut&, 3, 3, v);
+            set(out mut&, 3, 1, avg3(t[1], t[2], t[3]));
+        }
+        6 do {
+            // down-left
+            set(out mut&, 0, 0, avg3(t[0], t[1], t[2]));
+            v := avg3(t[1], t[2], t[3]);
+            set(out mut&, 1, 0, v);
+            set(out mut&, 0, 1, v);
+            v = avg3(t[2], t[3], t[4]);
+            set(out mut&, 2, 0, v);
+            set(out mut&, 1, 1, v);
+            set(out mut&, 0, 2, v);
+            v = avg3(t[3], t[4], t[5]);
+            set(out mut&, 3, 0, v);
+            set(out mut&, 2, 1, v);
+            set(out mut&, 1, 2, v);
+            set(out mut&, 0, 3, v);
+            v = avg3(t[4], t[5], t[6]);
+            set(out mut&, 3, 1, v);
+            set(out mut&, 2, 2, v);
+            set(out mut&, 1, 3, v);
+            v = avg3(t[5], t[6], t[7]);
+            set(out mut&, 3, 2, v);
+            set(out mut&, 2, 3, v);
+            set(out mut&, 3, 3, avg3(t[6], t[7], t[7]));
+        }
+        7 do {
+            // vertical-left
+            set(out mut&, 0, 0, avg2(t[0], t[1]));
+            v := avg2(t[1], t[2]);
+            set(out mut&, 1, 0, v);
+            set(out mut&, 0, 2, v);
+            v = avg2(t[2], t[3]);
+            set(out mut&, 2, 0, v);
+            set(out mut&, 1, 2, v);
+            v = avg2(t[3], t[4]);
+            set(out mut&, 3, 0, v);
+            set(out mut&, 2, 2, v);
+            set(out mut&, 0, 1, avg3(t[0], t[1], t[2]));
+            v = avg3(t[1], t[2], t[3]);
+            set(out mut&, 1, 1, v);
+            set(out mut&, 0, 3, v);
+            v = avg3(t[2], t[3], t[4]);
+            set(out mut&, 2, 1, v);
+            set(out mut&, 1, 3, v);
+            v = avg3(t[3], t[4], t[5]);
+            set(out mut&, 3, 1, v);
+            set(out mut&, 2, 3, v);
+            set(out mut&, 3, 2, avg3(t[4], t[5], t[6]));
+            set(out mut&, 3, 3, avg3(t[5], t[6], t[7]));
+        }
+        8 do {
+            // horizontal-down
+            i_ := l[0];
+            j_ := l[1];
+            k_ := l[2];
+            l_ := l[3];
+            v := avg2(i_, c);
+            set(out mut&, 0, 0, v);
+            set(out mut&, 2, 1, v);
+            v = avg2(j_, i_);
+            set(out mut&, 0, 1, v);
+            set(out mut&, 2, 2, v);
+            v = avg2(k_, j_);
+            set(out mut&, 0, 2, v);
+            set(out mut&, 2, 3, v);
+            set(out mut&, 0, 3, avg2(l_, k_));
+            set(out mut&, 3, 0, avg3(t[0], t[1], t[2]));
+            set(out mut&, 2, 0, avg3(c, t[0], t[1]));
+            v = avg3(i_, c, t[0]);
+            set(out mut&, 1, 0, v);
+            set(out mut&, 3, 1, v);
+            v = avg3(j_, i_, c);
+            set(out mut&, 1, 1, v);
+            set(out mut&, 3, 2, v);
+            v = avg3(k_, j_, i_);
+            set(out mut&, 1, 2, v);
+            set(out mut&, 3, 3, v);
+            set(out mut&, 1, 3, avg3(l_, k_, j_));
+        }
+        else {
+            // horizontal-up
+            i_ := l[0];
+            j_ := l[1];
+            k_ := l[2];
+            l_ := l[3];
+            set(out mut&, 0, 0, avg2(i_, j_));
+            v := avg2(j_, k_);
+            set(out mut&, 2, 0, v);
+            set(out mut&, 0, 1, v);
+            v = avg2(k_, l_);
+            set(out mut&, 2, 1, v);
+            set(out mut&, 0, 2, v);
+            set(out mut&, 1, 0, avg3(i_, j_, k_));
+            v = avg3(j_, k_, l_);
+            set(out mut&, 3, 0, v);
+            set(out mut&, 1, 1, v);
+            v = avg3(k_, l_, l_);
+            set(out mut&, 3, 1, v);
+            set(out mut&, 1, 2, v);
+            for k: in [10, 11, 12, 13, 14, 15] { out[usize.from(k)] = l_ }
+        }
+    }
+    for j: in 0..4 {
+        for i: in 0..4 { plane[(y0 + j) * stride + x0 + i]* = u8.truncate(u32.bitcast(out[j * 4 + i])) }
+    }
+};
+
+// ---------------------------------------------------------------- the loop filter
+
+Pix := struct { plane: *mut []u8, at: usize, step: usize };
+
+// The sample `k` steps from the edge (negative: before it).
+Pix.get := proc(self: Self, k: i64) -> i32 {
+    return i32.from(self.plane[usize.from(i64.from(self.at) + k * i64.from(self.step))]*);
+};
+
+Pix.set := proc(self: Self, k: i64, v: i32) {
+    self.plane[usize.from(i64.from(self.at) + k * i64.from(self.step))]* = clip8(v);
+};
+
+sclip1 := proc(v: i32) -> i32 { return std.math.clamp(v, -128, 127) };
+sclip2 := proc(v: i32) -> i32 { return std.math.clamp(v, -16, 15) };
+
+filter2 := proc(p: Pix) {
+    p1 := p.get(-2);
+    p0 := p.get(-1);
+    q0 := p.get(0);
+    q1 := p.get(1);
+    a := 3 * (q0 - p0) + sclip1(p1 - q1);
+    a1 := sclip2((a + 4) >> 3);
+    a2 := sclip2((a + 3) >> 3);
+    p.set(-1, p0 + a2);
+    p.set(0, q0 - a1);
+};
+
+filter4 := proc(p: Pix) {
+    p1 := p.get(-2);
+    p0 := p.get(-1);
+    q0 := p.get(0);
+    q1 := p.get(1);
+    a := 3 * (q0 - p0);
+    a1 := sclip2((a + 4) >> 3);
+    a2 := sclip2((a + 3) >> 3);
+    a3 := (a1 + 1) >> 1;
+    p.set(-2, p1 + a3);
+    p.set(-1, p0 + a2);
+    p.set(0, q0 - a1);
+    p.set(1, q1 - a3);
+};
+
+filter6 := proc(p: Pix) {
+    p2 := p.get(-3);
+    p1 := p.get(-2);
+    p0 := p.get(-1);
+    q0 := p.get(0);
+    q1 := p.get(1);
+    q2 := p.get(2);
+    a := sclip1(3 * (q0 - p0) + sclip1(p1 - q1));
+    a1 := (27 * a + 63) >> 7;
+    a2 := (18 * a + 63) >> 7;
+    a3 := (9 * a + 63) >> 7;
+    p.set(-3, p2 + a3);
+    p.set(-2, p1 + a2);
+    p.set(-1, p0 + a1);
+    p.set(0, q0 - a1);
+    p.set(1, q1 - a2);
+    p.set(2, q2 - a3);
+};
+
+hev := proc(p: Pix, thresh: i32) -> bool {
+    return std.math.abs(p.get(-2) - p.get(-1)) > thresh or std.math.abs(p.get(1) - p.get(0)) > thresh;
+};
+
+needs_filter := proc(p: Pix, t: i32) -> bool {
+    return 4 * std.math.abs(p.get(-1) - p.get(0)) + std.math.abs(p.get(-2) - p.get(1)) <= t;
+};
+
+needs_filter2 := proc(p: Pix, t: i32, it: i32) -> bool {
+    if 4 * std.math.abs(p.get(-1) - p.get(0)) + std.math.abs(p.get(-2) - p.get(1)) > t { return false }
+    return std.math.abs(p.get(-4) - p.get(-3)) <= it and std.math.abs(p.get(-3) - p.get(-2)) <= it and std.math.abs(p.get(-2) - p.get(-1)) <= it and std.math.abs(p.get(3) - p.get(2)) <= it and std.math.abs(p.get(2) - p.get(1)) <= it and std.math.abs(p.get(1) - p.get(0)) <= it;
+};
+
+// `count` edge points starting at `at`, `along` apart, each filtered
+// across (`across`: the step over the edge).
+simple_edge := proc(plane: *mut []u8, at: usize, across: usize, along: usize, count: usize, thresh: i32) {
+    t := 2 * thresh + 1;
+    for i: in 0..count {
+        p := Pix{ .plane = plane, .at = at + i * along, .step = across };
+        if needs_filter(p, t) { filter2(p) }
+    }
+};
+
+normal_edge := proc(plane: *mut []u8, at: usize, across: usize, along: usize, count: usize, thresh: i32, inner_level: i32, hev_thresh: i32, macro_edge: bool) {
+    t := 2 * thresh + 1;
+    for i: in 0..count {
+        p := Pix{ .plane = plane, .at = at + i * along, .step = across };
+        if needs_filter2(p, t, inner_level) {
+            if hev(p, hev_thresh) {
+                filter2(p);
+            } else if macro_edge {
+                filter6(p);
+            } else {
+                filter4(p);
+            }
+        }
+    }
+};
+
+Decoder.loop_filter := proc(this: *mut Self) {
+    if this*.level == 0 { return }
+    ys := this*.y_stride;
+    uvs := this*.uv_stride;
+    for my: in 0..this*.mb_h {
+        for mx: in 0..this*.mb_w {
+            f := this*.filters[my * this*.mb_w + mx]*;
+            if f.limit == 0 { continue }
+            y_at := my * 16 * ys + mx * 16;
+            uv_at := my * 8 * uvs + mx * 8;
+            if this*.simple {
+                if mx > 0 { simple_edge(this*.y, y_at, 1, ys, 16, f.limit + 4) }
+                if f.inner {
+                    for k: in 1..4 { simple_edge(this*.y, y_at + k * 4, 1, ys, 16, f.limit) }
+                }
+                if my > 0 { simple_edge(this*.y, y_at, ys, 1, 16, f.limit + 4) }
+                if f.inner {
+                    for k: in 1..4 { simple_edge(this*.y, y_at + k * 4 * ys, ys, 1, 16, f.limit) }
+                }
+                continue;
+            }
+            il := f.inner_level;
+            hv := f.hev;
+            if mx > 0 {
+                normal_edge(this*.y, y_at, 1, ys, 16, f.limit + 4, il, hv, true);
+                normal_edge(this*.u, uv_at, 1, uvs, 8, f.limit + 4, il, hv, true);
+                normal_edge(this*.v, uv_at, 1, uvs, 8, f.limit + 4, il, hv, true);
+            }
+            if f.inner {
+                for k: in 1..4 { normal_edge(this*.y, y_at + k * 4, 1, ys, 16, f.limit, il, hv, false) }
+                normal_edge(this*.u, uv_at + 4, 1, uvs, 8, f.limit, il, hv, false);
+                normal_edge(this*.v, uv_at + 4, 1, uvs, 8, f.limit, il, hv, false);
+            }
+            if my > 0 {
+                normal_edge(this*.y, y_at, ys, 1, 16, f.limit + 4, il, hv, true);
+                normal_edge(this*.u, uv_at, uvs, 1, 8, f.limit + 4, il, hv, true);
+                normal_edge(this*.v, uv_at, uvs, 1, 8, f.limit + 4, il, hv, true);
+            }
+            if f.inner {
+                for k: in 1..4 { normal_edge(this*.y, y_at + k * 4 * ys, ys, 1, 16, f.limit, il, hv, false) }
+                normal_edge(this*.u, uv_at + 4 * uvs, uvs, 1, 8, f.limit, il, hv, false);
+                normal_edge(this*.v, uv_at + 4 * uvs, uvs, 1, 8, f.limit, il, hv, false);
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------- to RGB
+
+mult_hi := proc(v: i32, c: i32) -> i32 { return (v * c) >> 8 };
+
+clip_rgb := proc(v: i32) -> u8 {
+    if v & ~(i32.from(256 << 6) - 1) == 0 { return u8.truncate(u32.bitcast(v >> 6)) }
+    return 0 if v < 0 else 255;
+};
+
+yuv_rgba := proc(y: i32, u: i32, v: i32) -> Rgba {
+    return .{
+        .r = clip_rgb(mult_hi(y, 19077) + mult_hi(v, 26149) - 14234),
+        .g = clip_rgb(mult_hi(y, 19077) - mult_hi(u, 6419) - mult_hi(v, 13320) + 8708),
+        .b = clip_rgb(mult_hi(y, 19077) + mult_hi(u, 33050) - 17685),
+        .a = 255,
+    };
+};
+
+// Two output rows from one pair of chroma rows (libwebp's
+// UpsampleRgbaLinePair): `top_uv`/`cur_uv` are chroma rows, `bottom`
+// optional.
+Decoder.upsample_pair := proc(this: *Self, image: *mut Image, top_row: usize, bottom_row: ?usize, top_c: usize, cur_c: usize) {
+    w := usize.from(this*.width);
+    ys := this*.y_stride;
+    cs := this*.uv_stride;
+    load := proc(d: *Self, row: usize, x: usize) -> u32 {
+        return u32.from(d*.u[row * d*.uv_stride + x]*) | u32.from(d*.v[row * d*.uv_stride + x]*) << 16;
+    };
+    put := proc(d: *Self, image: *mut Image, row: usize, x: usize, uv: u32) {
+        y := i32.from(d*.y[row * d*.y_stride + x]*);
+        image*.pixels[row * usize.from(image*.width) + x]* = yuv_rgba(y, i32.bitcast(uv & 0xff), i32.bitcast((uv >> 16) & 0xff));
+    };
+    _ = ys;
+    _ = cs;
+    tl := load(this, top_c, 0);
+    l := load(this, cur_c, 0);
+    put(this, image, top_row, 0, (3 * tl + l + 0x00020002) >> 2);
+    if bottom_row? => b: { put(this, image, b, 0, (3 * l + tl + 0x00020002) >> 2) }
+    last_pair := (w - 1) >> 1;
+    for x: in 1..last_pair + 1 {
+        t := load(this, top_c, x);
+        uv := load(this, cur_c, x);
+        avg := tl + t + l + uv + 0x00080008;
+        diag_12 := (avg + 2 * (t + l)) >> 3;
+        diag_03 := (avg + 2 * (tl + uv)) >> 3;
+        put(this, image, top_row, 2 * x - 1, (diag_12 + tl) >> 1);
+        put(this, image, top_row, 2 * x, (diag_03 + t) >> 1);
+        if bottom_row? => b: {
+            put(this, image, b, 2 * x - 1, (diag_03 + l) >> 1);
+            put(this, image, b, 2 * x, (diag_12 + uv) >> 1);
+        }
+        tl = t;
+        l = uv;
+    }
+    if w & 1 == 0 {
+        put(this, image, top_row, w - 1, (3 * tl + l + 0x00020002) >> 2);
+        if bottom_row? => b: { put(this, image, b, w - 1, (3 * l + tl + 0x00020002) >> 2) }
+    }
+};
+
+Decoder.to_rgba := proc(this: *Self, a: Allocator) -> Result(ImageError, Image) {
+    image := try Image.new(a, this*.width, this*.height);
+    h := usize.from(this*.height);
+    this.upsample_pair(image mut&, 0, null, 0, 0);
+    y: usize = 0;
+    c: usize = 0;
+    while y + 2 < h {
+        this.upsample_pair(image mut&, y + 1, y + 2, c, c + 1);
+        y += 2;
+        c += 1;
+    }
+    if h & 1 == 0 { this.upsample_pair(image mut&, h - 1, null, c, c) }
+    return image;
+};

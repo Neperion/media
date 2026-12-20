@@ -1,0 +1,179 @@
+// ICO and CUR, Windows's icons and pointers: a directory of pictures of
+// several sizes, each a PNG or a bitmap with a 1-bit mask (1, 4, 8, 24 or
+// 32 bits a pixel). Read: the largest picture, or the one nearest a size,
+// with a pointer's hot spot; written: PNG pictures, one per size.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+bmp := import("bmp.nox");
+png := import("png.nox");
+
+export {
+    Entry,
+    Icon,
+    entries,
+    decode,
+    decode_icon,
+    encode,
+    encode_cursor,
+}
+
+Image := types.Image;
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+le16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
+};
+
+le32 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | le16(b, at + 2) << 16;
+};
+
+// One picture of the directory, as the directory gives it (a PNG's own
+// header has the true size).
+Entry := struct {
+    width: u32,                 // 1..256
+    height: u32,
+    bits: u32,                  // bits a pixel (icons; 0 when unsaid)
+    hot_x: u32,                 // pointers: the hot spot
+    hot_y: u32,
+    size: u32,                  // where its bytes are
+    offset: u32,
+};
+
+// A picture read from the file, with a pointer's hot spot (0, 0 for an icon).
+Icon := struct {
+    image: Image,
+    hot_x: u32,
+    hot_y: u32,
+};
+
+// The directory: whether the bytes are an icon (false) or a pointer
+// (true), and how many pictures; `out` gets as many as fit.
+entries := proc(bytes: *[]u8, out: *mut []Entry) -> Result(ImageError, usize) {
+    if bytes.len < 6 {
+        return .truncated;
+    }
+    kind := le16(bytes, 2);
+    if le16(bytes, 0) != 0 or (kind != 1 and kind != 2) {
+        return .unknown_format;
+    }
+    count := usize.from(le16(bytes, 4));
+    if count == 0 {
+        return .{ .corrupt = "an icon file with no pictures"& };
+    }
+    if 6 + count * 16 > bytes.len {
+        return .truncated;
+    }
+    for i: in 0..std.math.min(count, out.len) {
+        e := 6 + i * 16;
+        w := u32.from(bytes[e]*);
+        h := u32.from(bytes[e + 1]*);
+        out[i]* = .{
+            .width = 256 if w == 0 else w,
+            .height = 256 if h == 0 else h,
+            .bits = le16(bytes, e + 6) if kind == 1 else 0,
+            .hot_x = le16(bytes, e + 4) if kind == 2 else 0,
+            .hot_y = le16(bytes, e + 6) if kind == 2 else 0,
+            .size = le32(bytes, e + 8),
+            .offset = le32(bytes, e + 12),
+        };
+    }
+    return count;
+};
+
+// The largest picture (the most colours among those as large).
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    icon := try decode_icon(a, bytes, 0);
+    return icon.image;
+};
+
+// The picture nearest `side` pixels across (the smallest at least that
+// large, else the largest); 0: the largest.
+decode_icon := proc(a: Allocator, bytes: *[]u8, side: u32) -> Result(ImageError, Icon) {
+    static list: [256]Entry = undefined;
+    count := std.math.min(try entries(bytes, list mut&), 256);
+    pick: usize = 0;
+    for i: in 1..count {
+        e := list[i];
+        b := list[pick];
+        better := false;
+        if side == 0 or (e.width < side and b.width < side) {
+            better = e.width > b.width or (e.width == b.width and e.bits > b.bits);
+        } else if e.width >= side and b.width < side {
+            better = true;
+        } else if e.width >= side {
+            better = e.width < b.width or (e.width == b.width and e.bits > b.bits);
+        }
+        if better { pick = i }
+    }
+    e := list[pick];
+    start := usize.from(e.offset);
+    if start > bytes.len or usize.from(e.size) > bytes.len - start {
+        return .truncated;
+    }
+    data := bytes[start..start + usize.from(e.size)];
+    image: Image = undefined;
+    if data.starts_with("\x89PNG\r\n\x1a\n"&) {
+        image = try png.decode(a, data);
+    } else {
+        image = try bmp.decode_dib(a, data, 0, 0, true);
+    }
+    return Icon{ .image = image, .hot_x = e.hot_x, .hot_y = e.hot_y };
+};
+
+// The pictures (each at most 256 pixels across) as an icon file, each
+// stored as a PNG, allocated with `a`.
+encode := proc(a: Allocator, images: *[]Image) -> Result(ImageError, *mut []u8) {
+    return write(a, images, 1, 0, 0);
+};
+
+// One picture as a pointer file (.cur) with its hot spot.
+encode_cursor := proc(a: Allocator, image: *Image, hot_x: u32, hot_y: u32) -> Result(ImageError, *mut []u8) {
+    return write(a, ([*]Image).from(image)[0..1], 2, hot_x, hot_y);
+};
+
+write := proc(a: Allocator, images: *[]Image, kind: u32, hot_x: u32, hot_y: u32) -> Result(ImageError, *mut []u8) {
+    if images.len == 0 or images.len > 255 {
+        return .{ .unsupported = "an icon file needs 1 to 255 pictures"& };
+    }
+    static files: [255]*mut []u8 = undefined;
+    made: usize = 0;
+    defer for f: in files&[0..made] { a.free(f*) };
+    total := 6 + images.len * 16;
+    for image: in images {
+        if image*.width == 0 or image*.height == 0 or image*.width > 256 or image*.height > 256 {
+            return .{ .unsupported = "icon pictures are 1 to 256 pixels across"& };
+        }
+        files[made] = try png.encode(a, image);
+        total += files[made].len;
+        made += 1;
+    }
+    out := a.alloc(u8, total).ok orelse return .out_of_memory;
+    put16 := proc(out: *mut []u8, at: usize, v: u32) {
+        out[at]* = u8.truncate(v);
+        out[at + 1]* = u8.truncate(v >> 8);
+    };
+    put16(out, 0, 0);
+    put16(out, 2, kind);
+    put16(out, 4, u32.truncate(images.len));
+    at := 6 + images.len * 16;
+    for image: in images, i: in 0.. {
+        e := 6 + i * 16;
+        out[e]* = u8.truncate(image*.width);            // (256 as 0)
+        out[e + 1]* = u8.truncate(image*.height);
+        out[e + 2]* = 0;
+        out[e + 3]* = 0;
+        put16(out, e + 4, hot_x if kind == 2 else 1);
+        put16(out, e + 6, hot_y if kind == 2 else 32);
+        size := files[i].len;
+        put16(out, e + 8, u32.truncate(size));
+        put16(out, e + 10, u32.truncate(size >> 16));
+        put16(out, e + 12, u32.truncate(at));
+        put16(out, e + 14, u32.truncate(at >> 16));
+        std.mem.copy(out[at..at + size], files[i]);
+        at += size;
+    }
+    return out;
+};
