@@ -1,0 +1,710 @@
+// The desktop shell's pieces on Linux, over the session bus (dbus.nox):
+// notifications (org.freedesktop.Notifications, which GNOME, KDE, XFCE,
+// dunst, mako... serve) and the tray icon (a StatusNotifierItem with its
+// menu as a com.canonical.dbusmenu: what KDE Plasma, XFCE, LXQt, Cinnamon,
+// waybar and GNOME's AppIndicator extension show). Both answer later, as
+// messages on the bus: the window reads them with its other events.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+dbus := import("dbus.nox");
+types := import("types.nox");
+
+export {
+    Notifier,
+    StatusIcon,
+    Events,
+    encode_notify,
+    encode_layout,
+    menu_label,
+    ITEM_PATH,
+    MENU_PATH,
+}
+
+extern getpid: proc() -> c.int;
+
+BUS := "org.freedesktop.DBus"&;
+BUS_PATH := "/org/freedesktop/DBus"&;
+PROPERTIES := "org.freedesktop.DBus.Properties"&;
+
+// Events the shell's messages give, for the window to pass on.
+Events := struct {
+    list: [32]types.Event = undefined,
+    count: usize = 0,
+};
+
+Events.add := proc(this: *mut Self, e: types.Event) {
+    if this*.count < this*.list.len {
+        this*.list[this*.count] = e;
+        this*.count += 1;
+    }
+};
+
+Events.take := proc(this: *mut Self) -> ?types.Event {
+    if this*.count == 0 { return null }
+    e := this*.list[0];
+    for i: in 1..this*.count { this*.list[i - 1] = this*.list[i] }
+    this*.count -= 1;
+    return e;
+};
+
+add_match := proc(bus: *mut dbus.Bus, rule: *[]u8) {
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text(rule);
+    if bus.call_wait(BUS, BUS_PATH, BUS, "AddMatch"&, "s"&, body.bytes.elems, 1000)? => m: {
+        copy := m;
+        copy mut&.free();
+    }
+};
+
+// ---------------------------------------------------------------- notifications
+
+NOTIFICATIONS := "org.freedesktop.Notifications"&;
+NOTIFICATIONS_PATH := "/org/freedesktop/Notifications"&;
+MAX_SHOWN := 32;
+
+Notifier := struct {
+    listening: bool = false,                // the signals asked for
+    shown: [MAX_SHOWN]u32 = undefined,      // ours, not answered yet
+    count: usize = 0,
+};
+
+// Whether any of ours may still answer (the window then watches the bus).
+Notifier.waiting := proc(this: *Self) -> bool {
+    return this*.count > 0;
+};
+
+// Shows `n`; its id, null when no notification server answers.
+Notifier.notify := proc(this: *mut Self, bus: *mut dbus.Bus, app: *[]u8, n: types.Notification) -> ?u32 {
+    if !this*.listening {
+        this*.listening = true;
+        add_match(bus, "type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'"&);
+        add_match(bus, "type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'"&);
+    }
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    encode_notify(body mut&, app, 0, n);
+    reply := bus.call_wait(NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS, "Notify"&, "susssasa{sv}i"&, body.bytes.elems, 2000)? orelse return null;
+    copy := reply;
+    defer copy mut&.free();
+    r := reply&.reader();
+    id := r mut&.u32();
+    if !r.ok or id == 0 { return null }
+    if this*.count == MAX_SHOWN {
+        for i: in 1..MAX_SHOWN { this*.shown[i - 1] = this*.shown[i] }
+        this*.count -= 1;
+    }
+    this*.shown[this*.count] = id;
+    this*.count += 1;
+    return id;
+};
+
+// Takes one of ours away.
+Notifier.withdraw := proc(this: *mut Self, bus: *mut dbus.Bus, id: u32) {
+    if !this.forget(id) { return }
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.u32(id);
+    _ = bus.call(NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS, "CloseNotification"&, "u"&, body.bytes.elems);
+};
+
+// Whether `id` was ours (it no longer is).
+Notifier.forget := proc(this: *mut Self, id: u32) -> bool {
+    for i: in 0..this*.count {
+        if this*.shown[i] == id {
+            for j: in i + 1..this*.count { this*.shown[j - 1] = this*.shown[j] }
+            this*.count -= 1;
+            return true;
+        }
+    }
+    return false;
+};
+
+// ActionInvoked (u id, s key) and NotificationClosed (u id, u reason):
+// true when `m` was one of these, about one of ours or not.
+Notifier.handle := proc(this: *mut Self, m: *dbus.Message, out: *mut Events) -> bool {
+    if m*.kind != dbus.SIGNAL or !m*.interface.eq(NOTIFICATIONS) { return false }
+    r := m.reader();
+    id := r mut&.u32();
+    if m*.member.eq("ActionInvoked"&) {
+        key := r mut&.text();
+        if !r.ok or !this.forget(id) { return true }
+        action: types.Noted = .clicked;
+        if key.len == 2 and key[0]* == 'b' and key[1]* >= '0' and key[1]* <= '9' {
+            action = .{ .button = usize.from(key[1]* - '0') };
+        }
+        out.add(.{ .notification = .{ .id = id, .action = action } });
+        return true;
+    }
+    if m*.member.eq("NotificationClosed"&) {
+        if r.ok and this.forget(id) {
+            out.add(.{ .notification = .{ .id = id, .action = .closed } });
+        }
+        return true;
+    }
+    return false;
+};
+
+// Notify's body: (s app_name, u replaces_id, s app_icon, s summary,
+// s body, as actions, a{sv} hints, i expire_timeout). The body click is
+// the "default" action; buttons are "b0", "b1", "b2".
+encode_notify := proc(w: *mut dbus.Writer, app: *[]u8, replaces: u32, n: types.Notification) {
+    w.text(app);
+    w.u32(replaces);
+    w.text(""&);
+    w.text(n.title);
+    w.text(n.text);
+    actions := dbus.begin_array(w, 4);
+    w.text("default"&);
+    w.text("Open"&);
+    keys := ["b0"&, "b1"&, "b2"&];
+    for label: in n.buttons, i: in 0.. {
+        if i == 3 { break }
+        w.text(keys[i]);
+        w.text(label*);
+    }
+    dbus.end_array(w, actions);
+    hints := dbus.begin_array(w, 8);
+    dbus.entry(w, "urgency"&, "y"&);
+    level: u8 = 1;
+    switch n.urgency {
+        .low do { level = 0 }
+        .normal do { }
+        .critical do { level = 2 }
+    }
+    w.byte(level);
+    dbus.entry(w, "desktop-entry"&, "s"&);
+    w.text(app);
+    if n.icon? => icon: {
+        count := usize.from(icon.width) * usize.from(icon.height);
+        if count > 0 and icon.pixels.len >= count {
+            // (iiibiiay): width, height, row stride, alpha, 8 bits, 4 channels, RGBA
+            dbus.entry(w, "image-data"&, "(iiibiiay)"&);
+            w.align(8);
+            w.i32(i32.from(icon.width));
+            w.i32(i32.from(icon.height));
+            w.i32(i32.from(icon.width) * 4);
+            w.boolean(true);
+            w.i32(8);
+            w.i32(4);
+            w.u32(u32.truncate(count * 4));
+            for p: in icon.pixels[0..count] {
+                w.byte(u8.truncate(p* >> 16));
+                w.byte(u8.truncate(p* >> 8));
+                w.byte(u8.truncate(p*));
+                w.byte(u8.truncate(p* >> 24));
+            }
+        }
+    }
+    dbus.end_array(w, hints);
+    timeout: i32 = -1;
+    if n.seconds? => s: { timeout = 0 if s <= 0.0 else i32.from(std.math.min(s, 3600.0) * 1000.0) }
+    w.i32(timeout);
+};
+
+// ---------------------------------------------------------------- the tray icon
+
+ITEM := "org.kde.StatusNotifierItem"&;
+ITEM_PATH := "/StatusNotifierItem"&;
+WATCHER := "org.kde.StatusNotifierWatcher"&;
+WATCHER_PATH := "/StatusNotifierWatcher"&;
+MENU := "com.canonical.dbusmenu"&;
+MENU_PATH := "/MenuBar"&;
+
+// A menu item as kept: its label is `labels[at..at + len]`.
+Item := struct {
+    at: usize,
+    len: usize,
+    id: u32,
+    parent: u32,
+    enabled: bool,
+    checked: ?bool,
+    separator: bool,
+};
+
+StatusIcon := struct {
+    shown: bool = false,
+    name: [96]u8 = undefined,               // the bus name it is served under
+    name_len: usize = 0,
+    registered: bool = false,               // a tray (the watcher) took it
+    listening: bool = false,
+    pixels: std.List(u8) = .{ },            // the icon: ARGB, big-endian, as SNI wants
+    width: u32 = 0,
+    height: u32 = 0,
+    tooltip: std.List(u8) = .{ },
+    title: std.List(u8) = .{ },
+    labels: std.List(u8) = .{ },
+    items: std.List(Item) = .{ },
+    revision: u32 = 1,
+};
+
+StatusIcon.drop := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    this*.pixels mut&.drop(a);
+    this*.tooltip mut&.drop(a);
+    this*.title mut&.drop(a);
+    this*.labels mut&.drop(a);
+    this*.items mut&.drop(a);
+    this* = .{ };
+};
+
+// Shows (or changes) the tray icon; false when no tray takes it (the
+// desktop has none, or no session bus).
+StatusIcon.set := proc(this: *mut Self, bus: *mut dbus.Bus, app: *[]u8, tray: types.Tray) -> bool {
+    a := std.heap.allocator;
+    this*.pixels mut&.clear();
+    count := usize.from(tray.icon.width) * usize.from(tray.icon.height);
+    if tray.icon.pixels.len >= count {
+        for p: in tray.icon.pixels[0..count] {
+            for shift: in [u32.from(24), 16, 8, 0] { _ = this*.pixels mut&.append(a, u8.truncate(p* >> shift)) }
+        }
+        this*.width = tray.icon.width;
+        this*.height = tray.icon.height;
+    }
+    this*.tooltip mut&.clear();
+    _ = this*.tooltip mut&.extend(a, tray.tooltip);
+    this*.title mut&.clear();
+    _ = this*.title mut&.extend(a, app);
+    this*.labels mut&.clear();
+    this*.items mut&.clear();
+    for item: in tray.menu {
+        at := this*.labels.elems.len;
+        _ = this*.labels mut&.extend(a, item*.label);
+        _ = this*.items mut&.append(a, .{ .at = at, .len = item*.label.len, .id = item*.id, .parent = item*.parent, .enabled = item*.enabled, .checked = item*.checked, .separator = item*.separator });
+    }
+    this*.revision += 1;
+    if this*.shown {
+        // already served: say what changed
+        _ = bus.emit(ITEM_PATH, ITEM, "NewIcon"&, ""&, ""&);
+        _ = bus.emit(ITEM_PATH, ITEM, "NewToolTip"&, ""&, ""&);
+        _ = bus.emit(ITEM_PATH, ITEM, "NewTitle"&, ""&, ""&);
+        body := dbus.Writer{ };
+        defer body mut&.drop();
+        body mut&.u32(this*.revision);
+        body mut&.i32(0);
+        _ = bus.emit(MENU_PATH, MENU, "LayoutUpdated"&, "ui"&, body.bytes.elems);
+        return this*.registered;
+    }
+    this*.shown = true;
+    if !this*.listening {
+        this*.listening = true;
+        // a tray that starts (or restarts) later takes it then
+        add_match(bus, "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'"&);
+    }
+    // its own name, as the specification asks: org.kde.StatusNotifierItem-PID-1
+    name := f"org.kde.StatusNotifierItem-{getpid()}-1".allocate(a).ok orelse return false;
+    defer a.free(name);
+    this*.name_len = std.math.min(name.len, this*.name.len);
+    std.mem.copy(this*.name mut&[0..this*.name_len], name[0..this*.name_len]);
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text(name);
+    body mut&.u32(4);                       // DBUS_NAME_FLAG_DO_NOT_QUEUE
+    if bus.call_wait(BUS, BUS_PATH, BUS, "RequestName"&, "su"&, body.bytes.elems, 1000)? => m: {
+        copy := m;
+        copy mut&.free();
+    }
+    this.register(bus);
+    return this*.registered;
+};
+
+// Asks the watcher (the tray) to show it.
+StatusIcon.register := proc(this: *mut Self, bus: *mut dbus.Bus) {
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text(this*.name&[0..this*.name_len]);
+    this*.registered = false;
+    if bus.call_wait(WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem"&, "s"&, body.bytes.elems, 1000)? => m: {
+        this*.registered = true;
+        copy := m;
+        copy mut&.free();
+    }
+};
+
+// Takes the icon away: its name goes, and the tray drops it.
+StatusIcon.remove := proc(this: *mut Self, bus: *mut dbus.Bus) {
+    if !this*.shown { return }
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text(this*.name&[0..this*.name_len]);
+    if bus.call_wait(BUS, BUS_PATH, BUS, "ReleaseName"&, "s"&, body.bytes.elems, 1000)? => m: {
+        copy := m;
+        copy mut&.free();
+    }
+    listening := this*.listening;
+    this.drop();
+    this*.listening = listening;
+};
+
+StatusIcon.label := proc(this: *Self, i: usize) -> *[]u8 {
+    item := this*.items.elems[i]*;
+    return this*.labels.elems[item.at..item.at + item.len];
+};
+
+// The menu's ids on the bus: an item's index + 1 (0 is the menu itself).
+StatusIcon.has_children := proc(this: *Self, i: usize) -> bool {
+    id := this*.items.elems[i]*.id;
+    if id == 0 { return false }
+    for item: in this*.items.elems {
+        if item*.parent == id { return true }
+    }
+    return false;
+};
+
+// Messages for the icon or its menu (calls from the tray), and the tray
+// coming back: true when `m` was one.
+StatusIcon.handle := proc(this: *mut Self, bus: *mut dbus.Bus, m: *dbus.Message, out: *mut Events) -> bool {
+    if m*.kind == dbus.SIGNAL and m*.member.eq("NameOwnerChanged"&) {
+        r := m.reader();
+        name := r mut&.text();
+        _ = r mut&.text();
+        now := r mut&.text();
+        if name.eq(WATCHER) and now.len > 0 and this*.shown { this.register(bus) }
+        return name.eq(WATCHER);
+    }
+    if m*.kind != dbus.CALL { return false }
+    if m*.path.eq(ITEM_PATH) {
+        this.item_call(bus, m, out);
+        return true;
+    }
+    if m*.path.eq(MENU_PATH) {
+        this.menu_call(bus, m, out);
+        return true;
+    }
+    return false;
+};
+
+unknown := proc(bus: *mut dbus.Bus, m: *dbus.Message) {
+    _ = bus.reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod"&, "no such method here"&);
+};
+
+ITEM_XML := "<node><interface name=\"org.kde.StatusNotifierItem\"><property name=\"Category\" type=\"s\" access=\"read\"/><property name=\"Id\" type=\"s\" access=\"read\"/><property name=\"Title\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"WindowId\" type=\"i\" access=\"read\"/><property name=\"IconName\" type=\"s\" access=\"read\"/><property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/><property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/><property name=\"Menu\" type=\"o\" access=\"read\"/><method name=\"Activate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"ContextMenu\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"Scroll\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><signal name=\"NewIcon\"/><signal name=\"NewToolTip\"/><signal name=\"NewTitle\"/><signal name=\"NewStatus\"><arg type=\"s\"/></signal></interface></node>"&;
+
+MENU_XML := "<node><interface name=\"com.canonical.dbusmenu\"><property name=\"Version\" type=\"u\" access=\"read\"/><property name=\"TextDirection\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"as\" access=\"read\"/><method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method><method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method><method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method><signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal><signal name=\"ItemsPropertiesUpdated\"><arg type=\"a(ia{sv})\"/><arg type=\"a(ias)\"/></signal></interface></node>"&;
+
+ITEM_PROPERTIES: [10]*[]u8 = ["Category"&, "Id"&, "Title"&, "Status"&, "WindowId"&, "IconName"&, "IconPixmap"&, "ToolTip"&, "ItemIsMenu"&, "Menu"&];
+MENU_PROPERTIES: [4]*[]u8 = ["Version"&, "TextDirection"&, "Status"&, "IconThemePath"&];
+
+// Writes one of the item's properties as a variant: false if no such.
+StatusIcon.item_property := proc(this: *Self, w: *mut dbus.Writer, name: *[]u8) -> bool {
+    if name.eq("Category"&) {
+        w.signature("s"&);
+        w.text("ApplicationStatus"&);
+    } else if name.eq("Id"&) or name.eq("Title"&) {
+        w.signature("s"&);
+        w.text(this*.title.elems);
+    } else if name.eq("Status"&) {
+        w.signature("s"&);
+        w.text("Active"&);
+    } else if name.eq("WindowId"&) {
+        w.signature("i"&);
+        w.i32(0);
+    } else if name.eq("IconName"&) {
+        w.signature("s"&);
+        w.text(""&);
+    } else if name.eq("IconPixmap"&) {
+        w.signature("a(iiay)"&);
+        this.pixmaps(w);
+    } else if name.eq("ToolTip"&) {
+        w.signature("(sa(iiay)ss)"&);
+        w.align(8);
+        w.text(""&);
+        this.pixmaps(w);
+        w.text(this*.tooltip.elems);
+        w.text(""&);
+    } else if name.eq("ItemIsMenu"&) {
+        w.signature("b"&);
+        w.boolean(false);
+    } else if name.eq("Menu"&) {
+        w.signature("o"&);
+        w.text(MENU_PATH);
+    } else {
+        return false;
+    }
+    return true;
+};
+
+// a(iiay): the icon, at its one size.
+StatusIcon.pixmaps := proc(this: *Self, w: *mut dbus.Writer) {
+    list := dbus.begin_array(w, 8);
+    if this*.pixels.elems.len > 0 {
+        w.align(8);
+        w.i32(i32.from(this*.width));
+        w.i32(i32.from(this*.height));
+        w.byte_array(this*.pixels.elems);
+    }
+    dbus.end_array(w, list);
+};
+
+menu_property := proc(w: *mut dbus.Writer, name: *[]u8) -> bool {
+    if name.eq("Version"&) {
+        w.signature("u"&);
+        w.u32(3);
+    } else if name.eq("TextDirection"&) {
+        w.signature("s"&);
+        w.text("ltr"&);
+    } else if name.eq("Status"&) {
+        w.signature("s"&);
+        w.text("normal"&);
+    } else if name.eq("IconThemePath"&) {
+        w.signature("as"&);
+        list := dbus.begin_array(w, 4);
+        dbus.end_array(w, list);
+    } else {
+        return false;
+    }
+    return true;
+};
+
+// Properties.Get / GetAll / Set for `names` (one interface's): the
+// icon's (`icon`) or the menu's (null).
+properties_call := proc(bus: *mut dbus.Bus, m: *dbus.Message, interface: *[]u8, names: *[]*[]u8, icon: ?*StatusIcon) {
+    write := proc(icon: ?*StatusIcon, w: *mut dbus.Writer, name: *[]u8) -> bool {
+        if icon? => i: { return i.item_property(w, name) }
+        return menu_property(w, name);
+    };
+    r := m.reader();
+    asked := r mut&.text();
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    if m*.member.eq("Get"&) {
+        name := r mut&.text();
+        if !asked.eq(interface) or !write(icon, body mut&, name) {
+            _ = bus.reply_error(m, "org.freedesktop.DBus.Error.UnknownProperty"&, "no such property"&);
+            return;
+        }
+        _ = bus.reply(m, "v"&, body.bytes.elems);
+        return;
+    }
+    if m*.member.eq("GetAll"&) {
+        dict := dbus.begin_array(body mut&, 8);
+        if asked.eq(interface) {
+            for name: in names {
+                body mut&.align(8);
+                body mut&.text(name*);
+                _ = write(icon, body mut&, name*);
+            }
+        }
+        dbus.end_array(body mut&, dict);
+        _ = bus.reply(m, "a{sv}"&, body.bytes.elems);
+        return;
+    }
+    _ = bus.reply_error(m, "org.freedesktop.DBus.Error.PropertyReadOnly"&, "read only"&);
+};
+
+StatusIcon.item_call := proc(this: *mut Self, bus: *mut dbus.Bus, m: *dbus.Message, out: *mut Events) {
+    member := m*.member;
+    if m*.interface.eq(PROPERTIES) {
+        properties_call(bus, m, ITEM, ITEM_PROPERTIES&[0..], this);
+        return;
+    }
+    if member.eq("Introspect"&) {
+        body := dbus.Writer{ };
+        defer body mut&.drop();
+        body mut&.text(ITEM_XML);
+        _ = bus.reply(m, "s"&, body.bytes.elems);
+        return;
+    }
+    if member.eq("Ping"&) or member.eq("Scroll"&) or member.eq("ContextMenu"&) or member.eq("ProvideXdgActivationToken"&) {
+        _ = bus.reply(m, ""&, ""&);
+        return;
+    }
+    if member.eq("Activate"&) or member.eq("SecondaryActivate"&) {
+        _ = bus.reply(m, ""&, ""&);
+        out.add(.tray_clicked);
+        return;
+    }
+    unknown(bus, m);
+};
+
+// A menu item's label as dbusmenu wants it: '_' marks an access key, so
+// a real one is doubled.
+menu_label := proc(w: *mut dbus.Writer, label: *[]u8) {
+    n: usize = 0;
+    for b: in label { n += 2 if b* == '_' else 1 }
+    w.u32(u32.truncate(n));
+    for b: in label {
+        w.byte(b*);
+        if b* == '_' { w.byte('_') }
+    }
+    w.byte(0);
+};
+
+// The a{sv} of the item at index `i` (-1: the menu itself).
+StatusIcon.item_properties := proc(this: *Self, w: *mut dbus.Writer, i: isize) {
+    dict := dbus.begin_array(w, 8);
+    if i < 0 {
+        dbus.entry(w, "children-display"&, "s"&);
+        w.text("submenu"&);
+    } else {
+        k := usize.from(i);
+        item := this*.items.elems[k]*;
+        if item.separator {
+            dbus.entry(w, "type"&, "s"&);
+            w.text("separator"&);
+        } else {
+            dbus.entry(w, "label"&, "s"&);
+            menu_label(w, this.label(k));
+        }
+        if !item.enabled {
+            dbus.entry(w, "enabled"&, "b"&);
+            w.boolean(false);
+        }
+        if item.checked? => on: {
+            dbus.entry(w, "toggle-type"&, "s"&);
+            w.text("checkmark"&);
+            dbus.entry(w, "toggle-state"&, "i"&);
+            w.i32(1 if on else 0);
+        }
+        if this.has_children(k) {
+            dbus.entry(w, "children-display"&, "s"&);
+            w.text("submenu"&);
+        }
+    }
+    dbus.end_array(w, dict);
+};
+
+// (ia{sv}av): the item at index `i` (-1: the menu) and its children,
+// `depth` levels down (-1: all).
+StatusIcon.node := proc(this: *Self, w: *mut dbus.Writer, i: isize, depth: i32) {
+    w.align(8);
+    w.i32(i32.truncate(i + 1));
+    this.item_properties(w, i);
+    children := dbus.begin_array(w, 1);
+    if depth != 0 {
+        parent: u32 = 0;
+        if i >= 0 { parent = this*.items.elems[usize.from(i)]*.id }
+        if i < 0 or parent != 0 {
+            for item: in this*.items.elems, k: in 0.. {
+                if item*.parent == parent {
+                    w.signature("(ia{sv}av)"&);
+                    this.node(w, isize.from(k), depth - 1 if depth > 0 else -1);
+                }
+            }
+        }
+    }
+    dbus.end_array(w, children);
+};
+
+// GetLayout's answer: (u revision, (ia{sv}av) layout).
+encode_layout := proc(icon: *StatusIcon, w: *mut dbus.Writer, parent: i32, depth: i32) {
+    w.u32(icon*.revision);
+    i := isize.from(parent) - 1;
+    if i >= isize.from(icon*.items.elems.len) { i = -1 }
+    icon.node(w, i, depth);
+};
+
+StatusIcon.menu_call := proc(this: *mut Self, bus: *mut dbus.Bus, m: *dbus.Message, out: *mut Events) {
+    member := m*.member;
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    if m*.interface.eq(PROPERTIES) {
+        properties_call(bus, m, MENU, MENU_PROPERTIES&[0..], null);
+        return;
+    }
+    if member.eq("Introspect"&) {
+        body mut&.text(MENU_XML);
+        _ = bus.reply(m, "s"&, body.bytes.elems);
+        return;
+    }
+    r := m.reader();
+    if member.eq("GetLayout"&) {
+        parent := r mut&.i32();
+        depth := r mut&.i32();
+        encode_layout(this, body mut&, parent, depth);
+        _ = bus.reply(m, "u(ia{sv}av)"&, body.bytes.elems);
+        return;
+    }
+    if member.eq("GetGroupProperties"&) {
+        count := usize.from(r mut&.u32()) / 4;
+        list := dbus.begin_array(body mut&, 8);
+        for _ in 0..count {
+            id := r mut&.i32();
+            if !r.ok { break }
+            if id >= 0 and usize.from(id) <= this*.items.elems.len {
+                body mut&.align(8);
+                body mut&.i32(id);
+                this.item_properties(body mut&, isize.from(id) - 1);
+            }
+        }
+        dbus.end_array(body mut&, list);
+        _ = bus.reply(m, "a(ia{sv})"&, body.bytes.elems);
+        return;
+    }
+    if member.eq("GetProperty"&) {
+        id := r mut&.i32();
+        name := r mut&.text();
+        one := dbus.Writer{ };
+        defer one mut&.drop();
+        if id >= 0 and usize.from(id) <= this*.items.elems.len {
+            this.item_properties(one mut&, isize.from(id) - 1);
+        }
+        // (the one asked for, out of all of them)
+        all := dbus.Reader{ .bytes = one.bytes.elems };
+        end := usize.from(all mut&.u32()) + 8;
+        while all.ok and all.at < end {
+            all mut&.align(8);
+            key := all mut&.text();
+            kind := all mut&.signature();
+            start := all.at;
+            all mut&.skip(kind);
+            if key.eq(name) {
+                body mut&.signature(kind);
+                body mut&.align(dbus.alignment(kind[0]*));
+                _ = body.bytes mut&.extend(std.heap.allocator, one.bytes.elems[start..all.at]);
+                _ = bus.reply(m, "v"&, body.bytes.elems);
+                return;
+            }
+        }
+        _ = bus.reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs"&, "no such property"&);
+        return;
+    }
+    if member.eq("Event"&) {
+        id := r mut&.i32();
+        what := r mut&.text();
+        _ = bus.reply(m, ""&, ""&);
+        this.menu_event(id, what, out);
+        return;
+    }
+    if member.eq("EventGroup"&) {
+        size := usize.from(r mut&.u32());
+        r mut&.align(8);
+        end := r.at + size;
+        while r.ok and r.at < end {
+            r mut&.align(8);
+            id := r mut&.i32();
+            what := r mut&.text();
+            kind := r mut&.signature();
+            r mut&.skip(kind);
+            _ = r mut&.u32();
+            if r.ok { this.menu_event(id, what, out) }
+        }
+        errors := dbus.begin_array(body mut&, 4);
+        dbus.end_array(body mut&, errors);
+        _ = bus.reply(m, "ai"&, body.bytes.elems);
+        return;
+    }
+    if member.eq("AboutToShow"&) {
+        body mut&.boolean(false);
+        _ = bus.reply(m, "b"&, body.bytes.elems);
+        return;
+    }
+    if member.eq("AboutToShowGroup"&) {
+        for _ in 0..2 {
+            list := dbus.begin_array(body mut&, 4);
+            dbus.end_array(body mut&, list);
+        }
+        _ = bus.reply(m, "aiai"&, body.bytes.elems);
+        return;
+    }
+    unknown(bus, m);
+};
+
+StatusIcon.menu_event := proc(this: *mut Self, id: i32, what: *[]u8, out: *mut Events) {
+    if !what.eq("clicked"&) or id <= 0 or usize.from(id) > this*.items.elems.len { return }
+    k := usize.from(id) - 1;
+    item := this*.items.elems[k]*;
+    if item.separator or !item.enabled or this.has_children(k) { return }
+    out.add(.{ .tray_menu = item.id });
+};

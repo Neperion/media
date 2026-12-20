@@ -11,7 +11,7 @@ const out = process.argv[3] ?? "/tmp";
 const dpr = Number(process.argv[4] ?? "1");
 const padId = process.argv[5] ?? "Xbox Wireless Controller (STANDARD GAMEPAD)";
 const browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--autoplay-policy=no-user-gesture-required", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
-const context = await browser.newContext({ viewport: { width: 1180, height: 760 }, deviceScaleFactor: dpr, permissions: ["clipboard-read", "clipboard-write", "microphone"] });
+const context = await browser.newContext({ viewport: { width: 1180, height: 760 }, deviceScaleFactor: dpr, permissions: ["clipboard-read", "clipboard-write", "microphone", "notifications"] });
 await context.addInitScript((padId) => {
     window.fakePads = [];
     window.rumbles = [];
@@ -28,6 +28,21 @@ await context.addInitScript((padId) => {
         window.fakePads = [{ id: "Thrustmaster T300RS Racing wheel (Vendor: 044f Product: b66e)", index: 0, connected: true, mapping: "", axes: state.axes, buttons }];
     };
     navigator.getGamepads = () => window.fakePads;
+    // what the testers show as notifications and put on the clipboard
+    window.shownNotes = [];
+    if (window.Notification) {
+        const Real = window.Notification;
+        window.Notification = class extends Real {
+            constructor(title, options) { super(title, options); window.shownNotes.push([title, options?.body ?? "", Boolean(options?.icon)]); }
+            static get permission() { return "granted"; }
+            static requestPermission() { return Promise.resolve("granted"); }
+        };
+    }
+    window.clipWrites = [];
+    if (navigator.clipboard?.write) {
+        const write = navigator.clipboard.write.bind(navigator.clipboard);
+        navigator.clipboard.write = (items) => { window.clipWrites.push(items.flatMap((i) => i.types)); return write(items); };
+    }
 }, padId);
 let failed = 0;
 for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", "joystick"]) {
@@ -137,6 +152,18 @@ for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", 
         const cursor = await page.$eval("canvas", (c) => c.style.cursor);
         if (!cursor.startsWith("url(")) logs.push("FAIL the pointer picture: " + cursor.slice(0, 40));
         await page.mouse.click(465, 452);
+        // a notification, with its icon
+        await page.mouse.click(166, 491);
+        await page.waitForTimeout(300);
+        const notes = await page.evaluate(() => window.shownNotes);
+        if (notes.length !== 1 || notes[0][0] !== "Window tester" || !notes[0][2]) logs.push("FAIL the notification: " + JSON.stringify(notes));
+        // a picture, HTML and text on the clipboard; then what is there
+        await page.mouse.click(828, 622);
+        await page.waitForTimeout(300);
+        const writes = await page.evaluate(() => window.clipWrites);
+        const types = (writes[0] ?? []).join(",");
+        if (!types.includes("image/png") || !types.includes("text/html") || !types.includes("text/plain")) logs.push("FAIL the clipboard's kinds: " + types);
+        await page.mouse.click(960, 622);
         await page.mouse.move(600, 600);
         await page.waitForTimeout(300);
     }

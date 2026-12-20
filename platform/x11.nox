@@ -200,6 +200,7 @@ Iovec := struct.ordered { base: ?[*]u8, len: usize };
 ProtocolRequest := struct.ordered { count: usize, ext: *mut Extension, opcode: u8, isvoid: u8 };
 static render_extension: Extension = .{ .name = "RENDER", .global_id = 0 };
 static randr_extension: Extension = .{ .name = "RANDR", .global_id = 0 };
+static xfixes_extension: Extension = .{ .name = "XFIXES", .global_id = 0 };
 static screensaver_extension: Extension = .{ .name = "MIT-SCREEN-SAVER", .global_id = 0 };
 
 KEY_PRESS: u8 = 2;
@@ -230,6 +231,7 @@ CW_COLORMAP: u32 = 8192;
 CW_CURSOR: u32 = 16384;
 ATOM_ATOM: u32 = 4;
 ATOM_STRING: u32 = 31;
+ATOM_PRIMARY: u32 = 1;
 ATOM_RESOURCE_MANAGER: u32 = 23;
 PROPERTY_CHANGE_MASK: u32 = 4194304;
 ATOM_WM_NAME: u32 = 39;
@@ -308,7 +310,12 @@ Window := struct {
     keysyms: ?*mut KeyboardMapping = null,
     min_keycode: u8,
     max_keycode: u8,
-    copied: ?*mut str = null,       // the clipboard's text while it is ours
+    clip: types.ClipStore = .{ },   // what is on the clipboard while it is ours
+    clip_atoms: [16]u32 = [0].repeat(16), // its kinds' atoms
+    clip_ours: bool = false,
+    chosen_text: types.ClipStore = .{ }, // the primary selection, while ours
+    chosen_ours: bool = false,
+    xfixes_event: u8 = 0,           // XFIXES's first event code (0: none)
     stash: [64]?*mut GenericEvent = [null].repeat(64),     // events that came while waiting for a paste
     stash_first: usize = 0,
     stash_count: usize = 0,
@@ -503,6 +510,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
         this&.fullscreen(true);
     }
     this mut&.watch_screens();
+    this mut&.watch_clipboard();
     _ = xcb_flush(conn);
     return this;
 };
@@ -522,6 +530,19 @@ Window.watch_screens := proc(this: *mut Self) {
         }
     }
     this.read_screens();
+};
+
+// XFIXES tells when the clipboard's owner changes: `.clipboard_changed`.
+Window.watch_clipboard := proc(this: *mut Self) {
+    conn := this*.conn;
+    e := xcb_get_extension_data(conn, xfixes_extension mut&)? orelse return;
+    if e*.present == 0 { return }
+    version: [3]u32 = [0, 5, 0];                  // QueryVersion (asked first, as XFIXES wants)
+    if xcb_wait_for_reply(conn, request(conn, xfixes_extension mut&, 0, version mut&[0..], false), null)? => v: { free(v) }
+    // SelectSelectionInput: the window, CLIPBOARD, SetSelectionOwner
+    select: [4]u32 = [0, this*.id, this*.atoms.clipboard, 1];
+    _ = request(conn, xfixes_extension mut&, 2, select mut&[0..], true);
+    this*.xfixes_event = e*.first_event;
 };
 
 Window.read_screens := proc(this: *mut Self) {
@@ -570,9 +591,8 @@ Window.close := proc(this: *mut Self) {
     if this*.keysyms? => k: {
         free(([*mut]u8).from(k));
     }
-    if this*.copied? => text: {
-        std.heap.allocator.free(text);
-    }
+    this*.clip mut&.clear();
+    this*.chosen_text mut&.clear();
     while this*.stash_count > 0 {
         free(([*mut]u8).from(this.unstash()));
     }
@@ -845,6 +865,23 @@ Window.wm_state := proc(this: *Self, add: bool, first: u32, second: u32) {
 // session bus; taskbars that read Unity's LauncherEntry show it).
 Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
     this*.portal mut&.set_progress(this*.app&.text(), progress);
+};
+
+// Shows a notification (through the desktop's notification server): its
+// id, which `.notification` events name; null when there is none.
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    return this*.portal mut&.notify(this*.app&.text(), n);
+};
+
+// Takes a notification away before it is answered.
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    this*.portal mut&.withdraw(id);
+};
+
+// Shows the program's tray icon (a StatusNotifierItem), changes it, or
+// with null takes it away: false when the desktop has no tray that takes it.
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    return this*.portal mut&.set_tray(this*.app&.text(), tray);
 };
 
 // Where `set_drag_areas` says a press moves or resizes the window.
@@ -1799,6 +1836,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
     _ = this*.sound_watch mut&.start();
     if this*.sound_watch mut&.changed() { this.later(.sound_devices) }
     if this*.portal mut&.answer(this*.file_list mut&)? => got: { this.later(.{ .chosen = got }) }
+    while this*.portal mut&.take()? => e: { this.later(e) }
     while n < events.len {
         if this*.releasing {
             // the keys held when the focus went: up, before anything else
@@ -1851,6 +1889,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
     this.pump_ime();
     if this*.sound_watch mut&.changed() { this.later(.sound_devices) }
     if this*.portal mut&.answer(this*.file_list mut&)? => got: { this.later(.{ .chosen = got }) }
+    while this*.portal mut&.take()? => e: { this.later(e) }
     if this*.portal mut&.appearance_changed()? => look: { this.later(.{ .appearance = look }) }
     if this*.screens_dirty {
         this*.screens_dirty = false;
@@ -2080,6 +2119,9 @@ Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
         }
         return Event{ .focus = on };
     }
+    if this*.xfixes_event != 0 and kind == this*.xfixes_event {
+        return .clipboard_changed;          // (XFixesSelectionNotify: a new owner)
+    }
     if this*.randr_event != 0 and (kind == this*.randr_event or kind == this*.randr_event + 1) {
         this*.screens_dirty = true;         // (said once, at the gather's end)
         return null;
@@ -2154,27 +2196,41 @@ Window.translate := proc(this: *mut Self, raw: *mut GenericEvent) -> ?Event {
     if kind == SELECTION_CLEAR {
         e := (*SelectionClear).from(raw)*;
         if e.selection == this*.atoms.clipboard {
-            if this*.copied? => text: {
-                std.heap.allocator.free(text);
-            }
-            this*.copied = null;
+            this*.clip mut&.clear();
+            this*.clip_ours = false;
+        }
+        if e.selection == ATOM_PRIMARY {
+            this*.chosen_text mut&.clear();
+            this*.chosen_ours = false;
         }
         return null;
     }
     return null;
 };
 
-// ---- the clipboard (X's CLIPBOARD selection, as text)
+// ---- the clipboard (X's CLIPBOARD selection) and the primary selection
+// (PRIMARY: the text last selected, pasted with the middle button)
 
 // Puts `text` on the clipboard: the window keeps a copy and gives it to
 // the programs that paste, while the clipboard is its.
 Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
-    a := std.heap.allocator;
-    copy := a.dupe_str(text).ok orelse return .out_of_memory;
-    if this*.copied? => old: {
-        a.free(old);
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    return this.set_clipboard_items(items&[0..]);
+};
+
+// Puts the same thing in several forms on the clipboard (each a MIME
+// type and its bytes: "image/png", "text/html", plain text as
+// TEXT_KIND...): the pasting program takes the one it likes.
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
+    if !this*.clip mut&.set(items) {
+        this*.clip mut&.clear();
+        return .out_of_memory;
     }
-    this*.copied = copy;
+    for i: in 0..this*.clip.count {
+        kind := this*.clip&.kind(i);
+        this*.clip_atoms[i] = this*.atoms.utf8_string if types.is_text_kind(kind) else intern(this*.conn, kind);
+    }
+    this*.clip_ours = true;
     _ = xcb_set_selection_owner(this*.conn, this*.id, this*.atoms.clipboard, 0);
     _ = xcb_flush(this*.conn);
     return .ok;
@@ -2185,10 +2241,88 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
 // program's comes through the X server: this waits for it, a second at
 // most.
 Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
-    if this*.copied? => text: {
-        return a.dupe_str(text).ok orelse return .out_of_memory;
+    return this.selection_text(a, this*.atoms.clipboard);
+};
+
+// The kinds (MIME types) the clipboard holds now, into `out`: their count.
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    out.clear();
+    if this*.clip_ours {
+        for i: in 0..this*.clip.count { out.add(this*.clip&.kind(i)) }
+        return out*.count;
     }
-    bytes := try this.receive(a, this*.atoms.clipboard, this*.atoms.utf8_string, 0);
+    a := std.heap.allocator;
+    switch this.receive(a, this*.atoms.clipboard, this*.atoms.targets, 0) {
+        .ok => got: do {
+            if got? => bytes: {
+                defer a.free(bytes);
+                for i: in 0..bytes.len / 4 {
+                    atom := u32.from(bytes[i * 4]*) | u32.from(bytes[i * 4 + 1]*) << 8 | u32.from(bytes[i * 4 + 2]*) << 16 | u32.from(bytes[i * 4 + 3]*) << 24;
+                    if atom == this*.atoms.utf8_string {
+                        out.add(types.TEXT_KIND);
+                        continue;
+                    }
+                    cookie := xcb_get_atom_name(this*.conn, atom);
+                    reply := xcb_get_atom_name_reply(this*.conn, cookie, null)? orelse continue;
+                    name := xcb_get_atom_name_name(reply)[0..usize.from(reply*.name_len)];
+                    // MIME types only (not X's TARGETS, TIMESTAMP, MULTIPLE...)
+                    slash := false;
+                    for b: in name { slash = slash or b* == '/' }
+                    if slash {
+                        out.add(types.TEXT_KIND if types.is_text_kind(name) else name);
+                    }
+                    free(([*mut]u8).from(reply));
+                }
+            }
+        }
+        .err do { }
+    }
+    return out*.count;
+};
+
+// The clipboard's bytes as `kind` (a MIME type `clipboard_kinds` lists),
+// allocated with `a`; null when it doesn't hold that kind.
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    if this*.clip_ours {
+        found := this*.clip&.find(kind)? orelse return null;
+        copy := a.alloc(u8, found.len).ok orelse return .out_of_memory;
+        std.mem.copy(copy, found);
+        return copy;
+    }
+    target := this*.atoms.utf8_string if types.is_text_kind(kind) else intern(this*.conn, kind);
+    if target == 0 { return null }
+    return this.receive(a, this*.atoms.clipboard, target, 0);
+};
+
+// Puts `text` in the primary selection (what a middle click pastes in
+// other programs; where it is kept apart from the clipboard).
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    if !this*.chosen_text mut&.set(items&[0..]) {
+        this*.chosen_text mut&.clear();
+        return .out_of_memory;
+    }
+    this*.chosen_ours = true;
+    _ = xcb_set_selection_owner(this*.conn, this*.id, ATOM_PRIMARY, 0);
+    _ = xcb_flush(this*.conn);
+    return .ok;
+};
+
+// The primary selection's text (allocated with `a`), null if none.
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    return this.selection_text(a, ATOM_PRIMARY);
+};
+
+Window.selection_text := proc(this: *mut Self, a: std.mem.Allocator, selection: u32) -> Result(MediaError, ?*mut str) {
+    store := this*.chosen_text& if selection == ATOM_PRIMARY else this*.clip&;
+    ours := this*.chosen_ours if selection == ATOM_PRIMARY else this*.clip_ours;
+    if ours {
+        text := store.find(types.TEXT_KIND)? orelse return null;
+        copy := a.alloc(u8, text.len).ok orelse return .out_of_memory;
+        std.mem.copy(copy, text);
+        return types.clipboard_text(a, copy)? orelse return .out_of_memory;
+    }
+    bytes := try this.receive(a, selection, this*.atoms.utf8_string, 0);
     if bytes? => b: {
         return types.clipboard_text(a, b)? orelse return .out_of_memory;
     }
@@ -2210,7 +2344,7 @@ Window.receive := proc(this: *mut Self, a: std.mem.Allocator, selection: u32, ta
     first := this.take_property()? orelse return null;
     defer free(([*mut]u8).from(first));
     if first*.kind != this*.atoms.incr {
-        value := xcb_get_property_value(first)[0..usize.from(first*.value_len)];
+        value := xcb_get_property_value(first)[0..usize.from(first*.value_len) * usize.from(std.math.max(first*.format, 8) / 8)];
         copy := a.alloc(u8, value.len).ok orelse return .out_of_memory;
         std.mem.copy(copy, value);
         return copy;
@@ -2220,7 +2354,7 @@ Window.receive := proc(this: *mut Self, a: std.mem.Allocator, selection: u32, ta
     while true {
         _ = this.await_event(PROPERTY_NOTIFY, 1000)? orelse break;
         piece := this.take_property()? orelse break;
-        value := xcb_get_property_value(piece)[0..usize.from(piece*.value_len)];
+        value := xcb_get_property_value(piece)[0..usize.from(piece*.value_len) * usize.from(std.math.max(piece*.format, 8) / 8)];
         done := value.len == 0;
         added := out mut&.extend(a, value);
         free(([*mut]u8).from(piece));
@@ -2407,18 +2541,52 @@ Window.unstash := proc(this: *mut Self) -> *mut GenericEvent {
     return e;
 };
 
-// Another program pastes: our text into its property, as it asks.
+// Another program pastes: what it asks for into its property.
 Window.answer := proc(this: *mut Self, e: SelectionRequest) {
     property := e.property if e.property != 0 else e.target;
     done := false;
-    if this*.copied? => text: and e.selection == this*.atoms.clipboard {
-        if e.target == this*.atoms.targets {
-            list := [this*.atoms.targets, this*.atoms.utf8_string, ATOM_STRING];
-            _ = xcb_change_property(this*.conn, 0, e.requestor, property, ATOM_ATOM, 32, 3, ([*]u8).from(list[&]));
+    primary := e.selection == ATOM_PRIMARY;
+    ours := this*.chosen_ours if primary else this*.clip_ours and e.selection == this*.atoms.clipboard;
+    store := this*.chosen_text& if primary else this*.clip&;
+    limit := usize.from(xcb_get_maximum_request_length(this*.conn)) * 4 - 64;
+    if ours {
+        k := this*.atoms;
+        if e.target == k.targets {
+            list: [24]u32 = undefined;
+            n: usize = 0;
+            list[n] = k.targets;
+            n += 1;
+            if store.has_text() {
+                for t: in [k.utf8_string, ATOM_STRING, k.text_plain, k.text_utf8] {
+                    list[n] = t;
+                    n += 1;
+                }
+            }
+            if !primary {
+                for i: in 0..this*.clip.count {
+                    if !types.is_text_kind(this*.clip&.kind(i)) and n < list.len {
+                        list[n] = this*.clip_atoms[i];
+                        n += 1;
+                    }
+                }
+            }
+            _ = xcb_change_property(this*.conn, 0, e.requestor, property, ATOM_ATOM, 32, u32.truncate(n), ([*]u8).from(list[&]));
             done = true;
-        } else if (e.target == this*.atoms.utf8_string or e.target == ATOM_STRING) and text.len < usize.from(xcb_get_maximum_request_length(this*.conn)) * 4 - 64 {
-            _ = xcb_change_property(this*.conn, 0, e.requestor, property, e.target, 8, u32.truncate(text.len), text.ptr);
-            done = true;
+        } else {
+            found: ?*[]u8 = null;
+            if e.target == k.utf8_string or e.target == ATOM_STRING or e.target == k.text_plain or e.target == k.text_utf8 {
+                found = store.find(types.TEXT_KIND);
+            } else if !primary {
+                for i: in 0..this*.clip.count {
+                    if this*.clip_atoms[i] == e.target { found = this*.clip&.bytes(i) }
+                }
+            }
+            if found? => bytes: {
+                if bytes.len < limit {
+                    _ = xcb_change_property(this*.conn, 0, e.requestor, property, e.target, 8, u32.truncate(bytes.len), bytes.ptr);
+                    done = true;
+                }
+            }
         }
     }
     notify := SelectionNotify{ .response_type = SELECTION_NOTIFY, .pad0 = 0, .sequence = 0, .time = e.time, .requestor = e.requestor, .selection = e.selection, .target = e.target, .property = property if done else 0, .pad1 = [0].repeat(8) };

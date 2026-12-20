@@ -8,6 +8,7 @@ std := import("std.nox");
 using std.prelude;
 dbus := import("dbus.nox");
 types := import("types.nox");
+shell := import("shell.nox");
 
 export {
     Portal,
@@ -37,6 +38,10 @@ Portal := struct {
     watching: bool = false,
     appearance: types.Appearance = .{ },
     appearance_news: bool = false,      // changed since the program last heard
+    // notifications and the tray icon (shell.nox), and what they said
+    notes: shell.Notifier = .{ },
+    tray: shell.StatusIcon = .{ },
+    news: shell.Events = .{ },
 };
 
 // The session bus: DBUS_SESSION_BUS_ADDRESS, else the user's bus socket.
@@ -65,15 +70,49 @@ Portal.connect := proc(this: *mut Self) -> bool {
 };
 
 Portal.close := proc(this: *mut Self) {
+    this*.tray mut&.drop();
     this*.bus mut&.close();
     this*.request mut&.drop(std.heap.allocator);
     this* = .{ };
 };
 
-// The bus's socket while a dialog is open or the look is followed (for
-// the window's poll), or -1.
+// The bus's socket while something may come on it (a dialog is open,
+// the look is followed, a tray icon or a notification is shown), for the
+// window's poll; else -1.
 Portal.fd := proc(this: *Self) -> i32 {
-    return this*.bus.fd if this*.waiting or this*.watching else -1;
+    return this*.bus.fd if this.listening() else -1;
+};
+
+Portal.listening := proc(this: *Self) -> bool {
+    return this*.waiting or this*.watching or this*.tray.shown or this*.notes&.waiting();
+};
+
+// Shows a notification: its id, null when no notification server answers.
+Portal.notify := proc(this: *mut Self, app: *[]u8, n: types.Notification) -> ?u32 {
+    if !this.connect() { return null }
+    return this*.notes mut&.notify(this*.bus mut&, app, n);
+};
+
+Portal.withdraw := proc(this: *mut Self, id: u32) {
+    if this*.bus.fd < 0 { return }
+    this*.notes mut&.withdraw(this*.bus mut&, id);
+};
+
+// Shows, changes or (null) takes away the tray icon: false when no tray
+// shows it.
+Portal.set_tray := proc(this: *mut Self, app: *[]u8, tray: ?types.Tray) -> bool {
+    if tray? => t: {
+        if !this.connect() { return false }
+        return this*.tray mut&.set(this*.bus mut&, app, t);
+    }
+    if this*.bus.fd >= 0 { this*.tray mut&.remove(this*.bus mut&) }
+    return true;
+};
+
+// What the tray and notifications said, one event at a time (after
+// `answer` read the bus).
+Portal.take := proc(this: *mut Self) -> ?types.Event {
+    return this*.news mut&.take();
 };
 
 SETTINGS := "org.freedesktop.portal.Settings"&;
@@ -271,10 +310,16 @@ encode_launcher := proc(w: *mut dbus.Writer, app: *[]u8, progress: types.Progres
 // The dialog's answer, once it came: whether files were chosen (put in
 // `files`). Null while it is open.
 Portal.answer := proc(this: *mut Self, files: *mut types.FileList) -> ?bool {
-    if !this*.waiting and !this*.watching { return null }
+    if !this.listening() { return null }
     while this*.bus mut&.next()? => m: {
         copy := m;
         defer copy mut&.free();
+        if this*.notes mut&.handle(m&, this*.news mut&) { continue }
+        if this*.tray mut&.handle(this*.bus mut&, m&, this*.news mut&) { continue }
+        if m.kind == dbus.CALL {
+            _ = this*.bus mut&.reply_error(m&, "org.freedesktop.DBus.Error.UnknownObject"&, "nothing here"&);
+            continue;
+        }
         if m.kind == dbus.SIGNAL and m.member.eq("SettingChanged"&) {
             this.setting_changed(m.body);
             continue;
@@ -380,30 +425,10 @@ Patterns := struct {
     count: usize = 0,
 };
 
-// An array: its length (filled in by end_array), then its elements from
-// the first one's alignment.
-ArrayStart := struct { length_at: usize, first: usize };
-
-begin_array := proc(w: *mut dbus.Writer, element_align: usize) -> ArrayStart {
-    w.u32(0);
-    length_at := w*.bytes.elems.len - 4;
-    w.align(element_align);
-    return .{ .length_at = length_at, .first = w*.bytes.elems.len };
-};
-
-end_array := proc(w: *mut dbus.Writer, start: ArrayStart) {
-    n := u32.truncate(w*.bytes.elems.len - start.first);
-    b := w*.bytes.elems;
-    for i: in 0..4 { b[start.length_at + i]* = u8.truncate(n >> u32.truncate(i * 8)) }
-};
-
-// A dict entry of a{sv}: its key, then its value's signature (the value
-// follows).
-entry := proc(w: *mut dbus.Writer, key: *[]u8, kind: *[]u8) {
-    w.align(8);
-    w.text(key);
-    w.signature(kind);
-};
+ArrayStart := dbus.ArrayStart;
+begin_array := dbus.begin_array;
+end_array := dbus.end_array;
+entry := dbus.entry;
 
 // The fallback: zenity's arguments for the dialog (kdialog's differ: see
 // x11.nox).

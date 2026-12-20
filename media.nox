@@ -114,6 +114,16 @@ export {
     EDGE_BOTTOM,
     EDGE_LEFT,
     EDGE_RIGHT,
+    Picture,
+    MenuItem,
+    Tray,
+    Urgency,
+    Notification,
+    NotificationEvent,
+    Noted,
+    ClipItem,
+    ClipKinds,
+    TEXT_KIND,
     power,
     languages,
     seconds,
@@ -204,6 +214,23 @@ EDGE_TOP := types.EDGE_TOP;
 EDGE_BOTTOM := types.EDGE_BOTTOM;
 EDGE_LEFT := types.EDGE_LEFT;
 EDGE_RIGHT := types.EDGE_RIGHT;
+// A small picture (0xAARRGGBB, not premultiplied): tray icons, notifications.
+Picture := types.Picture;
+// The tray icon (`Window.set_tray`) and its menu's items.
+Tray := types.Tray;
+MenuItem := types.MenuItem;
+// A notification (`Window.notify`), how much it matters, and what
+// happened to it (`.notification` events).
+Notification := types.Notification;
+Urgency := types.Urgency;
+NotificationEvent := types.NotificationEvent;
+Noted := types.Noted;
+// One form of what goes on the clipboard (`Window.set_clipboard_items`),
+// and the kinds it holds (`Window.clipboard_kinds`).
+ClipItem := types.ClipItem;
+ClipKinds := types.ClipKinds;
+// Plain text's MIME type, "text/plain;charset=utf-8".
+TEXT_KIND := types.TEXT_KIND;
 // Where the computer's power comes from, and how full its battery is.
 power := backend.power;
 // The languages the person reads, most wanted first, into `out`: the

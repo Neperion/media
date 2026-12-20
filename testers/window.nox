@@ -1,8 +1,9 @@
 // Window tester: the window's size in pixels and in normal pixels, its
 // screen's scale, focus and fullscreen, its title, the clipboard, the
 // desktop's look, the battery and languages, see-through, taskbar
-// progress, a message box, a pointer of its own, and what happened to it
-// lately. Corner marks show the drawable area's edges, and
+// progress, a message box, a pointer of its own, a tray icon with a
+// menu, notifications, the clipboard in several forms, and what happened
+// to it lately. Corner marks show the drawable area's edges, and
 // a patch of single-pixel lines shows whether pixels arrive sharp.
 //
 //     nox run testers/window.nox           (close the window to quit)
@@ -48,6 +49,9 @@ App := struct {
     faded: bool = false,
     progress: usize = 0,            // which of PROGRESS the taskbar shows
     picture: bool = false,          // the pointer is the tester's own picture
+    tray: bool = false,             // its icon is in the tray
+    muted: bool = false,            // the tray menu's tick box
+    notes: u32 = 0,                 // notifications sent
     // the pictures' boxes
     title_box: u32 = 0,
     size_box: u32 = 0,
@@ -96,6 +100,16 @@ App.step := proc(this: *mut Self) -> bool {
             .screen_changed do { this.note("On another screen", L.warn) }
             .screens_changed do { this.note("The screens changed", L.warn) }
             .occluded => hidden: do { this.note("Hidden from view" if hidden else "In view again", L.faint) }
+            .tray_clicked do { this.note("The tray icon was clicked", L.good) }
+            .tray_menu => id: do { this.chosen(id) }
+            .notification => n: do {
+                switch n.action {
+                    .clicked do { this.note(f"Notification {n.id} was clicked", L.good) }
+                    .button => i: do { this.note(f"Notification {n.id}: button {BUTTONS[i]}", L.good) }
+                    .closed do { this.note(f"Notification {n.id} went away", L.faint) }
+                }
+            }
+            .clipboard_changed do { this.note("The clipboard changed", L.dim) }
             else { }
         }
     }
@@ -168,6 +182,121 @@ App.toggle_picture := proc(this: *mut Self) {
     }
 };
 
+// The tester's mark: a ring with a dot, `side` pixels.
+mark := proc(out: *mut [32 * 32]u32, color: u32) {
+    for y: in 0..32 {
+        for x: in 0..32 {
+            dx := i32.from(x) - 16;
+            dy := i32.from(y) - 16;
+            d := dx * dx + dy * dy;
+            out*[y * 32 + x] = color if d < 225 and (d > 120 or d <= 25) else 0;
+        }
+    }
+};
+
+App.show_tray := proc(this: *mut Self) {
+    static pic: [32 * 32]u32 = undefined;
+    mark(pic mut&, 0xff6c9cff);
+    items: [7]media.MenuItem = [
+        .{ .label = "Say hello"&, .id = 1 },
+        .{ .label = "Muted"&, .id = 2, .checked = this*.muted },
+        .{ .separator = true },
+        .{ .label = "Progress"&, .id = 3 },
+        .{ .label = "Next step"&, .id = 4, .parent = 3 },
+        .{ .label = "Can't choose this"&, .id = 5, .enabled = false },
+        .{ .label = "Take the icon away"&, .id = 9 },
+    ];
+    if this*.shell.win mut&.set_tray(.{ .icon = .{ .pixels = pic&[0..], .width = 32, .height = 32 }, .tooltip = "Window tester"&, .menu = items&[0..] }) {
+        this*.tray = true;
+    } else {
+        this*.tray = false;
+        this.note("No tray here takes the icon", L.bad);
+    }
+};
+
+App.chosen := proc(this: *mut Self, id: u32) {
+    switch id {
+        1 do { this.notify() }
+        2 do {
+            this*.muted = !this*.muted;
+            this.note("Muted" if this*.muted else "Not muted", L.accent);
+            this.show_tray();
+        }
+        4 do { this.next_progress() }
+        9 do {
+            _ = this*.shell.win mut&.set_tray(null);
+            this*.tray = false;
+            this.note("The tray icon went", L.faint);
+        }
+        else { this.note(f"Tray menu item {id}", L.accent) }
+    }
+};
+
+BUTTONS: [2]*str = ["Thanks"&, "Again"&];
+
+App.notify := proc(this: *mut Self) {
+    static pic: [32 * 32]u32 = undefined;
+    mark(pic mut&, 0xff3fbf7f);
+    this*.notes += 1;
+    got := this*.shell.win mut&.notify(.{ .title = "Window tester"&, .text = "Hello from media: a notification with two buttons."&, .icon = .{ .pixels = pic&[0..], .width = 32, .height = 32 }, .buttons = BUTTONS&[..] });
+    if got? => id: {
+        this.note(f"Notification {id} sent", L.accent);
+    } else {
+        this.note("No notifications here", L.bad);
+    }
+};
+
+// Copies a picture as PNG and BMP, with a line of HTML and plain text.
+App.copy_picture := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    image := media.image.Image.new(a, 48, 32).ok orelse return;
+    defer image mut&.drop(a);
+    for y: in 0..32 {
+        for x: in 0..48 {
+            image.pixels[y * 48 + x]* = .{ .r = u8.truncate(x * 5), .g = u8.truncate(y * 7), .b = 200, .a = 255 };
+        }
+    }
+    png := media.image.png.encode(a, image&).ok orelse return;
+    defer a.free(png);
+    bmp := media.image.bmp.encode(a, image&).ok orelse return;
+    defer a.free(bmp);
+    items := [
+        media.ClipItem{ .kind = media.TEXT_KIND, .bytes = "A gradient, 48 × 32"& },
+        media.ClipItem{ .kind = "text/html"&, .bytes = "<p>A <b>gradient</b>, 48 × 32</p>"& },
+        media.ClipItem{ .kind = "image/png"&, .bytes = png },
+        media.ClipItem{ .kind = "image/bmp"&, .bytes = bmp },
+    ];
+    if this*.shell.win mut&.set_clipboard_items(items&[0..]) == .ok {
+        this.note("Copied a picture, HTML and text", L.good);
+    } else {
+        this.note("The clipboard said no", L.bad);
+    }
+};
+
+// Says which kinds the clipboard holds.
+App.list_kinds := proc(this: *mut Self) {
+    kinds := media.ClipKinds{ };
+    n := this*.shell.win mut&.clipboard_kinds(kinds mut&);
+    if n == 0 {
+        this.note("The clipboard holds nothing this can read", L.faint);
+        return;
+    }
+    line: [60]u8 = undefined;
+    used: usize = 0;
+    for i: in 0..n {
+        name := kinds&.name(i);
+        if used + name.len + 2 > line.len { break }
+        if i > 0 {
+            line[used] = ',';
+            line[used + 1] = ' ';
+            used += 2;
+        }
+        std.mem.copy(line mut&[used..used + name.len], name);
+        used += name.len;
+    }
+    this.note(f"Holds {(*str).from_unchecked(line&[0..used])}", L.accent);
+};
+
 App.toggle_full := proc(this: *mut Self) {
     this*.full = !this*.full;
     this*.shell.win&.fullscreen(this*.full);
@@ -228,8 +357,19 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                         if u.button("Message box") { this.ask() }
                         if u.button_styled("Own pointer", u*.theme.primary if this*.picture else u*.theme.button) { this.toggle_picture() }
                     });
+                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                        if u.button_styled("Tray icon", u*.theme.primary if this*.tray else u*.theme.button) {
+                            if this*.tray {
+                                _ = s*.win mut&.set_tray(null);
+                                this*.tray = false;
+                            } else {
+                                this.show_tray();
+                            }
+                        }
+                        if u.button("Notify") { this.notify() }
+                    });
                 });
-                u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 200.0 }, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 162.0 }, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                     u.heading("Lately");
                     this*.log_box = s.place("log"&, .{ .width = .grow, .height = .grow });
                 });
@@ -296,6 +436,10 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                             }
                             s.invalidate();
                         }
+                    });
+                    u.row(.{ .width = .grow, .gap = 8.0 }, proc() {
+                        if u.button("Copy a picture") { this.copy_picture() }
+                        if u.button("What's there?") { this.list_kinds() }
                     });
                     this*.paste_box = s.place("pasted"&, .{ .width = .grow, .height = .grow });
                 });

@@ -1,0 +1,403 @@
+// The tray, notification and clipboard round's pure parts: a Notify call's
+// body, the notification server's answers, the tray icon and its menu as
+// a tray reads them over D-Bus (each call answered on a socket pair, as
+// the bus would carry it), and what the clipboard keeps.
+//
+//     nox run tests/shell_test.nox      (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("../platform/types.nox");
+dbus := import("../platform/dbus.nox");
+shell := import("../platform/shell.nox");
+
+extern socketpair: proc(domain: c.int, kind: c.int, protocol: c.int, fds: *mut [2]c.int) -> c.int;
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+// A message as it would come from the bus (written, then read back).
+message := proc(kind: u8, serial: u32, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) -> dbus.Message {
+    out := dbus.Writer{ };
+    defer out mut&.drop();
+    dbus.encode(out mut&, kind, serial, 0, ""&, path, interface, member, signature, body);
+    bytes := std.heap.allocator.alloc(u8, out.bytes.elems.len).ok orelse std.panic("out of memory");
+    std.mem.copy(bytes, out.bytes.elems);
+    m := dbus.Message{ .bytes = bytes };
+    if !dbus.parse(bytes, m mut&) { std.panic("a message didn't read back") }
+    return m;
+};
+
+test_notify_body := proc() {
+    pixels: [2]u32 = [0x80ff0000, 0xff00ff00];
+    buttons: [2]*str = ["Reply"&, "Later"&];
+    n := types.Notification{ .title = "Hello"&, .text = "Body"&, .icon = .{ .pixels = pixels&[0..], .width = 2, .height = 1 }, .buttons = buttons&[..], .urgency = .critical, .seconds = 5.0 };
+    w := dbus.Writer{ };
+    defer w mut&.drop();
+    shell.encode_notify(w mut&, "org.example.app"&, 0, n);
+    r := dbus.Reader{ .bytes = w.bytes.elems };
+    check(r mut&.text().eq("org.example.app"&), f"app name");
+    check(r mut&.u32() == 0, f"replaces nothing");
+    check(r mut&.text().len == 0, f"no icon name");
+    check(r mut&.text().eq("Hello"&), f"summary");
+    check(r mut&.text().eq("Body"&), f"body");
+    // actions: default/Open, b0/Reply, b1/Later
+    actions_size := r mut&.u32();
+    actions_end := r.at + usize.from(actions_size);
+    keys: [6]*[]u8 = undefined;
+    k: usize = 0;
+    while r.at < actions_end and k < 6 {
+        keys[k] = r mut&.text();
+        k += 1;
+    }
+    check(k == 6 and keys[0].eq("default"&) and keys[2].eq("b0"&) and keys[3].eq("Reply"&) and keys[4].eq("b1"&), f"actions ({k})");
+    // hints
+    hints_size := r mut&.u32();
+    r mut&.align(8);
+    hints_end := r.at + usize.from(hints_size);
+    saw_urgency := false;
+    saw_image := false;
+    while r.at < hints_end and r.ok {
+        r mut&.align(8);
+        key := r mut&.text();
+        kind := r mut&.signature();
+        if key.eq("urgency"&) {
+            saw_urgency = r mut&.byte() == 2;
+        } else if key.eq("image-data"&) {
+            r mut&.align(8);
+            width := r mut&.i32();
+            height := r mut&.i32();
+            stride := r mut&.i32();
+            alpha := r mut&.boolean();
+            bits := r mut&.i32();
+            channels := r mut&.i32();
+            size := r mut&.u32();
+            rgba := [r mut&.byte(), r mut&.byte(), r mut&.byte(), r mut&.byte()];
+            saw_image = width == 2 and height == 1 and stride == 8 and alpha and bits == 8 and channels == 4 and size == 8 and rgba[0] == 0xff and rgba[1] == 0 and rgba[3] == 0x80;
+            r.at = hints_end;
+        } else {
+            r mut&.skip(kind);
+        }
+    }
+    check(saw_urgency, f"urgency critical");
+    check(saw_image, f"the icon as RGBA image-data");
+    r.at = hints_end;
+    check(r mut&.i32() == 5000 and r.ok, f"shown for 5000 ms");
+};
+
+test_notifier := proc() {
+    n := shell.Notifier{ };
+    n.shown[0] = 7;
+    n.shown[1] = 9;
+    n.count = 2;
+    events := shell.Events{ };
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.u32(7);
+    body mut&.text("b1"&);
+    m := message(dbus.SIGNAL, 1, "/org/freedesktop/Notifications"&, "org.freedesktop.Notifications"&, "ActionInvoked"&, "us"&, body.bytes.elems);
+    check(n mut&.handle(m&, events mut&), f"ActionInvoked is the notifier's");
+    // the same again (it was answered) and the server's close after it: nothing more
+    check(n mut&.handle(m&, events mut&), f"ActionInvoked again");
+    m mut&.free();
+    closed := dbus.Writer{ };
+    defer closed mut&.drop();
+    closed mut&.u32(7);
+    closed mut&.u32(2);
+    m2 := message(dbus.SIGNAL, 2, "/org/freedesktop/Notifications"&, "org.freedesktop.Notifications"&, "NotificationClosed"&, "uu"&, closed.bytes.elems);
+    _ = n mut&.handle(m2&, events mut&);
+    m2 mut&.free();
+    // another program's notification closing: not ours
+    other := dbus.Writer{ };
+    defer other mut&.drop();
+    other mut&.u32(40);
+    other mut&.u32(1);
+    m3 := message(dbus.SIGNAL, 3, "/org/freedesktop/Notifications"&, "org.freedesktop.Notifications"&, "NotificationClosed"&, "uu"&, other.bytes.elems);
+    _ = n mut&.handle(m3&, events mut&);
+    m3 mut&.free();
+    // 9 times out
+    timed := dbus.Writer{ };
+    defer timed mut&.drop();
+    timed mut&.u32(9);
+    timed mut&.u32(1);
+    m4 := message(dbus.SIGNAL, 4, "/org/freedesktop/Notifications"&, "org.freedesktop.Notifications"&, "NotificationClosed"&, "uu"&, timed.bytes.elems);
+    _ = n mut&.handle(m4&, events mut&);
+    m4 mut&.free();
+    check(events.count == 2, f"two events ({events.count})");
+    if events mut&.take()? => e: {
+        switch e {
+            .notification => got: do { check(got.id == 7 and got.action == .{ .button = 1 }, f"button 1 of 7: {got.id} {got.action}") }
+            else { check(false, f"a notification event") }
+        }
+    }
+    if events mut&.take()? => e: {
+        switch e {
+            .notification => got: do { check(got.id == 9 and got.action == .closed, f"9 closed: {got.id} {got.action}") }
+            else { check(false, f"a notification event") }
+        }
+    }
+    check(!n&.waiting(), f"nothing left waiting");
+};
+
+// The tray's side: calls written into the socket pair's other end, the
+// icon's answers read from it.
+Host := struct {
+    bus: dbus.Bus,
+    icon_bus: dbus.Bus,
+    serial: u32 = 100,
+};
+
+// Calls `member` on the icon and returns the answer.
+Host.call := proc(this: *mut Self, icon: *mut shell.StatusIcon, events: *mut shell.Events, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) -> ?dbus.Message {
+    this*.serial += 1;
+    m := message(dbus.CALL, this*.serial, path, interface, member, signature, body);
+    defer m mut&.free();
+    if !icon.handle(this*.icon_bus mut&, m&, events) { return null }
+    answer := this*.bus mut&.next()? orelse return null;
+    if answer.reply_to != this*.serial { return null }
+    return answer;
+};
+
+// (ia{sv}av): the labels (with their depth) of a layout, in order.
+Walk := struct {
+    labels: [16]*[]u8 = undefined,
+    depths: [16]usize = undefined,
+    ids: [16]i32 = undefined,
+    submenus: [16]bool = undefined,
+    count: usize = 0,
+};
+
+walk := proc(r: *mut dbus.Reader, depth: usize, out: *mut Walk) {
+    r.align(8);
+    id := r.i32();
+    props_size := r.u32();
+    r.align(8);
+    props_end := r*.at + usize.from(props_size);
+    label: *[]u8 = ""&;
+    submenu := false;
+    while r*.at < props_end and r*.ok {
+        r.align(8);
+        key := r.text();
+        kind := r.signature();
+        if key.eq("label"&) {
+            label = r.text();
+        } else if key.eq("children-display"&) {
+            submenu = r.text().eq("submenu"&);
+        } else if key.eq("type"&) {
+            if r.text().eq("separator"&) { label = "---"& }
+        } else {
+            r.skip(kind);
+        }
+    }
+    r*.at = props_end;
+    if depth > 0 and out*.count < 16 {
+        out*.labels[out*.count] = label;
+        out*.depths[out*.count] = depth;
+        out*.ids[out*.count] = id;
+        out*.submenus[out*.count] = submenu;
+        out*.count += 1;
+    }
+    children_size := r.u32();
+    end := r*.at + usize.from(children_size);
+    while r*.at < end and r*.ok {
+        _ = r.signature();
+        walk(r, depth + 1, out);
+    }
+};
+
+test_tray := proc() {
+    fds: [2]c.int = [-1, -1];
+    if socketpair(1, 1, 0, fds mut&) != 0 {               // AF_UNIX, SOCK_STREAM
+        check(false, f"a socket pair");
+        return;
+    }
+    host := Host{ .bus = .{ .fd = fds[1] }, .icon_bus = .{ .fd = fds[0] } };
+    defer host.bus mut&.close();
+    defer host.icon_bus mut&.close();
+    pixels: [4]u32 = [0xff112233, 0x80445566, 0, 0xffffffff];
+    items: [7]types.MenuItem = [
+        .{ .label = "Open_window"&, .id = 1 },
+        .{ .label = "Muted"&, .id = 2, .checked = true },
+        .{ .separator = true },
+        .{ .label = "More"&, .id = 3 },
+        .{ .label = "Inside"&, .id = 4, .parent = 3 },
+        .{ .label = "Off"&, .id = 5, .enabled = false },
+        .{ .label = "Quit"&, .id = 9 },
+    ];
+    icon := shell.StatusIcon{ };
+    defer icon mut&.drop();
+    dead := dbus.Bus{ };                    // (no tray here: the items are kept all the same)
+    shown := icon mut&.set(dead mut&, "org.example.app"&, .{ .icon = .{ .pixels = pixels&[0..], .width = 2, .height = 2 }, .tooltip = "Tip"&, .menu = items&[0..] });
+    check(!shown, f"no tray without a bus");
+    events := shell.Events{ };
+
+    // the menu, all of it
+    args := dbus.Writer{ };
+    defer args mut&.drop();
+    args mut&.i32(0);
+    args mut&.i32(-1);
+    names := dbus.begin_array(args mut&, 4);
+    dbus.end_array(args mut&, names);
+    if host mut&.call(icon mut&, events mut&, shell.MENU_PATH, "com.canonical.dbusmenu"&, "GetLayout"&, "iias"&, args.bytes.elems)? => answer: {
+        copy := answer;
+        defer copy mut&.free();
+        check(answer.signature.eq("u(ia{sv}av)"&), f"layout signature {answer.signature#s}");
+        r := answer&.reader();
+        _ = r mut&.u32();
+        got := Walk{ };
+        walk(r mut&, 0, got mut&);
+        check(got.count == 7, f"7 items ({got.count})");
+        if got.count == 7 {
+            check(got.labels[0].eq("Open__window"&), f"'_' doubled: {got.labels[0]#s}");
+            check(got.labels[2].eq("---"&), f"a separator");
+            check(got.labels[3].eq("More"&) and got.submenus[3], f"More opens a submenu");
+            check(got.labels[4].eq("Inside"&) and got.depths[4] == 2, f"Inside is in it");
+            check(got.labels[6].eq("Quit"&) and got.depths[6] == 1, f"Quit at the top");
+            check(got.ids[4] == 5, f"bus ids are index + 1 ({got.ids[4]})");
+        }
+    } else {
+        check(false, f"GetLayout answered");
+    }
+
+    // choosing: Inside (bus id 5), More (a submenu: nothing), Off (disabled: nothing)
+    for bus_id: in [5, 4, 6] {
+        body := dbus.Writer{ };
+        defer body mut&.drop();
+        body mut&.i32(bus_id);
+        body mut&.text("clicked"&);
+        body mut&.signature("i"&);
+        body mut&.i32(0);
+        body mut&.u32(0);
+        if host mut&.call(icon mut&, events mut&, shell.MENU_PATH, "com.canonical.dbusmenu"&, "Event"&, "isvu"&, body.bytes.elems)? => answer: {
+            copy := answer;
+            copy mut&.free();
+        } else {
+            check(false, f"Event answered");
+        }
+    }
+    check(events.count == 1, f"one item chosen ({events.count})");
+    if events mut&.take()? => e: {
+        switch e {
+            .tray_menu => id: do { check(id == 4, f"Inside's id: {id}") }
+            else { check(false, f"a tray_menu event") }
+        }
+    }
+
+    // a click on the icon
+    click := dbus.Writer{ };
+    defer click mut&.drop();
+    click mut&.i32(10);
+    click mut&.i32(20);
+    if host mut&.call(icon mut&, events mut&, shell.ITEM_PATH, "org.kde.StatusNotifierItem"&, "Activate"&, "ii"&, click.bytes.elems)? => answer: {
+        copy := answer;
+        copy mut&.free();
+    }
+    if events mut&.take()? => e: {
+        switch e {
+            .tray_clicked do { }
+            else { check(false, f"tray_clicked") }
+        }
+    } else {
+        check(false, f"a click gives an event");
+    }
+
+    // the icon's picture: ARGB, big-endian
+    get := dbus.Writer{ };
+    defer get mut&.drop();
+    get mut&.text("org.kde.StatusNotifierItem"&);
+    get mut&.text("IconPixmap"&);
+    if host mut&.call(icon mut&, events mut&, shell.ITEM_PATH, "org.freedesktop.DBus.Properties"&, "Get"&, "ss"&, get.bytes.elems)? => answer: {
+        copy := answer;
+        defer copy mut&.free();
+        r := answer&.reader();
+        check(r mut&.signature().eq("a(iiay)"&), f"IconPixmap's type");
+        _ = r mut&.u32();
+        r mut&.align(8);
+        width := r mut&.i32();
+        height := r mut&.i32();
+        size := r mut&.u32();
+        first := [r mut&.byte(), r mut&.byte(), r mut&.byte(), r mut&.byte()];
+        check(width == 2 and height == 2 and size == 16, f"a 2x2 icon ({width}x{height}, {size} bytes)");
+        check(first[0] == 0xff and first[1] == 0x11 and first[2] == 0x22 and first[3] == 0x33, f"ARGB, big-endian");
+    } else {
+        check(false, f"IconPixmap answered");
+    }
+
+    // GetAll and the menu's version
+    all := dbus.Writer{ };
+    defer all mut&.drop();
+    all mut&.text("org.kde.StatusNotifierItem"&);
+    if host mut&.call(icon mut&, events mut&, shell.ITEM_PATH, "org.freedesktop.DBus.Properties"&, "GetAll"&, "s"&, all.bytes.elems)? => answer: {
+        copy := answer;
+        defer copy mut&.free();
+        r := answer&.reader();
+        size := r mut&.u32();
+        r mut&.align(8);
+        end := r.at + usize.from(size);
+        found := 0;
+        while r.at < end and r.ok {
+            r mut&.align(8);
+            key := r mut&.text();
+            kind := r mut&.signature();
+            if key.eq("Menu"&) { check(r mut&.text().eq(shell.MENU_PATH), f"Menu is /MenuBar") } else if key.eq("ToolTip"&) {
+                r mut&.align(8);
+                _ = r mut&.text();
+                r mut&.skip("a(iiay)"&);
+                check(r mut&.text().eq("Tip"&), f"the tooltip's title");
+                _ = r mut&.text();
+            } else { r mut&.skip(kind) }
+            found += 1;
+        }
+        check(found == 10, f"10 properties ({found})");
+    } else {
+        check(false, f"GetAll answered");
+    }
+
+    // something it doesn't know: an error, not silence
+    if host mut&.call(icon mut&, events mut&, shell.ITEM_PATH, "org.kde.StatusNotifierItem"&, "Explode"&, ""&, ""&)? => answer: {
+        copy := answer;
+        defer copy mut&.free();
+        check(answer.kind == dbus.ERROR and answer.error_name.eq("org.freedesktop.DBus.Error.UnknownMethod"&), f"unknown methods are errors");
+    } else {
+        check(false, f"an unknown method is answered");
+    }
+};
+
+test_clip_store := proc() {
+    store := types.ClipStore{ };
+    defer store mut&.clear();
+    items := [
+        types.ClipItem{ .kind = "text/plain"&, .bytes = "words"& },
+        types.ClipItem{ .kind = "image/png"&, .bytes = "\x89PNG"& },
+    ];
+    check(store mut&.set(items&[0..]), f"kept");
+    check(store.count == 2, f"two kinds");
+    check((store&.find(types.TEXT_KIND)? orelse ""&).eq("words"&), f"text under any of its names");
+    check((store&.find("UTF8_STRING"&)? orelse ""&).eq("words"&), f"UTF8_STRING is text");
+    check((store&.find("image/png"&)? orelse ""&).eq("\x89PNG"&), f"the picture's bytes");
+    check(store&.find("text/html"&) == null, f"no html");
+    kinds := types.ClipKinds{ };
+    kinds mut&.add("image/png"&);
+    kinds mut&.add(types.TEXT_KIND);
+    kinds mut&.add("image/png"&);
+    kinds mut&.add("\xff\xfe"&);           // (not UTF-8: left out)
+    check(kinds.count == 2 and kinds&.name(1).eq(types.TEXT_KIND) and kinds&.has("image/png"&), f"kinds listed once ({kinds.count})");
+};
+
+main := proc() {
+    test_notify_body();
+    test_notifier();
+    test_tray();
+    test_clip_store();
+    if failed > 0 {
+        println(f"{failed} failed");
+        std.process.exit(1);
+    }
+    println("shell: all passed");
+};

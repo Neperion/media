@@ -1,0 +1,362 @@
+// The Windows taskbar's notification area: the program's tray icon (with
+// its menu) and notifications, as the shell shows them for an icon there
+// (Shell_NotifyIconW; on Windows 10 and 11 a notification shows as a
+// toast and stays in the notification centre). A notification asked for
+// without a tray icon gets one for as long as it shows.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    TrayIcon,
+    WM_TRAY,
+    icon_of,
+}
+
+Handle := [*mut]u8;
+Event := types.Event;
+
+// The message the shell sends the window about its icons.
+WM_TRAY: u32 = 0x8001;                  // WM_APP + 1
+
+NotifyIconData := struct.ordered {
+    size: u32,
+    hwnd: ?Handle,
+    id: u32,
+    flags: u32,
+    callback: u32,
+    icon: ?Handle,
+    tip: [128]u16,
+    state: u32,
+    state_mask: u32,
+    info: [256]u16,
+    version: u32,                       // (uTimeout before Vista)
+    info_title: [64]u16,
+    info_flags: u32,
+    guid: [16]u8,
+    balloon_icon: ?Handle,
+};
+
+Point := struct.ordered { x: i32, y: i32 };
+
+extern "shell32" Shell_NotifyIconW: proc.callconv(.winapi)(message: u32, data: *NotifyIconData) -> i32;
+extern "user32" CreatePopupMenu: proc.callconv(.winapi)() -> ?Handle;
+extern "user32" AppendMenuW: proc.callconv(.winapi)(menu: Handle, flags: u32, id: usize, label: ?[*]u16) -> i32;
+extern "user32" TrackPopupMenu: proc.callconv(.winapi)(menu: Handle, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Handle, rect: ?*u8) -> i32;
+extern "user32" DestroyMenu: proc.callconv(.winapi)(menu: Handle) -> i32;
+extern "user32" SetForegroundWindow: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "user32" PostMessageW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> i32;
+extern "user32" CreateIconFromResourceEx: proc.callconv(.winapi)(bits: [*]u8, size: u32, icon: i32, version: u32, cx: i32, cy: i32, flags: u32) -> ?Handle;
+extern "user32" DestroyIcon: proc.callconv(.winapi)(icon: Handle) -> i32;
+extern "user32" GetCursorPos: proc.callconv(.winapi)(point: *mut Point) -> i32;
+extern "kernel32" MultiByteToWideChar: proc.callconv(.winapi)(page: u32, flags: u32, text: [*]u8, len: i32, out: ?[*mut]u16, room: i32) -> i32;
+
+NIM_ADD: u32 = 0;
+NIM_MODIFY: u32 = 1;
+NIM_DELETE: u32 = 2;
+NIM_SETVERSION: u32 = 4;
+NIF_MESSAGE: u32 = 0x01;
+NIF_ICON: u32 = 0x02;
+NIF_TIP: u32 = 0x04;
+NIF_INFO: u32 = 0x10;
+NIF_SHOWTIP: u32 = 0x80;
+NIIF_INFO: u32 = 1;
+NIIF_WARNING: u32 = 2;
+NIIF_USER: u32 = 4;
+NIIF_LARGE_ICON: u32 = 0x20;
+NIN_SELECT: u32 = 0x400;
+NIN_KEYSELECT: u32 = 0x401;
+NIN_BALLOONHIDE: u32 = 0x403;
+NIN_BALLOONTIMEOUT: u32 = 0x404;
+NIN_BALLOONUSERCLICK: u32 = 0x405;
+WM_CONTEXTMENU: u32 = 0x7b;
+MF_GRAYED: u32 = 0x01;
+MF_CHECKED: u32 = 0x08;
+MF_POPUP: u32 = 0x10;
+MF_SEPARATOR: u32 = 0x800;
+TPM_RIGHTBUTTON: u32 = 0x02;
+TPM_NONOTIFY: u32 = 0x80;
+TPM_RETURNCMD: u32 = 0x100;
+
+TRAY_ID: u32 = 1;                       // the icon the program asked for
+NOTE_ID: u32 = 2;                       // one shown only for a notification
+
+// Text as UTF-16 into `out`, cut to fit, with its 0.
+put_wide := proc(text: *[]u8, out: *mut []u16) {
+    n: i32 = 0;
+    if text.len > 0 and out.len > 1 {
+        n = MultiByteToWideChar(65001, 0, text.ptr, i32.truncate(std.math.min(text.len, out.len - 1)), out.ptr, i32.truncate(out.len - 1));
+    }
+    out[usize.from(std.math.max(n, 0))]* = 0;
+};
+
+// An icon from a picture (its size: `side` pixels; 0: the picture's).
+icon_of := proc(picture: types.Picture, side: i32) -> ?Handle {
+    w := picture.width;
+    h := picture.height;
+    if w == 0 or h == 0 or w > 256 or h > 256 or u64.from(picture.pixels.len) < u64.from(w) * u64.from(h) { return null }
+    // an icon resource: a BITMAPINFOHEADER of twice the height, the
+    // colours from the bottom row up (BGRA), then the AND mask (all 0)
+    a := std.heap.allocator;
+    mask_row := ((w + 31) / 32) * 4;
+    size := 40 + usize.from(w * h * 4) + usize.from(mask_row * h);
+    bytes := a.alloc(u8, size).ok orelse return null;
+    defer a.free(bytes);
+    std.mem.set(bytes, 0);
+    put32 := proc(b: *mut []u8, at: usize, v: u32) {
+        b[at]* = u8.truncate(v);
+        b[at + 1]* = u8.truncate(v >> 8);
+        b[at + 2]* = u8.truncate(v >> 16);
+        b[at + 3]* = u8.truncate(v >> 24);
+    };
+    put32(bytes, 0, 40);
+    put32(bytes, 4, w);
+    put32(bytes, 8, h * 2);
+    bytes[12]* = 1;
+    bytes[14]* = 32;
+    put32(bytes, 20, w * h * 4);
+    for y: in 0..h {
+        for x: in 0..w {
+            put32(bytes, 40 + usize.from(((h - 1 - y) * w + x) * 4), picture.pixels[usize.from(y * w + x)]*);
+        }
+    }
+    edge := side if side > 0 else i32.from(w);
+    return CreateIconFromResourceEx(bytes.ptr, u32.truncate(size), 1, 0x00030000, edge, edge, 0);
+};
+
+// A menu item as kept: its label (UTF-16, with its 0) is
+// `labels[at..at + len]`.
+Entry := struct {
+    at: usize,
+    id: u32,
+    parent: u32,
+    enabled: bool,
+    checked: ?bool,
+    separator: bool,
+};
+
+TrayIcon := struct {
+    hwnd: ?Handle = null,
+    shown: bool = false,                // the program's tray icon is there
+    icon: ?Handle = null,
+    tip: [128]u16 = [0].repeat(128),
+    labels: std.List(u16) = .{ },
+    entries: std.List(Entry) = .{ },
+    // the notification showing (0: none), and whether its icon is only for it
+    note: u32 = 0,
+    note_temporary: bool = false,
+    note_icon: ?Handle = null,
+    next_note: u32 = 0,
+};
+
+TrayIcon.data := proc(this: *Self, id: u32) -> NotifyIconData {
+    d := std.mem.zeroes(NotifyIconData);
+    d.size = u32.from(NotifyIconData.size);
+    d.hwnd = this*.hwnd;
+    d.id = id;
+    return d;
+};
+
+// Adds icon `id`, with the version 4 messages.
+TrayIcon.add := proc(this: *mut Self, id: u32, icon: ?Handle, tip: *[128]u16) -> bool {
+    d := this.data(id);
+    d.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    d.callback = WM_TRAY;
+    d.icon = icon;
+    d.tip = tip*;
+    if Shell_NotifyIconW(NIM_ADD, d&) == 0 { return false }
+    d.version = 4;
+    _ = Shell_NotifyIconW(NIM_SETVERSION, d&);
+    return true;
+};
+
+TrayIcon.delete := proc(this: *mut Self, id: u32) {
+    d := this.data(id);
+    _ = Shell_NotifyIconW(NIM_DELETE, d&);
+};
+
+// Shows, changes or (null) takes away the tray icon.
+TrayIcon.set := proc(this: *mut Self, hwnd: Handle, tray: ?types.Tray) -> bool {
+    this*.hwnd = hwnd;
+    if tray == null {
+        if this*.shown { this.delete(TRAY_ID) }
+        this*.shown = false;
+        this.drop_icon();
+        return true;
+    }
+    t := tray?;
+    made := icon_of(t.icon, 16)? orelse return false;
+    put_wide(t.tooltip, this*.tip mut&[0..]);
+    a := std.heap.allocator;
+    this*.labels mut&.clear();
+    this*.entries mut&.clear();
+    for item: in t.menu {
+        at := this*.labels.elems.len;
+        wide: [256]u16 = undefined;
+        put_wide(item*.label, wide mut&[0..]);
+        n: usize = 0;
+        while wide[n] != 0 { n += 1 }
+        _ = this*.labels mut&.extend(a, wide&[0..n + 1]);
+        _ = this*.entries mut&.append(a, .{ .at = at, .id = item*.id, .parent = item*.parent, .enabled = item*.enabled, .checked = item*.checked, .separator = item*.separator });
+    }
+    if this*.shown {
+        d := this.data(TRAY_ID);
+        d.flags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        d.icon = made;
+        d.tip = this*.tip;
+        _ = Shell_NotifyIconW(NIM_MODIFY, d&);
+    } else {
+        if this*.note_temporary {
+            // the notification's own icon goes: the tray icon takes over
+            this.delete(NOTE_ID);
+            this*.note_temporary = false;
+        }
+        if !this.add(TRAY_ID, made, this*.tip&) {
+            _ = DestroyIcon(made);
+            return false;
+        }
+        this*.shown = true;
+    }
+    this.drop_icon();
+    this*.icon = made;
+    return true;
+};
+
+TrayIcon.drop_icon := proc(this: *mut Self) {
+    if this*.icon? => old: { _ = DestroyIcon(old) }
+    this*.icon = null;
+};
+
+// Everything gone (the window closes).
+TrayIcon.drop := proc(this: *mut Self) {
+    if this*.shown { this.delete(TRAY_ID) }
+    if this*.note_temporary { this.delete(NOTE_ID) }
+    this.drop_icon();
+    if this*.note_icon? => i: { _ = DestroyIcon(i) }
+    a := std.heap.allocator;
+    this*.labels mut&.drop(a);
+    this*.entries mut&.drop(a);
+    this* = .{ };
+};
+
+// The taskbar came back (Explorer restarted): the icons again.
+TrayIcon.restore := proc(this: *mut Self) {
+    if this*.shown { _ = this.add(TRAY_ID, this*.icon, this*.tip&) }
+    if this*.note_temporary { _ = this.add(NOTE_ID, this*.note_icon, this*.tip&) }
+};
+
+// Shows a notification: its id (null when the shell refused). One shows
+// at a time: `replaced` is the one it took the place of, if any.
+TrayIcon.notify := proc(this: *mut Self, hwnd: Handle, window_icon: ?Handle, n: types.Notification, replaced: *mut ?u32) -> ?u32 {
+    this*.hwnd = hwnd;
+    replaced* = this*.note if this*.note != 0 else null;
+    id: u32 = TRAY_ID if this*.shown else NOTE_ID;
+    if !this*.shown and !this*.note_temporary {
+        if !this.add(NOTE_ID, window_icon, this*.tip&) { return null }
+        this*.note_temporary = true;
+    }
+    d := this.data(id);
+    d.flags = NIF_INFO;
+    put_wide(n.title, d.info_title mut&[0..]);
+    put_wide(n.text if n.text.len > 0 else " "&, d.info mut&[0..]);
+    d.info_flags = NIIF_INFO;
+    switch n.urgency {
+        .critical do { d.info_flags = NIIF_WARNING }
+        else { }
+    }
+    if this*.note_icon? => old: { _ = DestroyIcon(old) }
+    this*.note_icon = null;
+    if n.icon? => picture: {
+        if icon_of(picture, 32)? => made: {
+            this*.note_icon = made;
+            d.balloon_icon = made;
+            d.info_flags = NIIF_USER | NIIF_LARGE_ICON;
+        }
+    }
+    if Shell_NotifyIconW(NIM_MODIFY, d&) == 0 {
+        this.end_note();
+        return null;
+    }
+    this*.next_note += 1;
+    this*.note = this*.next_note;
+    return this*.note;
+};
+
+// Takes the notification away (if `id` still shows).
+TrayIcon.withdraw := proc(this: *mut Self, id: u32) {
+    if id == 0 or id != this*.note { return }
+    d := this.data(TRAY_ID if this*.shown else NOTE_ID);
+    d.flags = NIF_INFO;                 // (an empty text hides it)
+    _ = Shell_NotifyIconW(NIM_MODIFY, d&);
+    this.end_note();
+};
+
+TrayIcon.end_note := proc(this: *mut Self) {
+    this*.note = 0;
+    if this*.note_temporary {
+        this.delete(NOTE_ID);
+        this*.note_temporary = false;
+    }
+};
+
+// WM_TRAY: what the shell said about an icon (version 4: the event in
+// lparam's low word, the icon's id in its high word; where, in wparam).
+TrayIcon.message := proc(this: *mut Self, wparam: usize, lparam: isize) -> ?Event {
+    what := u32.truncate(usize.bitcast(lparam) & 0xffff);
+    if what == NIN_BALLOONUSERCLICK or what == NIN_BALLOONTIMEOUT or what == NIN_BALLOONHIDE {
+        id := this*.note;
+        if id == 0 { return null }
+        this.end_note();
+        return .{ .notification = .{ .id = id, .action = .clicked if what == NIN_BALLOONUSERCLICK else .closed } };
+    }
+    if !this*.shown { return null }
+    if what == NIN_SELECT or what == NIN_KEYSELECT { return .tray_clicked }
+    if what == WM_CONTEXTMENU {
+        x := i32.from(i16.bitcast(u16.truncate(wparam)));
+        y := i32.from(i16.bitcast(u16.truncate(wparam >> 16)));
+        if this*.entries.elems.len == 0 { return .tray_clicked }
+        chosen := this.pop_up(x, y);
+        if chosen != 0 { return .{ .tray_menu = chosen } }
+    }
+    return null;
+};
+
+// Shows the menu at (x, y) and waits: the id chosen, 0 for none.
+TrayIcon.pop_up := proc(this: *mut Self, x: i32, y: i32) -> u32 {
+    hwnd := this*.hwnd? orelse return 0;
+    menu := this.build(0)? orelse return 0;
+    defer _ = DestroyMenu(menu);
+    // (so the menu closes when the person clicks elsewhere)
+    _ = SetForegroundWindow(hwnd);
+    chosen := TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, hwnd, null);
+    _ = PostMessageW(hwnd, 0, 0, 0);    // WM_NULL
+    return u32.bitcast(chosen);
+};
+
+// The menu of the items whose parent is `parent` (and their submenus).
+TrayIcon.build := proc(this: *Self, parent: u32) -> ?Handle {
+    menu := CreatePopupMenu()? orelse return null;
+    for e: in this*.entries.elems {
+        if e*.parent != parent { continue }
+        label := ([*]u16).from(this*.labels.elems[e*.at..].ptr);
+        if e*.separator {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, null);
+            continue;
+        }
+        flags: u32 = 0;
+        if !e*.enabled { flags |= MF_GRAYED }
+        if e*.checked? => on: { if on { flags |= MF_CHECKED } }
+        has_children := false;
+        if e*.id != 0 {
+            for c: in this*.entries.elems { has_children = has_children or c*.parent == e*.id }
+        }
+        if has_children {
+            if this.build(e*.id)? => sub: {
+                _ = AppendMenuW(menu, flags | MF_POPUP, usize.from(sub), label);
+                continue;
+            }
+        }
+        _ = AppendMenuW(menu, flags, usize.from(e*.id), label);
+    }
+    return menu;
+};
