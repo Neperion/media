@@ -69,7 +69,8 @@ Pads.find := proc(this: *mut Self, id: PadId) -> ?*mut Gamepad {
 };
 
 // A gamepad plugged in: its id, null when there are already MAX_PADS.
-Pads.add := proc(this: *mut Self, name: *[]u8) -> ?PadId {
+// `vendor` and `product`: its USB numbers, 0 when the system doesn't say.
+Pads.add := proc(this: *mut Self, name: *[]u8, vendor: u16, product: u16) -> ?PadId {
     if this*.count == MAX_PADS {
         return null;
     }
@@ -85,6 +86,9 @@ Pads.add := proc(this: *mut Self, name: *[]u8) -> ?PadId {
         g*.name_bytes[i] = name[i]*;
     }
     g*.name_len = n;
+    g*.vendor = vendor;
+    g*.product = product;
+    g*.kind = types.pad_kind(vendor, product, name);
     this*.count += 1;
     this.push(.{ .pad_added = id });
     return id;

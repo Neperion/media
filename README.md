@@ -77,6 +77,10 @@ for e: in win mut&.poll(events mut&[..]) {
 }
 ```
 
+- A press's `b.clicks` is 2 for a double click and 3 for a triple, as the
+  system counts them: Windows' double-click time and box; X11 has no such
+  setting, so 400 ms and 5 pixels (GTK's); a page, 500 ms and 4 CSS
+  pixels unless the browser gives a count.
 - `Event` is a tagged union, so a `switch` handles every kind or says
   `else`.
 - `Key` names a key by where it is on the keyboard (USB HID usages, as
@@ -106,7 +110,48 @@ for e: in win mut&.poll(events mut&[..]) {
 - `win mut&.capture(true)` hides the pointer and keeps it in the window:
   `.motion`'s `dx`, `dy` keep coming (looking around in a game). In a page,
   the lock waits for the next click or key, as browsers require.
+- `win mut&.set_cursor(.text)` sets how the pointer looks over the
+  window: `media.Cursor` names the system's shapes (`.arrow`, `.text`,
+  `.hand`, `.wait`, `.progress`, `.crosshair`, `.move`, the four
+  `.resize_*`, `.forbidden`) and `.hidden`. On X11 they come from the
+  desktop's cursor theme (Xcursor files, animated ones too, at the
+  screen's scale or `Xcursor.size`), read by media itself and made into
+  cursors through RENDER with no extra library; X's old cursor font when
+  no theme has the shape. Windows: its own cursors; a page: CSS cursors.
+- `win mut&.warp(x, y)` moves the pointer in the window (false in a page,
+  which can't).
+- Input methods (Chinese, Japanese, Korean...: keys compose a word, a
+  list offers what it may be): while a text field has the keyboard, tell
+  the window where its caret is, `win mut&.text_input(.{ .area = [x, y,
+  w, h] })`, and the list shows beside it; `text_input(null)` when none
+  has (the input method is off then, so keys go straight to a game). What
+  is chosen comes as `.text`. With `.inline = true` the program draws the
+  text being composed itself: a `.composition` event says it changed,
+  `win&.composition()` gives it (`.text`, `.caret`). Windows: IMM32. A
+  page: a hidden text field at the caret takes the keys while one is set
+  (a canvas gets no input method). Linux: IBus, spoken to over D-Bus by
+  media itself (Fcitx 5 answers too, through its IBus front end); without
+  one, text comes from the keys and the layout.
 - `win&.fullscreen(true)`, `win&.set_title(t)`.
+- The window on the desktop: options `.position` (the drawable area's
+  top left), `.min_size`, `.max_size`, `.borderless`, `.on_top`; and
+  `win&.position()`, `move_to(x, y)`, `resize(w, h)`,
+  `set_size_limits(min, max)`, `minimize()`, `maximize()`, `restore()`,
+  `set_borderless(on)`, `set_on_top(on)`, `set_icon(pixels, w, h)`
+  (0xAARRGGBB), `flash()` (asks for attention while it hasn't the
+  focus), `keep_awake(on)` (no screen saver or sleep). Events: `.moved`,
+  `.minimized`, `.maximized`, `.restored`, `.pointer_inside`. X11 asks the
+  window manager (EWMH states, Motif hints, static gravity so a position
+  is the drawable area's) and suspends the screen saver through
+  MIT-SCREEN-SAVER; a page has only the icon (the tab's), `keep_awake`
+  (the Screen Wake Lock API) and `.pointer_inside`.
+- `win mut&.screens(list mut&[0..])` fills a `[N]media.Screen` with the
+  screens there are: their place and size on the desktop (`bounds`), the
+  part without task bars (`usable`), `scale`, `refresh` (Hz, 0 when not
+  known), `primary` and `name()`. X11: RandR 1.5's monitors (requests sent
+  by media itself), refresh rates from their modes, `_NET_WORKAREA`;
+  Windows: each monitor, its dpi and display mode; a page: the screen it
+  is on.
 - `win&.handle()` is a `std.WindowHandle` (also named `media.WindowHandle`):
   xcb, Xlib, Wayland, Win32, a Metal layer, or a page's canvas, what a GPU
   library needs to draw in the window. gpu takes it as is.
@@ -158,6 +203,15 @@ for pad: in win&.gamepads() {               // or the state, each frame
     walk(pad.axis(.left_x), pad.axis(.left_y));
 }
 _ = win mut&.rumble(id, 0.5, 0.25, 0.2);    // low motor, high motor (0 to 1), seconds
+
+// beyond buttons and sticks, where the pad has it (`pad.can`)
+look(pad.motion.gyro, pad.motion.accel);    // radians a second, m/s² (gravity in)
+if pad.touches[0].down { aim(pad.touches[0].x, pad.touches[0].y) }
+show_battery(pad.battery, pad.charging);    // 0 to 1, -1 when not known
+_ = win mut&.pad_light(id, 255, 64, 0);     // DualSense, DualShock 4
+_ = win mut&.pad_player(id, 2);             // the player lights
+_ = win mut&.trigger_effect(id, 1, .{ .weapon = .{ .start = 0.3, .end = 0.6, .strength = 0.8 } });
+_ = win mut&.rumble_hd(id, 2, [160.0, 0.6, 640.0, 0.3], 0.5);   // Nintendo: Hz and strength per band
 ```
 
 - Gamepads come through the window's `poll` like the rest. A `PadId`
@@ -166,18 +220,39 @@ _ = win mut&.rumble(id, 0.5, 0.25, 0.2);    // low motor, high motor (0 to 1), s
 - `PadButton` names buttons by where they are, as SDL does: `.south` is
   Xbox A, PlayStation cross, Nintendo B. Sticks go from -1 to 1 (x to the
   right, y down), triggers from 0 to 1. No dead zone is applied.
+- `pad.kind` says what the pad is (`.xbox`, `.ps5`, `.switch_pro`,
+  `.joycon_pair`... from its USB vendor and product, else its name), and
+  `pad.label(.south)` what is written on a button ("A", "Cross", "B"),
+  `pad.axis_label(.left_trigger)` a trigger's name ("LT", "L2", "ZL"),
+  for a game that says which button to press.
 - While the window doesn't have the focus, its buttons are up and its
   sticks at rest (as with keys); with the focus back, they are as held.
+- Sony's and Nintendo's pads (DualSense and Edge, DualShock 4, Switch
+  Pro Controller, Joy-Cons) are driven by media itself over HID on Linux
+  and Windows (`platform/hid.nox`, drivers in `platform/hid/`), as SDL's
+  HIDAPI drivers do: their motion sensors (`pad.motion`; a Joy-Con
+  pair's right one in `pad.motion2`), touchpads (`pad.touches`), battery,
+  light, player lights, the DualSense's adaptive triggers
+  (`TriggerEffect`: resistance, weapon, vibration) and Nintendo's HD
+  rumble (a frequency and a strength for each band, each side). A left
+  and a right Joy-Con are one pad (`.joycon_pair`), one alone a pad of its
+  own. The transport is hidraw on Linux (`platform/hidraw.nox`; it needs
+  the rights to /dev/hidraw*, which Steam's udev rules give: without
+  them these pads go through evdev, buttons and sticks only) and hid.dll
+  on Windows (`platform/hidwin.nox`). The drivers are tested on made-up
+  reports (`tests/hid_test.nox`), not yet on real pads.
 - Linux: evdev, as the kernel's drivers report pads (xpad for Xbox pads,
   hid-playstation, hid-nintendo), plugged in and out through inotify on
   /dev/input; reading them needs the seat's rights (systemd gives them to
   the person logged in). Pads that need a mapping database (most cheap
   generic ones) aren't taken yet.
 - Windows: XInput, Xbox pads and those that act like one, four at most;
-  the guide button isn't reported. PlayStation and Nintendo pads would
-  need raw HID (later).
+  the guide button isn't reported. PlayStation and Nintendo pads: HID
+  (above).
 - Page: the Gamepad API, which shows a pad only after one of its buttons
   is pressed; `rumble` uses `vibrationActuator` where the browser has it.
+  No motion, touch positions, lights or trigger effects there (WebHID
+  could give them, later).
 - Not run on real pads yet on Linux and Windows (no input devices where
   this was written); the page and the state are tested with made-up pads
   (`tests/pads_test.nox`, `tests/page-test.mjs`).
@@ -195,6 +270,69 @@ typed: no `void *` and no C callback in the program. On the desktop it
 runs on the library's sound thread, so what it shares with the program
 must be safe to share (atomics, a lock, a queue); in a page it runs
 between frames.
+
+`.device` picks another output than the system's default, by words in
+its name (any case). A DualSense plugged in by USB is also a four-channel
+sound card: its speaker or headphones on channels 1 and 2, its two
+haptic motors (left and right hand) on 3 and 4, so a game plays
+waveforms on them and they are felt, beyond what a rumble motor can do:
+
+```nox
+motors := try media.Speakers.open(.{ .device = media.DUALSENSE_SOUND, .channels = 4 }, feel mut&, Feel.render);
+```
+
+Desktop only; a page plays on its default device. On Linux, when a sound
+server runs (PipeWire or PulseAudio, both speak PulseAudio's protocol,
+which media talks itself over its socket), the words pick one of the
+server's devices by its description or name, and the sound goes through
+the server (ALSA's `pulse` or `pipewire` plugin), so other programs keep
+playing; with no server, ALSA picks the card by name. Windows: the
+WASAPI endpoint. Over Bluetooth the haptics travel inside
+the pad's own reports instead: not done yet. Not tried on a real
+DualSense yet.
+
+The mixer (`media.Mixer`, which is `media.sound.Mixer`, all Nox) plays
+sounds in memory together: each voice with its volume, pan (constant
+power), pitch (resampled from the clip's own rate), looping and pause;
+stops and pauses fade in 5 ms, so nothing clicks. The program's threads
+ask and the sound thread mixes: they share a ring of commands and a word
+per voice, no lock the sound thread waits on.
+
+```nox
+mixer := media.Mixer.new(48000, 2);
+speakers := try media.Speakers.open(.{ }, mixer mut&, media.Mixer.render);
+clip := try media.sound.decode(a, bytes);      // WAV, FLAC, Ogg Vorbis
+id := mixer mut&.play(clip&, .{ .volume = 0.8, .pan = -0.5 });  // null: no voice free
+if id? => v: { mixer mut&.set_pitch(v, 1.5) }
+```
+
+A clip must stay where it is while a voice plays it. 64 voices.
+
+A microphone works the same way the other way round: `capture(state,
+block)` gets each block heard (interleaved, -1 to 1), on the sound thread
+on the desktop and between frames in a page:
+
+```nox
+mic := try media.Microphone.open(.{ .channels = 1 }, ear mut&, Ear.heard);
+defer mic mut&.close();
+```
+
+Linux: ALSA (`snd_pcm_readi`); Windows: WASAPI's capture client; a page:
+`getUserMedia` and an audio worklet (the browser asks the person, and
+which microphone, so `.device` is refused there).
+
+`media.sound_devices(out mut&[..], input)` lists the speakers (or
+microphones) there are, `.name()` to give `.device`, `.default` on what
+null opens. Linux: the sound server's devices as the sound settings name
+them (monitors left out), or with no server "Default" then each ALSA card
+that has one (as `aplay -l`); Windows: the endpoints as the sound
+settings name them; a page: what the browser tells, names only once the
+page may use the microphone.
+
+A window gets `.sound_devices` when speakers or microphones come or go:
+ask again then. Linux: inotify on `/dev/snd`; Windows:
+`WM_DEVICECHANGE` (after the program has listed them once, settled for
+400 ms); a page: the browser's `devicechange`.
 
 ### One loop everywhere
 
@@ -305,11 +443,11 @@ Windows and in a page:
 
 | Program | What it shows |
 |---|---|
-| `testers/gamepad.nox` | The controller drawn on screen, lighting up as it's used: buttons, the d-pad, both sticks with their recent path, how far each trigger is pulled. It rumbles each motor alone or both, and labels the face buttons Xbox, PlayStation or Nintendo style. |
+| `testers/gamepad.nox` | The controller drawn on screen, lighting up as it's used: buttons, the d-pad, both sticks with their recent path, how far each trigger is pulled. It rumbles each motor alone or both, and draws and labels it Xbox, PlayStation or Nintendo style (`pad.kind`), and shows what the pad has beyond that: motion, touchpad fingers, battery, light colour, player lights, trigger feel, HD rumble, and a wired DualSense's haptics (tap, buzz, a sweep from hand to hand). |
 | `testers/keyboard.nox` | A whole keyboard, ANSI or ISO (it switches itself when the key beside left Shift is pressed). Keys light up while held and stay marked once tested. Once a key has typed something, its cap shows what it types on your layout. Below: the text typed, and the last key with its modifiers. |
-| `testers/mouse.nox` | A play area where the pointer leaves a trail and clicks ripple out in each button's colour. A mouse drawn beside it lights its buttons and turns its wheel. Also: click counts, the pointer's speed, and capture (moves as distances, shown by a cursor of its own). |
-| `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. |
-| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, and what happened lately. Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
+| `testers/mouse.nox` | A play area where the pointer leaves a trail and clicks ripple out in each button's colour. A mouse drawn beside it lights its buttons and turns its wheel. Also: click counts (and double or triple clicks), the pointer's speed, capture (moves as distances, shown by a cursor of its own), and every pointer shape, shown while over its name. |
+| `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
+| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, and what happened lately (moves and the pointer coming and going too). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
 
 ```sh
 nox run testers/gamepad.nox
@@ -333,9 +471,10 @@ headless Chrome and keeps a picture of it.
 - `media.nox`: what programs import; picks the backend for the target.
 - `platform/types.nox`: `Key`, `Button`, `Mods`, `Event`, options, `WindowHandle`, `MediaError`.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
-- `platform/x11.nox`, `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
+- `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`: Windows.
 - `platform/pads.nox`: gamepads as every backend keeps them (events while focused).
+- `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox`, `qoi.nox`, `bmp.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`).
@@ -357,6 +496,19 @@ headless Chrome and keeps a picture of it.
   GPOS kerning; the kern table and composite glyphs with DejaVu Sans, and the
   whole of Inter, when the system has them.
 - `tests/pads_test.nox`: gamepad state and evdev's codes, from made-up input.
+- `tests/hid_test.nox`: the HID drivers on made-up reports (DualSense,
+  DualShock 4, Switch Pro, a Joy-Con), and the output reports they write.
+- `tests/cursor_test.nox`: the cursor-theme reader on made-up Xcursor
+  files (sizes, animations, damaged files) and X resources.
+- `tests/mixer_test.nox`: the mixer on blocks rendered by hand: pan,
+  other rates and pitch, looping, stop and pause fades, volumes, voices
+  reused, a full ring.
+- `tests/pulse_test.nox`: PulseAudio's device lists and server info,
+  written by hand, read back (descriptions, channels, defaults, monitors
+  left out).
+- `tests/ime_test.nox`: D-Bus messages written and read back, IBus's
+  address file, and the input context against a pretend IBus on a socket
+  pair (keys taken or not, chosen text, composition, keys handed back).
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
 
@@ -375,6 +527,11 @@ default device to a file:
 ```
 pcm.!default { type file slave.pcm "null" file "/tmp/out.raw" format "raw" }
 ```
+
+Input methods on Linux with a real IBus: `eval $(dbus-launch --sh-syntax)`,
+`DISPLAY=:7 ibus-daemon -d -x -r`, then an engine (`ibus engine hangul`,
+with `gsettings set org.freedesktop.ibus.engine.hangul initial-input-mode
+hangul`) and keys from `xdotool type gks` (한).
 
 ## Licence
 

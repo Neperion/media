@@ -1,0 +1,582 @@
+// A small D-Bus client, all in Nox: a connection over a Unix socket
+// (EXTERNAL authentication, as every desktop bus takes), method calls
+// and their replies, and signals. Messages are read and written in the
+// D-Bus wire format (little-endian), only the types media's users need:
+// integers, booleans, strings, object paths, signatures, arrays, structs,
+// dictionaries and variants. Linux input methods (ibus.nox) speak it.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+evdev := import("evdev.nox");
+clock := import("clock.nox");
+
+export {
+    Bus,
+    Message,
+    Writer,
+    Reader,
+    CALL,
+    REPLY,
+    ERROR,
+    SIGNAL,
+    encode_call,
+    encode,
+    whole_length,
+    parse,
+}
+
+Bytes := std.List(u8);
+
+extern socket: proc(domain: c.int, kind: c.int, protocol: c.int) -> c.int;
+extern connect: proc(fd: c.int, address: [*]u8, length: u32) -> c.int;
+extern getuid: proc() -> u32;
+extern close: proc(fd: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+
+CALL: u8 = 1;
+REPLY: u8 = 2;
+ERROR: u8 = 3;
+SIGNAL: u8 = 4;
+
+// ---------------------------------------------------------------- writing
+
+// A message's body (or its header fields) being written: each value at
+// its alignment from the start, as D-Bus lays them out.
+Writer := struct {
+    bytes: Bytes = .{ },
+};
+
+Writer.drop := proc(this: *mut Self) {
+    this*.bytes mut&.drop(std.heap.allocator);
+};
+
+Writer.align := proc(this: *mut Self, n: usize) {
+    while this*.bytes.elems.len % n != 0 { this.byte(0) }
+};
+
+Writer.byte := proc(this: *mut Self, v: u8) {
+    _ = this*.bytes mut&.append(std.heap.allocator, v);
+};
+
+Writer.u32 := proc(this: *mut Self, v: u32) {
+    this.align(4);
+    for shift: in [u32.from(0), 8, 16, 24] { this.byte(u8.truncate(v >> shift)) }
+};
+
+Writer.i32 := proc(this: *mut Self, v: i32) {
+    this.u32(u32.bitcast(v));
+};
+
+Writer.boolean := proc(this: *mut Self, v: bool) {
+    this.u32(1 if v else 0);
+};
+
+// A string or an object path: its length, its bytes, a 0.
+Writer.text := proc(this: *mut Self, v: *[]u8) {
+    this.u32(u32.from(v.len));
+    _ = this*.bytes mut&.extend(std.heap.allocator, v);
+    this.byte(0);
+};
+
+// A signature: its length in a byte, its letters, a 0.
+Writer.signature := proc(this: *mut Self, v: *[]u8) {
+    this.byte(u8.truncate(v.len));
+    _ = this*.bytes mut&.extend(std.heap.allocator, v);
+    this.byte(0);
+};
+
+// A whole method call: the fixed header, the header fields, the body.
+encode_call := proc(out: *mut Writer, serial: u32, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) {
+    encode(out, CALL, serial, 0, destination, path, interface, member, signature, body);
+};
+
+// A whole message of any kind (`reply_to`: 0 for calls and signals).
+encode := proc(out: *mut Writer, kind: u8, serial: u32, reply_to: u32, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) {
+    out.byte('l');
+    out.byte(kind);
+    out.byte(0);                // flags
+    out.byte(1);                // the protocol's version
+    out.u32(u32.from(body.len));
+    out.u32(serial);
+    // a(yv): the fields' length, then each, aligned to 8
+    fields := Writer{ };
+    defer fields mut&.drop();
+    field := proc(w: *mut Writer, code: u8, kind: u8, value: *[]u8) {
+        w.align(8);
+        w.byte(code);
+        letter := [kind];
+        w.signature(letter&[0..]);
+        if kind == 'g' { w.signature(value) } else { w.text(value) }
+    };
+    if path.len > 0 { field(fields mut&, 1, 'o', path) }
+    if interface.len > 0 { field(fields mut&, 2, 's', interface) }
+    if member.len > 0 { field(fields mut&, 3, 's', member) }
+    if reply_to != 0 {
+        fields mut&.align(8);
+        fields mut&.byte(5);
+        fields mut&.signature("u"&);
+        fields mut&.u32(reply_to);
+    }
+    if destination.len > 0 { field(fields mut&, 6, 's', destination) }
+    if signature.len > 0 { field(fields mut&, 8, 'g', signature) }
+    // the fields start at 16 (already 8-aligned): their offsets match
+    out.u32(u32.from(fields.bytes.elems.len));
+    _ = out*.bytes mut&.extend(std.heap.allocator, fields.bytes.elems);
+    out.align(8);
+    _ = out*.bytes mut&.extend(std.heap.allocator, body);
+};
+
+// ---------------------------------------------------------------- reading
+
+// Values read from a message's body, in order; past the end (a damaged
+// message) every read gives zeros and `ok` turns false.
+Reader := struct {
+    bytes: *[]u8,
+    at: usize = 0,
+    ok: bool = true,
+};
+
+Reader.align := proc(this: *mut Self, n: usize) {
+    while this*.at % n != 0 { this*.at += 1 }
+};
+
+Reader.byte := proc(this: *mut Self) -> u8 {
+    if this*.at >= this*.bytes.len {
+        this*.ok = false;
+        return 0;
+    }
+    v := this*.bytes[this*.at]*;
+    this*.at += 1;
+    return v;
+};
+
+Reader.u32 := proc(this: *mut Self) -> u32 {
+    this.align(4);
+    if this*.at + 4 > this*.bytes.len {
+        this*.ok = false;
+        this*.at = this*.bytes.len;
+        return 0;
+    }
+    b := this*.bytes;
+    at := this*.at;
+    this*.at += 4;
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8 | u32.from(b[at + 2]*) << 16 | u32.from(b[at + 3]*) << 24;
+};
+
+Reader.i32 := proc(this: *mut Self) -> i32 {
+    return i32.bitcast(this.u32());
+};
+
+Reader.boolean := proc(this: *mut Self) -> bool {
+    return this.u32() != 0;
+};
+
+Reader.text := proc(this: *mut Self) -> *[]u8 {
+    n := usize.from(this.u32());
+    if this*.at + n + 1 > this*.bytes.len {
+        this*.ok = false;
+        this*.at = this*.bytes.len;
+        return ""&;
+    }
+    v := this*.bytes[this*.at..this*.at + n];
+    this*.at += n + 1;
+    return v;
+};
+
+Reader.signature := proc(this: *mut Self) -> *[]u8 {
+    n := usize.from(this.byte());
+    if this*.at + n + 1 > this*.bytes.len {
+        this*.ok = false;
+        this*.at = this*.bytes.len;
+        return ""&;
+    }
+    v := this*.bytes[this*.at..this*.at + n];
+    this*.at += n + 1;
+    return v;
+};
+
+// The alignment of a value of the type that `signature` starts with.
+alignment := proc(kind: u8) -> usize {
+    switch kind {
+        'y', 'g', 'v' do { return 1 }
+        'n', 'q' do { return 2 }
+        'x', 't', 'd', '(', '{' do { return 8 }
+        else { return 4 }
+    }
+};
+
+// Where the single complete type at the start of `signature` ends.
+type_end := proc(signature: *[]u8, from: usize) -> usize {
+    if from >= signature.len { return signature.len }
+    k := signature[from]*;
+    if k == 'a' { return type_end(signature, from + 1) }
+    if k == '(' or k == '{' {
+        close: u8 = ')' if k == '(' else '}';
+        at := from + 1;
+        while at < signature.len and signature[at]* != close { at = type_end(signature, at) }
+        return std.math.min(at + 1, signature.len);
+    }
+    return from + 1;
+};
+
+// Steps over one value of the single complete type `kind`.
+Reader.skip := proc(this: *mut Self, kind: *[]u8) {
+    if kind.len == 0 or !this*.ok { return }
+    k := kind[0]*;
+    switch k {
+        'y' do { _ = this.byte() }
+        'n', 'q' do {
+            this.align(2);
+            this*.at += 2;
+        }
+        'b', 'i', 'u', 'h' do { _ = this.u32() }
+        'x', 't', 'd' do {
+            this.align(8);
+            this*.at += 8;
+        }
+        's', 'o' do { _ = this.text() }
+        'g' do { _ = this.signature() }
+        'v' do {
+            inner := this.signature();
+            this.skip(inner);
+        }
+        'a' do {
+            n := usize.from(this.u32());
+            this.align(alignment(kind[1]* if kind.len > 1 else 'y'));
+            this*.at += n;
+        }
+        '(', '{' do {
+            this.align(8);
+            at: usize = 1;
+            while at < kind.len - 1 and this*.ok {
+                end := type_end(kind, at);
+                this.skip(kind[at..end]);
+                at = end;
+            }
+        }
+        else { this*.ok = false }
+    }
+    if this*.at > this*.bytes.len {
+        this*.ok = false;
+        this*.at = this*.bytes.len;
+    }
+};
+
+// A message as read: its kind, serials, header fields and body (slices
+// of `bytes`, which it owns).
+Message := struct {
+    bytes: *mut []u8,
+    kind: u8 = 0,
+    serial: u32 = 0,
+    reply_to: u32 = 0,
+    path: *[]u8 = ""&,
+    interface: *[]u8 = ""&,
+    member: *[]u8 = ""&,
+    signature: *[]u8 = ""&,
+    body: *[]u8 = ""&,
+};
+
+Message.free := proc(this: *mut Self) {
+    std.heap.allocator.free(this*.bytes);
+};
+
+// The body's reader.
+Message.reader := proc(this: *Self) -> Reader {
+    return .{ .bytes = this*.body };
+};
+
+// How long the message at the start of `bytes` is, once its first 16
+// bytes are there (0 when they aren't yet; null when it can't be one).
+whole_length := proc(bytes: *[]u8) -> ?usize {
+    if bytes.len < 16 { return 0 }
+    if bytes[0]* != 'l' { return null }        // big-endian peers: not here
+    r := Reader{ .bytes = bytes[0..16] };
+    r.at = 4;
+    body := usize.from(r mut&.u32());
+    _ = r mut&.u32();
+    fields := usize.from(r mut&.u32());
+    if body > 0x800_0000 or fields > 0x800_0000 { return null }
+    header := 16 + fields;
+    header += (8 - header % 8) % 8;
+    return header + body;
+};
+
+// The message in `bytes` (all of it), read into `out`; false if damaged.
+parse := proc(bytes: *mut []u8, out: *mut Message) -> bool {
+    out* = .{ .bytes = bytes };
+    r := Reader{ .bytes = bytes };
+    _ = r mut&.byte();
+    out*.kind = r mut&.byte();
+    _ = r mut&.byte();
+    _ = r mut&.byte();
+    body := usize.from(r mut&.u32());
+    out*.serial = r mut&.u32();
+    fields := usize.from(r mut&.u32());
+    end := std.math.min(16 + fields, bytes.len);
+    while r.at < end and r.ok {
+        r mut&.align(8);
+        if r.at >= end { break }
+        code := r mut&.byte();
+        kind := r mut&.signature();
+        switch code {
+            1 do { out*.path = r mut&.text() }
+            2 do { out*.interface = r mut&.text() }
+            3 do { out*.member = r mut&.text() }
+            5 do { out*.reply_to = r mut&.u32() }
+            8 do { out*.signature = r mut&.signature() }
+            else { r mut&.skip(kind) }
+        }
+    }
+    r.at = end;
+    r mut&.align(8);
+    if !r.ok or r.at + body > bytes.len { return false }
+    out*.body = bytes[r.at..r.at + body];
+    return true;
+};
+
+// ---------------------------------------------------------------- the bus
+
+Bus := struct {
+    fd: c.int = -1,
+    serial: u32 = 0,
+    inbox: Bytes = .{ },                    // read, not yet a whole message
+    kept: [16]?Message = [null].repeat(16), // signals that came while waiting for a reply
+    kept_count: usize = 0,
+};
+
+// Connects to the bus at `address` ("unix:path=/run/user/1000/bus" or
+// "unix:abstract=...", ';' between ones to try) and says hello.
+Bus.connect := proc(address: *[]u8) -> ?Self {
+    at: usize = 0;
+    while at < address.len {
+        end := at;
+        while end < address.len and address[end]* != ';' { end += 1 }
+        if open_unix(address[at..end])? => fd: {
+            bus := Self{ .fd = fd };
+            if bus mut&.authenticate() {
+                hello := bus mut&.call_wait("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "Hello"&, ""&, ""&, 1000);
+                if hello? => m: {
+                    copy := m;
+                    copy mut&.free();
+                    return bus;
+                }
+            }
+            bus mut&.close();
+        }
+        at = end + 1;
+    }
+    return null;
+};
+
+Bus.close := proc(this: *mut Self) {
+    if this*.fd >= 0 { _ = close(this*.fd) }
+    this*.fd = -1;
+    this*.inbox mut&.drop(std.heap.allocator);
+    this*.inbox = .{ };
+    for k: in this*.kept mut& {
+        if k*? => m: {
+            copy := m;
+            copy mut&.free();
+        }
+        k* = null;
+    }
+    this*.kept_count = 0;
+};
+
+// A "unix:" address's socket, connected.
+open_unix := proc(address: *[]u8) -> ?c.int {
+    if !address.starts_with("unix:"&) { return null }
+    path := value_of(address[5..], "path"&);
+    abstract := false;
+    if path == null {
+        path = value_of(address[5..], "abstract"&);
+        abstract = true;
+    }
+    name := path? orelse return null;
+    // sockaddr_un: the family (AF_UNIX), then the path; an abstract
+    // name starts with a 0 and isn't ended by one
+    where: [110]u8 = [0].repeat(110);
+    where[0] = 1;
+    from: usize = 3 if abstract else 2;
+    if from + name.len >= where.len { return null }
+    std.mem.copy(where mut&[from..from + name.len], name);
+    fd := socket(1, 1 | 0x80000, 0);                       // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+    if fd < 0 { return null }
+    if connect(fd, where&[0..].ptr, u32.from(from + name.len + (0 if abstract else 1))) < 0 {
+        _ = close(fd);
+        return null;
+    }
+    return fd;
+};
+
+// The value of `key=` in "key=value,key=value" (as written: the paths
+// buses use need no %XX escapes).
+value_of := proc(pairs: *[]u8, key: *[]u8) -> ?*[]u8 {
+    at: usize = 0;
+    while at < pairs.len {
+        end := at;
+        while end < pairs.len and pairs[end]* != ',' { end += 1 }
+        pair := pairs[at..end];
+        at = end + 1;
+        if pair.len > key.len and pair.starts_with(key) and pair[key.len]* == '=' {
+            return pair[key.len + 1..];
+        }
+    }
+    return null;
+};
+
+// EXTERNAL: "this process's user", which the bus checks on the socket.
+Bus.authenticate := proc(this: *mut Self) -> bool {
+    // the uid in decimal, from the last digit back
+    uid: [16]u8 = undefined;
+    first := uid.len;
+    left := getuid();
+    while true {
+        first -= 1;
+        uid[first] = u8.truncate(left % 10) + '0';
+        left /= 10;
+        if left == 0 { break }
+    }
+    digits := uid&[first..];
+    line: [64]u8 = undefined;
+    n: usize = 0;
+    put := proc(line: *mut [64]u8, n: *mut usize, text: *[]u8) {
+        std.mem.copy(line[n*..n* + text.len], text);
+        n* += text.len;
+    };
+    put(line mut&, n mut&, "\x00AUTH EXTERNAL "&);
+    hex := "0123456789abcdef"&;
+    for d: in digits {
+        line[n] = hex[usize.from(d* >> 4)]*;
+        line[n + 1] = hex[usize.from(d* & 15)]*;
+        n += 2;
+    }
+    put(line mut&, n mut&, "\r\n"&);
+    if !this.send(line&[0..n]) { return false }
+    // "OK <guid>\r\n"
+    answer: [128]u8 = undefined;
+    got: usize = 0;
+    while got < answer.len {
+        if !this.wait_readable(1000) { return false }
+        k := read(this*.fd, answer mut&[got..].ptr, 1);
+        if k <= 0 { return false }
+        got += 1;
+        if got >= 2 and answer[got - 2] == '\r' and answer[got - 1] == '\n' { break }
+    }
+    if got < 2 or !answer&[0..2].eq("OK"&) { return false }
+    return this.send("BEGIN\r\n"&);
+};
+
+Bus.send := proc(this: *mut Self, bytes: *[]u8) -> bool {
+    at: usize = 0;
+    while at < bytes.len {
+        k := write(this*.fd, bytes[at..].ptr, bytes.len - at);
+        if k <= 0 { return false }
+        at += usize.from(k);
+    }
+    return true;
+};
+
+Bus.wait_readable := proc(this: *Self, ms: i32) -> bool {
+    fds := [evdev.PollFd{ .fd = this*.fd, .events = evdev.POLLIN, .revents = 0 }];
+    return evdev.poll(fds mut&[0..].ptr, 1, c.int.from(ms)) > 0;
+};
+
+// Sends a method call; its serial, 0 when the bus is gone.
+Bus.call := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) -> u32 {
+    if this*.fd < 0 { return 0 }
+    this*.serial += 1;
+    out := Writer{ };
+    defer out mut&.drop();
+    encode_call(out mut&, this*.serial, destination, path, interface, member, signature, body);
+    if !this.send(out.bytes.elems) {
+        this.close();
+        return 0;
+    }
+    return this*.serial;
+};
+
+// A method call and its reply (or error), waiting `ms` at most; the
+// signals that come meanwhile are kept for `next`.
+Bus.call_wait := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8, ms: i32) -> ?Message {
+    serial := this.call(destination, path, interface, member, signature, body);
+    if serial == 0 { return null }
+    deadline := clock.seconds() + f64.from(ms) / 1000.0;
+    while true {
+        if this.read_message()? => m: {
+            if (m.kind == REPLY or m.kind == ERROR) and m.reply_to == serial {
+                if m.kind == ERROR {
+                    copy := m;
+                    copy mut&.free();
+                    return null;
+                }
+                return m;
+            }
+            if m.kind == SIGNAL and this*.kept_count < this*.kept.len {
+                this*.kept[this*.kept_count] = m;
+                this*.kept_count += 1;
+            } else {
+                copy := m;
+                copy mut&.free();
+            }
+            continue;
+        }
+        left := deadline - clock.seconds();
+        if left <= 0.0 or this*.fd < 0 { return null }
+        if !this.wait_readable(i32.from(left * 1000.0) + 1) { return null }
+        if !this.fill() { return null }
+    }
+    return null;
+};
+
+// The next message that came (signals kept first), without waiting.
+Bus.next := proc(this: *mut Self) -> ?Message {
+    if this*.kept_count > 0 {
+        m := this*.kept[0];
+        for i: in 1..this*.kept_count { this*.kept[i - 1] = this*.kept[i] }
+        this*.kept_count -= 1;
+        this*.kept[this*.kept_count] = null;
+        return m;
+    }
+    if this.read_message()? => m: { return m }
+    if this*.fd >= 0 and this.wait_readable(0) {
+        if !this.fill() { return null }
+        return this.read_message();
+    }
+    return null;
+};
+
+// Reads what the socket has into the inbox; false when it closed.
+Bus.fill := proc(this: *mut Self) -> bool {
+    chunk: [4096]u8 = undefined;
+    k := read(this*.fd, chunk mut&[0..].ptr, chunk.len);
+    if k <= 0 {
+        this.close();
+        return false;
+    }
+    _ = this*.inbox mut&.extend(std.heap.allocator, chunk&[0..usize.from(k)]);
+    return true;
+};
+
+// A whole message from the inbox, if one is there.
+Bus.read_message := proc(this: *mut Self) -> ?Message {
+    have := this*.inbox.elems;
+    sized := whole_length(have);
+    if sized == null {
+        this.close();                       // not D-Bus as we speak it
+        return null;
+    }
+    length := sized? orelse 0;
+    if length == 0 or have.len < length { return null }
+    a := std.heap.allocator;
+    bytes := a.alloc(u8, length).ok orelse return null;
+    std.mem.copy(bytes, have[0..length]);
+    this*.inbox mut&.remove_range(0, length);
+    m := Message{ .bytes = bytes };
+    if !parse(bytes, m mut&) {
+        a.free(bytes);
+        return null;
+    }
+    return m;
+};

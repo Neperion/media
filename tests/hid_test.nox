@@ -1,0 +1,244 @@
+// The HID drivers on made-up reports: what they read from a DualSense's,
+// a DualShock 4's, a Switch Pro Controller's and a Joy-Con's reports, and
+// the output reports they write.
+//
+//     nox run tests/hid_test.nox
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+device := import("../platform/hid/device.nox");
+sony := import("../platform/hid/sony.nox");
+nintendo := import("../platform/hid/nintendo.nox");
+
+static failed: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+near := proc(a: f32, b: f32) -> bool {
+    return std.math.abs(a - b) < 0.01;
+};
+
+down := proc(r: *device.Reading, b: types.PadButton) -> bool {
+    return r*.buttons[usize.from(types.PadButton.tag_of(b))];
+};
+
+has := proc(r: *device.Reading, b: types.PadButton) -> bool {
+    return r*.has[usize.from(types.PadButton.tag_of(b))];
+};
+
+axis := proc(r: *device.Reading, a: types.PadAxis) -> f32 {
+    return r*.axes[usize.from(types.PadAxis.tag_of(a))];
+};
+
+test_dualsense := proc() {
+    d := device.Device{ .kind = .ps5 };
+    out := device.Out{ };
+    // start-up: the calibration's feature report first
+    ask := sony.start(d mut&, 0.0, out mut&);
+    check(ask == device.Ask{ .feature = .{ .id = 0x05, .len = 41 } }, "DualSense asks for its calibration"&);
+    sony.feature(d mut&, ""&);              // none: the usual scales
+    check(d.ready, "ready"&);
+    // a USB report: id, then the state
+    r: [64]u8 = [0].repeat(64);
+    r[0] = 0x01;
+    r[1] = 255;                 // left x: right
+    r[2] = 0;                   // left y: up
+    r[3] = 128;
+    r[4] = 128;
+    r[5] = 255;                 // left trigger
+    r[8] = 0x22;                // cross, hat 2 (right)
+    r[9] = 0x01 | 0x10;         // L1, create
+    r[10] = 0x02 | 0x04;        // touchpad, mute
+    r[16] = 0x66;               // gyro x: 1638 (100 degrees a second)
+    r[17] = 0x06;
+    r[24] = 0x00;               // accel y: 8192 (1 g)
+    r[25] = 0x20;
+    r[33] = 0x01;               // a finger at (960, 540)
+    r[34] = 0xc0;
+    r[35] = 0xc3;
+    r[36] = 0x21;
+    r[37] = 0x80;               // the second: none
+    r[53] = 0x15;               // charging, level 5
+    got := device.Reading{ };
+    check(sony.input(d mut&, r&[..], 1.0, got mut&), "DualSense state report"&);
+    check(near(axis(got&, .left_x), 1.0) and near(axis(got&, .left_y), -1.0) and near(axis(got&, .left_trigger), 1.0), "DualSense sticks, trigger"&);
+    check(down(got&, .south) and down(got&, .dpad_right) and !down(got&, .dpad_up) and down(got&, .left_shoulder), "DualSense buttons"&);
+    check(down(got&, .back) and down(got&, .touchpad) and down(got&, .misc) and !down(got&, .guide), "DualSense create, touchpad, mute"&);
+    m := got.motion? orelse types.Motion{ };
+    check(near(m.gyro[0], 100.0 * device.DEG) and near(m.accel[1], device.G), "DualSense motion"&);
+    t := got.touches? orelse [types.Touch{ }, types.Touch{ }];
+    check(t[0].down and near(t[0].x, 0.5) and near(t[0].y, 0.5) and !t[1].down, "DualSense touch"&);
+    check(got.charging and near(got.battery, 0.55), "DualSense battery"&);
+    // Bluetooth: the same after two bytes
+    bt: [78]u8 = [0].repeat(78);
+    bt[0] = 0x31;
+    for i: in 1..64 { bt[i + 1] = r[i] }
+    got2 := device.Reading{ };
+    check(sony.input(d mut&, bt&[..], 1.0, got2 mut&) and down(got2&, .south) and near(axis(got2&, .left_x), 1.0), "DualSense Bluetooth report"&);
+    // output: rumble, light, player, a trigger's resistance
+    d.low = 1.0;
+    d.high = 0.5;
+    d.light = [255, 0, 128];
+    d.player = 2;
+    d.triggers[1] = .{ .resistance = .{ .start = 0.0, .strength = 1.0 } };
+    n := sony.output(d mut&, out mut&);
+    o := out.bytes&[0..n];
+    check(n == 63 and o[0]* == 0x02 and o[3]* == 128 and o[4]* == 255, "DualSense USB output: rumble"&);
+    check(o[45]* == 255 and o[46]* == 0 and o[47]* == 128 and o[44]* == 0x0a, "DualSense light, player lights"&);
+    check(o[11]* == 0x21 and o[12]* == 0xff and o[13]* == 0x03 and o[14]* == 0xff and o[17]* == 0x3f, "DualSense right trigger resistance"&);
+    check(o[22]* == 0x05, "DualSense left trigger off"&);
+    d.bluetooth = true;
+    n = sony.output(d mut&, out mut&);
+    o = out.bytes&[0..n];
+    crc := device.crc_bt(0xa2, o[0..74]);
+    check(n == 78 and o[0]* == 0x31 and o[2]* == 0x10 and o[5]* == 128 and o[46]* == 0x0a, "DualSense Bluetooth output"&);
+    check(u32.from(o[74]*) | u32.from(o[75]*) << 8 | u32.from(o[76]*) << 16 | u32.from(o[77]*) << 24 == crc, "its CRC"&);
+    // weapon and vibration
+    d.triggers[0] = .{ .weapon = .{ .start = 0.3, .end = 0.6, .strength = 1.0 } };
+    d.triggers[1] = .{ .vibration = .{ .start = 0.0, .strength = 1.0, .frequency = 40.0 } };
+    d.bluetooth = false;
+    _ = sony.output(d mut&, out mut&);
+    e := out.bytes&[0..];
+    check(e[22]* == 0x25 and e[23]* == u8.truncate((1 << 3) | (1 << 5)) and e[24]* == 0 and e[25]* == 7, "weapon"&);
+    check(e[11]* == 0x26 and e[20]* == 40, "vibration"&);
+};
+
+test_dualshock4 := proc() {
+    d := device.Device{ .kind = .ps4 };
+    out := device.Out{ };
+    ask := sony.start(d mut&, 0.0, out mut&);
+    check(ask == device.Ask{ .feature = .{ .id = 0x02, .len = 37 } }, "DualShock 4 on USB asks 0x02"&);
+    sony.feature(d mut&, ""&);
+    r: [64]u8 = [0].repeat(64);
+    r[0] = 0x01;
+    r[1] = 128;
+    r[2] = 128;
+    r[3] = 0;                   // right x: left
+    r[4] = 128;
+    r[5] = 0x80 | 0x08;         // triangle, no hat
+    r[6] = 0x02 | 0x20;         // R1, options
+    r[7] = 0x01;                // PS
+    r[9] = 128;                 // right trigger
+    r[30] = 0x10 | 0x0b;        // cable, full
+    r[35] = 0x00;               // a finger at (1919, 0)
+    r[36] = 0x7f;
+    r[37] = 0x07;
+    r[38] = 0x00;
+    r[39] = 0x80;
+    got := device.Reading{ };
+    check(sony.input(d mut&, r&[..], 1.0, got mut&), "DualShock 4 state report"&);
+    check(down(got&, .north) and down(got&, .right_shoulder) and down(got&, .start) and down(got&, .guide), "DualShock 4 buttons"&);
+    check(!down(got&, .dpad_up) and !down(got&, .dpad_left) and near(axis(got&, .right_x), -1.0) and near(axis(got&, .right_trigger), 128.0 / 255.0), "DualShock 4 axes, hat"&);
+    t := got.touches? orelse [types.Touch{ }, types.Touch{ }];
+    check(t[0].down and near(t[0].x, 1.0) and near(t[0].y, 0.0), "DualShock 4 touch"&);
+    check(!got.charging and near(got.battery, 1.0), "DualShock 4 battery"&);
+    d.low = 1.0;
+    d.light = [1, 2, 3];
+    n := sony.output(d mut&, out mut&);
+    o := out.bytes&[0..n];
+    check(n == 32 and o[0]* == 0x05 and o[5]* == 255 and o[6]* == 1 and o[8]* == 3, "DualShock 4 USB output"&);
+};
+
+test_switch := proc() {
+    // silence, and full strength at the usual frequencies
+    q := nintendo.rumble_bytes(160.0, 0.0, 320.0, 0.0);
+    check(q[0] == 0x00 and q[1] == 0x01 and q[2] == 0x40 and q[3] == 0x40, "Switch rumble: silence"&);
+    loud := nintendo.rumble_bytes(160.0, 1.0, 320.0, 1.0);
+    check(loud[0] == 0x00 and loud[1] == 0xc9 and loud[2] == 0x40 and loud[3] == 0x72, "Switch rumble: full"&);
+    // Bluetooth start-up: straight to the subcommands
+    d := device.Device{ .kind = .switch_pro, .bluetooth = true };
+    out := device.Out{ };
+    ask := nintendo.start(d mut&, 0.0, out mut&);
+    check(ask == device.Ask{ .write = 49 } and out.bytes[0] == 0x01 and out.bytes[10] == 0x10 and out.bytes[11] == 0x20 and out.bytes[12] == 0x60 and out.bytes[15] == 0x18, "Switch asks for its motion calibration"&);
+    check(nintendo.start(d mut&, 0.05, out mut&) == device.Ask{ .nothing }, "and waits for the reply"&);
+    // the reply: accelerometer origin 0, sensitivity 16384; gyro origin 10, sensitivity 13381
+    reply: [64]u8 = [0].repeat(64);
+    reply[0] = 0x21;
+    reply[3] = 0x00;
+    reply[13] = 0x90;
+    reply[14] = 0x10;
+    reply[15] = 0x20;
+    reply[16] = 0x60;
+    reply[19] = 0x18;
+    for i: in 0..3 {
+        reply[20 + 6 + i * 2] = 0x00;
+        reply[20 + 7 + i * 2] = 0x40;
+        reply[20 + 12 + i * 2] = 10;
+        reply[20 + 18 + i * 2] = u8.truncate(13381);
+        reply[20 + 19 + i * 2] = u8.truncate(13381 >> 8);
+    }
+    got := device.Reading{ };
+    _ = nintendo.input(d mut&, reply&[..], 0.06, got mut&);
+    check(d.stage == 5 and d.awaiting == 0 and near(d.gyro_bias[0], 10.0), "the calibration read, on to the next step"&);
+    // the factory stick calibration: left above 1600/1500, middle 2000/2100, below 1400/1300
+    ask = nintendo.start(d mut&, 0.07, out mut&);
+    check(out.bytes[11] == 0x3d, "then the sticks'"&);
+    pack := proc(a: u32, b: u32, into: *mut []u8) {
+        into[0]* = u8.truncate(a);
+        into[1]* = u8.truncate(a >> 8) | u8.truncate(b << 4);
+        into[2]* = u8.truncate(b >> 4);
+    };
+    reply[15] = 0x3d;
+    reply[19] = 0x12;
+    pack(1600, 1500, reply mut&[20..23]);
+    pack(2000, 2100, reply mut&[23..26]);
+    pack(1400, 1300, reply mut&[26..29]);
+    pack(2048, 2048, reply mut&[29..32]);     // right: middle, below, above
+    pack(1000, 1000, reply mut&[32..35]);
+    pack(1000, 1000, reply mut&[35..38]);
+    _ = nintendo.input(d mut&, reply&[..], 0.08, got mut&);
+    check(d.stick_centre[0] == 2000.0 and d.stick_plus[1] == 1500.0 and d.stick_minus[0] == 1400.0 and d.stick_centre[2] == 2048.0, "stick calibration"&);
+    // through the other steps by their replies
+    for _ in 0..6 {
+        _ = nintendo.start(d mut&, 0.1, out mut&);
+        reply[14] = out.bytes[10];
+        _ = nintendo.input(d mut&, reply&[..], 0.1, got mut&);
+    }
+    _ = nintendo.start(d mut&, 0.2, out mut&);
+    check(d.ready, "Switch started"&);
+    // a full report: A, home, left stick right and up, ZR
+    r: [49]u8 = [0].repeat(49);
+    r[0] = 0x30;
+    r[2] = 0x80 | 0x10;         // level 4 (full), charging
+    r[3] = 0x08 | 0x80;         // A, ZR
+    r[4] = 0x10;                // home
+    pack(3600, 3600, r mut&[6..9]);         // left: 2000 + 1600, 2100 + 1500
+    pack(2048, 2048, r mut&[9..12]);
+    r[37 + 6] = u8.truncate(13381 - 13371 + 10 + 13371 / 2);       // (gyro x: some)
+    r[37 + 2] = 0x00;           // accel y: 4096: 0.25 of the range of 4 g
+    r[37 + 3] = 0x10;
+    got = device.Reading{ };
+    check(nintendo.input(d mut&, r&[..], 1.0, got mut&), "Switch state report"&);
+    check(down(got&, .east) and !down(got&, .south) and down(got&, .guide) and near(axis(got&, .right_trigger), 1.0), "Switch buttons"&);
+    check(near(axis(got&, .left_x), 1.0) and near(axis(got&, .left_y), -1.0) and near(axis(got&, .right_x), 0.0), "Switch sticks"&);
+    check(near(got.battery, 1.0) and got.charging, "Switch battery"&);
+    m := got.motion? orelse types.Motion{ };
+    check(near(m.accel[0], -device.G), "Switch accelerometer, turned"&);
+    // player lights then rumble
+    d.player = 3;
+    n := nintendo.output(d mut&, out mut&);
+    check(n == 49 and out.bytes[0] == 0x01 and out.bytes[10] == 0x30 and out.bytes[11] == 0x07, "Switch player lights"&);
+    d.hd_on = true;
+    d.hd = [[160.0, 0.0, 320.0, 0.0], [160.0, 1.0, 320.0, 1.0]];
+    n = nintendo.output(d mut&, out mut&);
+    check(out.bytes[0] == 0x10 and out.bytes[3] == 0x01 and out.bytes[7] == 0xc9 and out.bytes[9] == 0x72, "Switch HD rumble per side"&);
+    // a left Joy-Con speaks only for its half
+    j := device.Device{ .kind = .joycon_left, .bluetooth = true };
+    got = device.Reading{ };
+    r[5] = 0x02 | 0x20;         // up, SL
+    _ = nintendo.input(j mut&, r&[..], 1.0, got mut&);
+    check(down(got&, .dpad_up) and down(got&, .left_paddle2) and !has(got&, .south) and !got.has_axis[2], "a left Joy-Con's half"&);
+};
+
+main := proc() -> i32 {
+    test_dualsense();
+    test_dualshock4();
+    test_switch();
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

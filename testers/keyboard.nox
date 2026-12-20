@@ -152,6 +152,7 @@ App := struct {
     last_learnable: u16 = 0,                    // the last key down, while no modifier is held
     typed: [400]u8 = [0].repeat(400),
     typed_len: usize = 0,
+    caret: [4]f32 = [0.0, 0.0, 0.0, 0.0],      // told to input methods (window pixels)
     // the pictures' boxes
     title_box: u32 = 0,
     board_box: u32 = 0,
@@ -374,9 +375,15 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
         _ = inner&.bytes(x, base, size, .regular, L.text, text);
     }
     blink := f32.from(s*.now * 1.8) - f32.from(i32.from(s*.now * 1.8));
+    cx := (x + width + 2.0) if this*.typed_len > 0 else 14.0;
     if blink < 0.55 {
-        cx := (x + width + 2.0) if this*.typed_len > 0 else 14.0;
         tc&.rect(cx, th / 2.0 - 14.0, 2.0, 28.0, 1.0, L.accent);
+    }
+    // input methods (Chinese, Japanese, Korean...) show their choices by it
+    caret := [tr.x + cx * k, tr.y + (th / 2.0 - 14.0) * k, 2.0 * k, 28.0 * k];
+    if caret[0] != this*.caret[0] or caret[1] != this*.caret[1] or caret[3] != this*.caret[3] {
+        this*.caret = caret;
+        this*.shell.win mut&.text_input(media.TextInput{ .area = caret });
     }
     // the last key, big, with its modifiers
     lr := s.rect_of(this*.last_box);

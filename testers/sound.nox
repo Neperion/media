@@ -1,7 +1,9 @@
 // Sound tester: a test sound in the left speaker, the right one or both,
 // a tone generator (sine, square, saw, triangle, noise; pitch and volume),
-// a two-octave piano (the mouse or the keyboard: A W S E D F T G ...), and
-// what the speakers get, live: a scope and a level for each channel.
+// a two-octave piano (the mouse or the keyboard: A W S E D F T G ...),
+// what the speakers get, live: a scope and a level for each channel, the
+// mixer playing sounds made at start (panned as asked), the microphone
+// (its wave and level) and the sound devices there are.
 //
 //     nox run testers/sound.nox            (close the window to quit)
 std := import("std.nox");
@@ -65,6 +67,31 @@ Synth := struct {
     // what was played, for the scope (f32 bits)
     scope: [SCOPE][2]Atomic(u32) = [[Atomic(u32){ .raw = 0 }, Atomic(u32){ .raw = 0 }]].repeat(SCOPE),
     scope_at: Atomic(u32) = .{ .raw = 0 },
+    // sounds played by media's mixer, added to the synth's
+    mixer: media.Mixer = .{ .rate = 48000, .channels = 2 },
+};
+
+// What the microphone hears, kept for the window's thread: the last
+// samples (f32 bits, the first channel) and the loudest since last asked.
+EAR := 2048;
+Ear := struct {
+    ring: [EAR]Atomic(u32) = [Atomic(u32){ .raw = 0 }].repeat(EAR),
+    at: Atomic(u32) = .{ .raw = 0 },
+    peak: Atomic(u32) = .{ .raw = 0 },
+};
+
+// On the microphone's thread.
+Ear.heard := proc(this: *mut Self, block: *[]f32) {
+    at := this*.at&.load(.relaxed);
+    peak := f32.bitcast(this*.peak&.load(.relaxed));
+    n := block.len / 2;
+    for i: in 0..n {
+        v := block[2 * i]*;
+        this*.ring[usize.from(u32.wrapping.add(at, u32.from(i)) % EAR)] mut&.store(u32.bitcast(v), .relaxed);
+        peak = kit.maxf(peak, kit.maxf(v, -v));
+    }
+    this*.peak mut&.store(u32.bitcast(peak), .relaxed);
+    this*.at mut&.store(u32.wrapping.add(at, u32.from(n)), .release);
 };
 
 // From the window's thread.
@@ -120,9 +147,10 @@ Synth.render := proc(this: *mut Self, block: *mut []f32) {
     dt := 1.0 / RATE;
     at := this*.scope_at&.load(.relaxed);
     frames := block.len / 2;
+    this*.mixer mut&.render(block);
     for i: in 0..frames {
-        left: f32 = 0.0;
-        right: f32 = 0.0;
+        left: f32 = block[2 * i]*;
+        right: f32 = block[2 * i + 1]*;
         // the voices: a soft electric piano (a sine and its octave, fading)
         for v: in this*.voices mut& {
             if !v*.on { continue }
@@ -202,6 +230,27 @@ App := struct {
     shell: kit.Shell,
     synth: Synth = .{ },
     speakers: ?media.Speakers = null,
+    // the mixer's sounds and its last voices
+    clips: [3]media.sound.Sound = undefined,      // they stay here while voices play them
+    clips_made: usize = 0,
+    voices: [16]?media.sound.VoiceId = [null].repeat(16),
+    next_voice: usize = 0,
+    pan: f32 = 0.5,             // 0 left, 1 right
+    pad_hit: [3]f64 = [-10.0, -10.0, -10.0],
+    // the microphone
+    ear: Ear = .{ },
+    microphone: ?media.Microphone = null,
+    listening: bool = false,
+    mic_problem: [96]u8 = [0].repeat(96),
+    mic_problem_len: usize = 0,
+    mic_peak: f32 = 0.0,
+    // the devices, looked at again when they change (`.sound_devices`)
+    outputs: [6]media.SoundDevice = undefined,
+    outputs_len: usize = 0,
+    inputs: [6]media.SoundDevice = undefined,
+    inputs_len: usize = 0,
+    devices_at: f64 = -10.0,
+    ear_box: u32 = 0,
     problem: [128]u8 = [0].repeat(128),
     problem_len: usize = 0,
     tone: bool = false,
@@ -260,6 +309,7 @@ App.step := proc(this: *mut Self) -> bool {
                     }
                 }
             }
+            .sound_devices do { this*.devices_at = -1.0 }
             .focus => on: do {
                 if !on {
                     for i: in 0..NOTES {
@@ -272,6 +322,13 @@ App.step := proc(this: *mut Self) -> bool {
         }
     }
     if s*.demo { demo(this) }
+    this.listen(this*.listening);
+    if this*.devices_at < 0.0 {
+        // at the start, and when the system says they changed
+        this*.devices_at = s*.now;
+        this*.outputs_len = media.sound_devices(this*.outputs mut&[..], false).len;
+        this*.inputs_len = media.sound_devices(this*.inputs mut&[..], true).len;
+    }
     // settings to the synth
     sy := this*.synth mut&;
     sy*.tone_on mut&.store(1 if this*.tone else 0, .relaxed);
@@ -302,6 +359,7 @@ App.step := proc(this: *mut Self) -> bool {
         sp mut&.close();
         this*.speakers = null;
     }
+    if !s*.running { this.listen(false) }
     return s.next();
 };
 
@@ -311,6 +369,49 @@ App.note := proc(this: *mut Self, note: u32, down: bool) {
     if this*.keys_down[i] == down { return }
     this*.keys_down[i] = down;
     this*.synth mut&.send(NOTE_ON if down else NOTE_OFF, note);
+};
+
+// Plays one of the mixer's sounds, panned as the slider says.
+App.pad := proc(this: *mut Self, which: usize) {
+    if which < this*.clips_made {
+        if this*.synth.mixer mut&.play(this*.clips[which]&, .{ .pan = this*.pan * 2.0 - 1.0, .volume = 0.8 })? => id: {
+            this*.voices[this*.next_voice] = id;
+            this*.next_voice = (this*.next_voice + 1) % this*.voices.len;
+        }
+    }
+    this*.pad_hit[which] = this*.shell.now;
+};
+
+// How many of the mixer's voices play.
+App.playing := proc(this: *Self) -> usize {
+    n: usize = 0;
+    for v: in this*.voices& {
+        if v*? => id: {
+            if this*.synth.mixer&.playing(id) { n += 1 }
+        }
+    }
+    return n;
+};
+
+// Opens or closes the microphone, as asked.
+App.listen := proc(this: *mut Self, on: bool) {
+    if on and this*.microphone == null and this*.mic_problem_len == 0 {
+        switch media.Microphone.open(.{ .channels = 2 }, this*.ear mut&, Ear.heard) {
+            .ok => m: do { this*.microphone = m }
+            .err => why: do {
+                text := f"{why.describe()}".write_to(this*.mic_problem mut&[..]).ok orelse this*.mic_problem&[0..0];
+                this*.mic_problem_len = text.len;
+            }
+        }
+    }
+    if !on {
+        if this*.microphone? => m: {
+            mic := m;
+            mic mut&.close();
+            this*.microphone = null;
+        }
+        this*.mic_problem_len = 0;
+    }
 };
 
 App.test := proc(this: *mut Self, pan: usize) {
@@ -362,10 +463,113 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 });
             });
         });
+        u.row(.{ .width = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .{ .fixed = 330.0 }, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.row(.{ .width = .grow, .align_y = .center }, proc() {
+                    u.heading("Mixer");
+                    u.spacer();
+                    playing := this.playing();
+                    u.label(f"{playing} playing");
+                });
+                u.row(.{ .width = .grow, .gap = 8.0 }, proc() {
+                    for name: in PADS&, i: usize in 0.. {
+                        u.box(.{ .width = .grow }, proc() {
+                            if u.button(f"{name*}") { this.pad(i) }
+                        });
+                    }
+                });
+                u.row(.{ .width = .grow, .gap = 10.0, .align_y = .center }, proc() {
+                    u.box(.{ .width = .{ .fixed = 40.0 } }, proc() { u.label("Pan") });
+                    _ = u.slider("pan"&, this*.pan mut&, 0.0, 1.0);
+                });
+            });
+            u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() {
+                    u.heading("Microphone");
+                    u.spacer();
+                    _ = u.checkbox("Listening", this*.listening mut&);
+                });
+                this*.ear_box = s.place("ear"&, .{ .width = .grow, .height = .grow });
+            });
+            u.box(kit.card(.{ .width = .{ .fixed = 300.0 }, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 4.0 }), proc() {
+                u.heading("Devices");
+                // two of each (the default first), and how many more
+                more: usize = 0;
+                for list: in [this*.outputs&[0..this*.outputs_len], this*.inputs&[0..this*.inputs_len]], k: in 0.. {
+                    side: *str = "Out"& if k == 0 else "In"&;
+                    shown: usize = 0;
+                    for pass: in [true, false] {
+                        for d: in list {
+                            if d*.default != pass { continue }
+                            if shown == 2 {
+                                more += 1;
+                                continue;
+                            }
+                            mark: *str = " (default)"& if d*.default and !d.name().eq("Default"&) else ""&;
+                            name := d.name();
+                            cut := short(name, 30);
+                            dots: *str = "..."& if cut < name.len else ""&;
+                            u.label(f"{side*}: {name[0..cut]#s}{dots*}{mark*}");
+                            shown += 1;
+                        }
+                    }
+                }
+                if more > 0 { u.label(f"and {more} more") }
+            });
+        });
         u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(14.0) }), proc() {
             this*.piano_box = s.place("piano"&, .{ .width = .grow, .height = .grow });
         });
     });
+};
+
+PADS := ["Kick"&, "Chime"&, "Hat"&];
+
+// The mixer's sounds, made at start: a kick (a falling sine), a chime
+// (bell partials fading) and a hat (short bright noise), mono 48 kHz.
+// how many bytes of `name` fit in `most` (not cutting a character)
+short := proc(name: *[]u8, most: usize) -> usize {
+    if name.len <= most { return name.len }
+    cut := most;
+    while cut > 0 and name[cut]* & 0xC0 == 0x80 { cut -= 1 }
+    return cut;
+};
+
+make_clips := proc(this: *mut App) {
+    a := std.heap.allocator;
+    lengths := [0.45, 1.6, 0.12];
+    for i: in 0..3 {
+        frames := u64.from(lengths[i] * 48000.0);
+        clip := media.sound.Sound.new(a, 48000, 1, frames).ok orelse return;
+        noise: u32 = 0x9e3779b9;
+        phase: f64 = 0.0;
+        for v: in clip.samples, n: in 0.. {
+            t := f64.from(n) / 48000.0;
+            switch i {
+                0 do {
+                    // 150 Hz falling to 45 Hz
+                    phase += (45.0 + 105.0 * math.exp(-t * 18.0)) / 48000.0;
+                    v* = f32.from(math.sin(phase * 6.283185307) * math.exp(-t * 7.0) * 0.9);
+                }
+                1 do {
+                    f := 880.0;
+                    x := math.sin(t * f * 6.283185307) + 0.5 * math.sin(t * f * 2.76 * 6.283185307) * math.exp(-t * 3.0) + 0.25 * math.sin(t * f * 5.4 * 6.283185307) * math.exp(-t * 6.0);
+                    v* = f32.from(x * math.exp(-t * 2.2) * 0.35 * math.min(t * 400.0, 1.0));
+                }
+                else {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    white := f64.from(noise & 0xffff) / 32768.0 - 1.0;
+                    // a crude high-pass: the difference of two samples
+                    v* = f32.from((white - phase) * math.exp(-t * 40.0) * 0.4);
+                    phase = white;
+                }
+            }
+        }
+        this*.clips[i] = clip;
+        this*.clips_made = i + 1;
+    }
 };
 
 // ---------------------------------------------------------------- the piano
@@ -481,6 +685,50 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
         tc&.label(w / 2.0, h - 16.0, 13.0, .bold, L.text.mix(rgb(0xffffff), on), .center, names[i]*);
     }
     draw_piano(this, c);
+    draw_ear(this, c);
+};
+
+// The microphone's wave and level (or why it can't listen).
+draw_ear := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    r := s.rect_of(this*.ear_box);
+    if r.w == 0.0 { return }
+    p := c.fit(r, r.w / k, r.h / k);
+    w := r.w / k;
+    h := r.h / k;
+    mw := w - 40.0;
+    p&.rect(0.0, 0.0, mw, h, 8.0, L.well);
+    if this*.mic_problem_len > 0 {
+        _ = p&.bytes(12.0, h / 2.0 + 4.0, 12.0, .regular, L.bad, this*.mic_problem&[0..this*.mic_problem_len]);
+        return;
+    }
+    if this*.microphone == null {
+        p&.label(mw / 2.0, h / 2.0 + 4.0, 12.0, .regular, L.dim, .center, "Tick Listening to hear the microphone");
+        this*.mic_peak = 0.0;
+        return;
+    }
+    ear := this*.ear&;
+    at := ear*.at&.load(.acquire);
+    shown: u32 = 1024;
+    area := p&.cut(0.0, 0.0, mw, h);
+    col := rgb(0x7fe0b0);
+    step := (mw - 16.0) / f32.from(shown);
+    prev_y := h / 2.0;
+    with i: u32 = 0 while i < shown {
+        v := f32.bitcast(ear*.ring[usize.from(u32.wrapping.add(u32.wrapping.sub(at, shown), i) % EAR)]&.load(.relaxed));
+        y := h / 2.0 - v * (h * 0.45);
+        if i > 0 { area&.line(8.0 + f32.from(i - 2) * step, prev_y, 8.0 + f32.from(i) * step, y, 1.6, col.fade(0.9)) }
+        prev_y = y;
+        i += 2;
+    }
+    // the level: what came since the last frame, falling slowly
+    heard := f32.bitcast(this*.ear.peak mut&.swap(0, .relaxed));
+    this*.mic_peak = kit.maxf(heard, this*.mic_peak - s*.dt * 0.8);
+    x := mw + 12.0;
+    p&.rect(x, 0.0, 26.0, h, 8.0, L.well);
+    fh := h * kit.clamp01(this*.mic_peak);
+    if fh > 2.0 { p&.rect_fade(x, h - fh, 26.0, fh, 8.0, col.mix(rgb(0xffffff), 0.25), col) }
 };
 
 // A speaker (two for "both"), with waves going out while it plays.
@@ -535,12 +783,12 @@ scope := proc(this: *mut App, c: *Canvas) {
     at := sy*.scope_at&.load(.acquire);
     shown: u32 = 960;           // 20 ms
     // a rising edge of the left channel in the older half
-    start := at - shown - 1200;
+    start := u32.wrapping.sub(at, shown + 1200);
     with i: u32 = 0 while i < 1200 {
-        a := sample(sy, start + i, 0);
-        b := sample(sy, start + i + 1, 0);
+        a := sample(sy, u32.wrapping.add(start, i), 0);
+        b := sample(sy, u32.wrapping.add(start, i + 1), 0);
         if a < 0.0 and b >= 0.0 {
-            start += i;
+            start = u32.wrapping.add(start, i);
             break;
         }
         i += 1;
@@ -555,7 +803,7 @@ scope := proc(this: *mut App, c: *Canvas) {
         prev_x: f32 = 8.0;
         prev_y := mid - sample(sy, start, ch) * (h * 0.22);
         with i: u32 = 2 while i <= shown {
-            v := sample(sy, start + i, ch);
+            v := sample(sy, u32.wrapping.add(start, i), ch);
             if kit.maxf(v, -v) > peaks[ch] { peaks[ch] = kit.maxf(v, -v) }
             x := 8.0 + f32.from(i) * step;
             y := mid - v * (h * 0.22);
@@ -598,6 +846,8 @@ demo := proc(this: *mut App) {
         this*.pitch = 0.42;
         this*.volume = 0.35;
         this.test(2);
+        this.pad(1);
+        this*.listening = true;
     }
     if this*.speakers == null {
         // no sound device: the synth runs here, for the picture
@@ -609,7 +859,8 @@ demo := proc(this: *mut App) {
 static app: App = undefined;
 
 main := proc() -> i32 {
-    app = .{ .shell = kit.Shell.open("Sound"&, [1080, 720])? orelse return 1 };
+    app = .{ .shell = kit.Shell.open("Sound"&, [1080, 800])? orelse return 1 };
+    make_clips(app mut&);
     switch media.Speakers.open(media.SoundOptions{ }, app.synth mut&, Synth.render) {
         .ok => sp: do { app.speakers = sp }
         .err => why: do {

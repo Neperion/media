@@ -1,0 +1,440 @@
+// The desktop's sound server on Linux, asked what speakers and
+// microphones it has: PulseAudio's own protocol, which PipeWire's
+// pipewire-pulse speaks too, read and written here in Nox (a Unix socket,
+// "tagstructs"). Only questions are asked; the sound itself goes through
+// ALSA's "pulse" (or "pipewire") device, named after what is found here,
+// so Bluetooth headsets and the names the desktop shows work too.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+
+export {
+    Device,
+    Reader,
+    devices,
+    parse_devices,
+    parse_defaults,
+}
+
+extern socket: proc(domain: c.int, kind: c.int, protocol: c.int) -> c.int;
+extern connect: proc(fd: c.int, address: [*]u8, length: u32) -> c.int;
+extern close: proc(fd: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern poll: proc(fds: [*mut]PollFd, count: c.ulong, timeout: c.int) -> c.int;
+
+PollFd := struct.ordered { fd: c.int, events: i16, revents: i16 };
+
+VERSION: u32 = 13;              // what we speak: the lists' entries have a fixed shape
+NO_INDEX: u32 = 0xffffffff;
+
+_ERROR: u32 = 0;
+REPLY: u32 = 2;
+AUTH: u32 = 8;
+SET_CLIENT_NAME: u32 = 9;
+GET_SERVER_INFO: u32 = 20;
+GET_SINK_INFO_LIST: u32 = 22;
+GET_SOURCE_INFO_LIST: u32 = 24;
+
+// A speaker or microphone as the server knows it.
+Device := struct {
+    name: [128]u8 = [0].repeat(128),        // the server's name for it ("alsa_output.usb-...")
+    name_len: usize = 0,
+    description: [128]u8 = [0].repeat(128), // what the desktop shows ("Speakers - Built-in Audio")
+    description_len: usize = 0,
+    channels: u32 = 0,
+    default: bool = false,
+};
+
+Device.name_text := proc(this: *Self) -> *[]u8 {
+    return this*.name&[0..this*.name_len];
+};
+
+Device.description_text := proc(this: *Self) -> *[]u8 {
+    return this*.description&[0..this*.description_len];
+};
+
+// ---------------------------------------------------------------- tagstructs
+
+Bytes := std.List(u8);
+
+Writer := struct {
+    bytes: Bytes = .{ },
+};
+
+Writer.drop := proc(this: *mut Self) {
+    this*.bytes mut&.drop(std.heap.allocator);
+};
+
+Writer.byte := proc(this: *mut Self, v: u8) {
+    _ = this*.bytes mut&.append(std.heap.allocator, v);
+};
+
+Writer.raw32 := proc(this: *mut Self, v: u32) {
+    for shift: in [u32.from(24), 16, 8, 0] { this.byte(u8.truncate(v >> shift)) }
+};
+
+Writer.u32 := proc(this: *mut Self, v: u32) {
+    this.byte('L');
+    this.raw32(v);
+};
+
+Writer.text := proc(this: *mut Self, v: *[]u8) {
+    this.byte('t');
+    _ = this*.bytes mut&.extend(std.heap.allocator, v);
+    this.byte(0);
+};
+
+Writer.arbitrary := proc(this: *mut Self, v: *[]u8) {
+    this.byte('x');
+    this.raw32(u32.from(v.len));
+    _ = this*.bytes mut&.extend(std.heap.allocator, v);
+};
+
+// Values read in order; past the end or on a surprise every read gives
+// zeros and `ok` turns false.
+Reader := struct {
+    bytes: *[]u8,
+    at: usize = 0,
+    ok: bool = true,
+};
+
+Reader.left := proc(this: *Self) -> usize {
+    return this*.bytes.len - this*.at;
+};
+
+Reader.take := proc(this: *mut Self, n: usize) -> *[]u8 {
+    if !this*.ok or this.left() < n {
+        this*.ok = false;
+        return ""&;
+    }
+    v := this*.bytes[this*.at..this*.at + n];
+    this*.at += n;
+    return v;
+};
+
+Reader.raw32 := proc(this: *mut Self) -> u32 {
+    b := this.take(4);
+    if b.len < 4 { return 0 }
+    return u32.from(b[0]*) << 24 | u32.from(b[1]*) << 16 | u32.from(b[2]*) << 8 | u32.from(b[3]*);
+};
+
+Reader.tag := proc(this: *mut Self, want: u8) -> bool {
+    t := this.take(1);
+    if t.len == 0 or t[0]* != want {
+        this*.ok = false;
+        return false;
+    }
+    return true;
+};
+
+Reader.u32 := proc(this: *mut Self) -> u32 {
+    if !this.tag('L') { return 0 }
+    return this.raw32();
+};
+
+// A string (null strings read as empty).
+Reader.text := proc(this: *mut Self) -> *[]u8 {
+    if !this*.ok or this.left() == 0 {
+        this*.ok = false;
+        return ""&;
+    }
+    if this*.bytes[this*.at]* == 'N' {
+        this*.at += 1;
+        return ""&;
+    }
+    if !this.tag('t') { return ""& }
+    end := this*.at;
+    while end < this*.bytes.len and this*.bytes[end]* != 0 { end += 1 }
+    if end >= this*.bytes.len {
+        this*.ok = false;
+        return ""&;
+    }
+    v := this*.bytes[this*.at..end];
+    this*.at = end + 1;
+    return v;
+};
+
+// A sample spec's channels (format and rate stepped over).
+Reader.sample_spec := proc(this: *mut Self) -> u32 {
+    if !this.tag('a') { return 0 }
+    spec := this.take(6);
+    return u32.from(spec[1]*) if spec.len == 6 else 0;
+};
+
+// Steps over one value of whatever kind it is.
+Reader.skip := proc(this: *mut Self) {
+    if !this*.ok or this.left() == 0 {
+        this*.ok = false;
+        return;
+    }
+    kind := this*.bytes[this*.at]*;
+    switch kind {
+        't', 'N' do { _ = this.text() }
+        'L', 'V' do {
+            this*.at += 1;
+            _ = this.take(4);
+        }
+        'B' do {
+            this*.at += 1;
+            _ = this.take(1);
+        }
+        'R', 'r', 'U', 'T' do {
+            this*.at += 1;
+            _ = this.take(8);
+        }
+        '1', '0' do { this*.at += 1 }
+        'a' do { _ = this.sample_spec() }
+        'x' do {
+            this*.at += 1;
+            n := this.raw32();
+            _ = this.take(usize.from(n));
+        }
+        'm' do {
+            this*.at += 1;
+            n := this.take(1);
+            if n.len == 1 { _ = this.take(usize.from(n[0]*)) }
+        }
+        'v' do {
+            this*.at += 1;
+            n := this.take(1);
+            if n.len == 1 { _ = this.take(usize.from(n[0]*) * 4) }
+        }
+        'P' do {
+            // key, length, value... until a null string
+            this*.at += 1;
+            while this*.ok and this.left() > 0 and this*.bytes[this*.at]* != 'N' {
+                _ = this.text();
+                _ = this.u32();
+                this.skip();
+            }
+            _ = this.take(1);
+        }
+        'f' do {
+            this*.at += 1;
+            this.skip();        // the encoding
+            this.skip();        // its properties
+        }
+        else { this*.ok = false }
+    }
+};
+
+// ---------------------------------------------------------------- the replies
+
+// The sinks (or sources) in a GET_*_INFO_LIST reply's body (after its
+// command and tag), at protocol version 13: 15 values each. Monitors of
+// sinks are left out of the sources. Into `out`; how many.
+parse_devices := proc(body: *[]u8, out: *mut []Device) -> usize {
+    r := Reader{ .bytes = body };
+    n: usize = 0;
+    while r.ok and r&.left() > 0 {
+        _ = r mut&.u32();                           // index
+        name := r mut&.text();
+        description := r mut&.text();
+        channels := r mut&.sample_spec();
+        r mut&.skip();                              // channel map
+        _ = r mut&.u32();                           // owner module
+        r mut&.skip();                              // volume
+        r mut&.skip();                              // mute
+        monitor_of := r mut&.u32();                 // (a sink's: its monitor source)
+        _ = r mut&.text();
+        r mut&.skip();                              // latency
+        _ = r mut&.text();                          // driver
+        _ = r mut&.u32();                           // flags
+        r mut&.skip();                              // properties
+        r mut&.skip();                              // configured latency
+        if !r.ok { break }
+        is_monitor := name.ends_with(".monitor"&) and monitor_of != NO_INDEX;
+        if is_monitor or n >= out.len { continue }
+        d := out[n];
+        d* = .{ .channels = channels };
+        d*.name_len = keep(d*.name mut&, name);
+        d*.description_len = keep(d*.description mut&, description if description.len > 0 else name);
+        n += 1;
+    }
+    return n;
+};
+
+keep := proc(into: *mut [128]u8, text: *[]u8) -> usize {
+    n := std.math.min(text.len, into*.len);
+    while n < text.len and n > 0 and text[n]* & 0xc0 == 0x80 { n -= 1 }
+    std.mem.copy(into[0..n], text[0..n]);
+    return n;
+};
+
+// The default sink's and source's names in a GET_SERVER_INFO reply's body.
+parse_defaults := proc(body: *[]u8) -> (*[]u8, *[]u8) {
+    r := Reader{ .bytes = body };
+    for _ in 0..4 { _ = r mut&.text() }            // package, version, user, host
+    r mut&.skip();                                  // sample spec
+    sink := r mut&.text();
+    source := r mut&.text();
+    if !r.ok { return (""&, ""&) }
+    return (sink, source);
+};
+
+// ---------------------------------------------------------------- talking
+
+Connection := struct {
+    fd: c.int,
+    tag: u32 = 0,
+    buffer: [65536]u8 = undefined,  // the last reply
+};
+
+// Sends a command; the reply's body (after its command and tag), or null
+// on an error or when the server is gone.
+Connection.ask := proc(this: *mut Self, command: u32, body: *[]u8) -> ?*[]u8 {
+    this*.tag += 1;
+    w := Writer{ };
+    defer w mut&.drop();
+    // the descriptor: length, channel (-1: control), offset, flags
+    w mut&.raw32(u32.from(body.len + 10));
+    w mut&.raw32(0xffffffff);
+    w mut&.raw32(0);
+    w mut&.raw32(0);
+    w mut&.raw32(0);
+    w mut&.u32(command);
+    w mut&.u32(this*.tag);
+    _ = w.bytes mut&.extend(std.heap.allocator, body);
+    if !send_all(this*.fd, w.bytes.elems) { return null }
+    while true {
+        head: [20]u8 = undefined;
+        if !read_all(this*.fd, head mut&[..]) { return null }
+        hr := Reader{ .bytes = head&[..] };
+        length := usize.from(hr mut&.raw32());
+        channel := hr mut&.raw32();
+        if length > this*.buffer.len { return null }
+        packet := this*.buffer mut&[0..length];
+        if !read_all(this*.fd, packet) { return null }
+        if channel != 0xffffffff { continue }       // not a reply (memory blocks: none asked)
+        r := Reader{ .bytes = packet };
+        what := r mut&.u32();
+        tag := r mut&.u32();
+        if !r.ok or tag != this*.tag { continue }   // an event or someone else's
+        if what != REPLY { return null }
+        return packet[r.at..];
+    }
+    return null;
+};
+
+send_all := proc(fd: c.int, bytes: *[]u8) -> bool {
+    at: usize = 0;
+    while at < bytes.len {
+        k := write(fd, bytes[at..].ptr, bytes.len - at);
+        if k <= 0 { return false }
+        at += usize.from(k);
+    }
+    return true;
+};
+
+// Fills `into`, waiting a second at most for each piece.
+read_all := proc(fd: c.int, into: *mut []u8) -> bool {
+    at: usize = 0;
+    while at < into.len {
+        fds := [PollFd{ .fd = fd, .events = 1, .revents = 0 }];
+        if poll(fds mut&[0..].ptr, 1, 1000) <= 0 { return false }
+        k := read(fd, into[at..].ptr, into.len - at);
+        if k <= 0 { return false }
+        at += usize.from(k);
+    }
+    return true;
+};
+
+// The server's socket: PULSE_SERVER ("unix:/path" or a path), else
+// $XDG_RUNTIME_DIR/pulse/native.
+open_socket := proc() -> ?c.int {
+    path: [108]u8 = [0].repeat(108);
+    n: usize = 0;
+    if std.os.getenv("PULSE_SERVER"&)? => server: {
+        given := server[5..] if server.starts_with("unix:"&) else server;
+        if given.len == 0 or given[0]* != '/' or given.len >= path.len { return null }
+        std.mem.copy(path mut&[0..given.len], given);
+        n = given.len;
+    } else {
+        runtime := std.os.getenv("XDG_RUNTIME_DIR"&)? orelse return null;
+        tail := "/pulse/native"&;
+        if runtime.len + tail.len >= path.len { return null }
+        std.mem.copy(path mut&[0..runtime.len], runtime);
+        std.mem.copy(path mut&[runtime.len..runtime.len + tail.len], tail);
+        n = runtime.len + tail.len;
+    }
+    // sockaddr_un: AF_UNIX, then the path and its 0
+    address: [110]u8 = [0].repeat(110);
+    address[0] = 1;
+    std.mem.copy(address mut&[2..2 + n], path&[0..n]);
+    fd := socket(1, 1 | 0x80000, 0);
+    if fd < 0 { return null }
+    if connect(fd, address&[0..].ptr, u32.from(2 + n + 1)) < 0 {
+        _ = close(fd);
+        return null;
+    }
+    return fd;
+};
+
+// The cookie the server may ask for (~/.config/pulse/cookie, else zeros:
+// PipeWire doesn't check it).
+cookie := proc(out: *mut [256]u8) {
+    for b: in out { b* = 0 }
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    file: [512]u8 = undefined;
+    n: usize = 0;
+    add := proc(file: *mut [512]u8, n: *mut usize, text: *[]u8) -> bool {
+        if n* + text.len > file*.len { return false }
+        std.mem.copy(file[n*..n* + text.len], text);
+        n* += text.len;
+        return true;
+    };
+    if std.os.getenv("XDG_CONFIG_HOME"&)? => config: {
+        if !add(file mut&, n mut&, config) { return }
+    } else {
+        home := std.os.getenv("HOME"&)? orelse return;
+        if !add(file mut&, n mut&, home) or !add(file mut&, n mut&, "/.config"&) { return }
+    }
+    if !add(file mut&, n mut&, "/pulse/cookie"&) { return }
+    bytes := std.fs.read_file(s, a, file&[0..n]).ok orelse return;
+    defer a.free(bytes);
+    if bytes.len >= 256 { std.mem.copy(out[0..256], bytes[0..256]) }
+};
+
+// The server's speakers (or microphones, `input`), into `out`, the
+// default one marked; null when there is no server.
+devices := proc(out: *mut []Device, input: bool) -> ?usize {
+    fd := open_socket()? orelse return null;
+    defer _ = close(fd);
+    a := std.heap.allocator;
+    connection := a.create(Connection).ok orelse return null;
+    defer a.destroy(connection);
+    connection* = .{ .fd = fd };
+    // hello: our version and the cookie
+    auth := Writer{ };
+    defer auth mut&.drop();
+    auth mut&.u32(VERSION);
+    secret: [256]u8 = undefined;
+    cookie(secret mut&);
+    auth mut&.arbitrary(secret&[..]);
+    _ = connection.ask(AUTH, auth.bytes.elems)? orelse return null;
+    // our name, as sound settings list programs
+    name := Writer{ };
+    defer name mut&.drop();
+    name mut&.byte('P');
+    name mut&.text("application.name"&);
+    value := "media\x00"&;
+    name mut&.u32(u32.from(value.len));
+    name mut&.arbitrary(value);
+    name mut&.byte('N');
+    _ = connection.ask(SET_CLIENT_NAME, name.bytes.elems)? orelse return null;
+    // which are the defaults
+    default_name: [128]u8 = [0].repeat(128);
+    default_len: usize = 0;
+    if connection.ask(GET_SERVER_INFO, ""&)? => info: {
+        (sink:, source:) = parse_defaults(info);
+        default_len = keep(default_name mut&, source if input else sink);
+    }
+    list := connection.ask(GET_SOURCE_INFO_LIST if input else GET_SINK_INFO_LIST, ""&)? orelse return null;
+    n := parse_devices(list, out);
+    for d: in out[0..n] {
+        d*.default = d.name_text().eq(default_name&[0..default_len]);
+    }
+    return n;
+};

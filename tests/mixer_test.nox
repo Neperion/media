@@ -1,0 +1,155 @@
+// The mixer (sound/mixer.nox) without speakers: blocks rendered by hand
+// and their samples looked at. Voices, pan, pitch and other rates,
+// looping, stop with its fade, pause, the master volume, ids reused.
+//
+//     nox run tests/mixer_test.nox
+std := import("std.nox");
+using std.prelude;
+sound := import("../sound.nox");
+
+static failed: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+near := proc(a: f32, b: f32) -> bool {
+    return std.math.abs(a - b) < 0.001;
+};
+
+// A clip holding `value` in every sample, `frames` long.
+flat := proc(rate: u32, channels: u32, frames: u64, value: f32) -> sound.Sound {
+    clip := sound.Sound.new(std.heap.allocator, rate, channels, frames).ok orelse panic("no memory");
+    for s: in clip.samples { s* = value }
+    return clip;
+};
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    block: [2 * 480]f32 = undefined;           // 10 ms at 48 kHz, stereo
+    m := sound.Mixer.new(48000, 2);
+
+    // nothing playing: silence
+    m mut&.render(block mut&[..]);
+    check(block[0] == 0.0 and block[959] == 0.0, "silence when nothing plays"&);
+
+    // a mono clip, centred: the same on both sides, at once (no fade in)
+    one := flat(48000, 1, 1000, 0.5);
+    defer one mut&.drop(a);
+    id := m mut&.play(one&, .{ })? orelse panic("no voice");
+    check(m&.playing(id), "playing after play"&);
+    m mut&.render(block mut&[..]);
+    check(near(block[0], 0.5) and near(block[1], 0.5), "a centred mono clip, from its first frame"&);
+    // it ends after 1000 frames: 40 frames into the third block
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 39], 0.5) and block[2 * 40] == 0.0, "it ends at its last frame"&);
+    check(!m&.playing(id), "not playing after its end"&);
+
+    // panned hard left
+    id = m mut&.play(one&, .{ .pan = -1.0 })? orelse panic("no voice");
+    m mut&.render(block mut&[..]);
+    check(near(block[0], 0.5 * 1.4142135) and near(block[1], 0.0), "hard left: all on the left, power kept"&);
+    m mut&.stop(id);
+
+    // stop: a fade, then the voice ends
+    m mut&.render(block mut&[..]);
+    check(block[0] < 0.71 and block[0] > 0.6 and near(block[2 * 240], 0.0), "stopping fades out in 5 ms"&);
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    check(!m&.playing(id), "stopped after the fade"&);
+
+    // a ramp at 24 kHz: two output frames per clip frame, halfway between them
+    ramp := sound.Sound.new(a, 24000, 1, 100).ok orelse panic("no memory");
+    defer ramp mut&.drop(a);
+    for s: in ramp.samples, i: in 0.. { s* = f32.from(i) * 0.01 }
+    id = m mut&.play(ramp&, .{ })? orelse panic("no voice");
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 2], 0.01) and near(block[2 * 3], 0.015), "another rate: resampled between frames"&);
+    check(block[2 * 200] == 0.0 and !m&.playing(id), "a 100-frame 24 kHz clip lasts 200 frames here"&);
+
+    // pitch 2: twice as fast
+    id = m mut&.play(ramp&, .{ .pitch = 2.0 })? orelse panic("no voice");
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 3], 0.03), "pitch 2 goes twice as fast"&);
+
+    // looping: still there after its length, until stopped
+    short := flat(48000, 2, 100, 0.25);
+    defer short mut&.drop(a);
+    id = m mut&.play(short&, .{ .looping = true })? orelse panic("no voice");
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 300], 0.25) and near(block[2 * 300 + 1], 0.25) and m&.playing(id), "a looping clip goes round"&);
+
+    // pause: eases to silence, keeps its place; resume
+    m mut&.pause(id);
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    check(std.math.abs(block[2 * 479]) < 0.001 and m&.playing(id), "paused: silent, still a voice"&);
+    m mut&.resume(id);
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 479], 0.25), "resumed"&);
+
+    // volume (eased) and the master volume
+    m mut&.set_volume(id, 0.5);
+    m mut&.set_master(0.5);
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 479], 0.0625), "voice volume × master volume"&);
+    check(near(m&.peak_level(), 0.0625), "the peak level"&);
+
+    // two voices add up
+    other := m mut&.play(short&, .{ .looping = true })? orelse panic("no voice");
+    m mut&.set_master(1.0);
+    m mut&.render(block mut&[..]);
+    m mut&.render(block mut&[..]);
+    check(near(block[2 * 479], 0.125 + 0.25), "two voices add up"&);
+    m mut&.stop_all();
+    for _ in 0..10 { m mut&.render(block mut&[..]) }
+    check(!m&.playing(id) and !m&.playing(other) and block[0] == 0.0, "stop_all"&);
+
+    // every voice taken: null; an old id no longer plays after its slot is reused
+    ids: [64]sound.VoiceId = undefined;
+    for i: in 0..64 { ids[i] = m mut&.play(short&, .{ .looping = true })? orelse panic("no voice") }
+    check(m mut&.play(short&, .{ }) == null, "no voice left: null"&);
+    m mut&.render(block mut&[..]);
+    m mut&.stop(ids[5]);
+    for _ in 0..10 { m mut&.render(block mut&[..]) }
+    again := m mut&.play(short&, .{ .looping = true })? orelse panic("no voice");
+    check(again.slot == ids[5].slot and again.generation != ids[5].generation, "a free slot reused"&);
+    check(!m&.playing(ids[5]) and m&.playing(again), "the old id doesn't play"&);
+    m mut&.stop(ids[5]);                        // a stale id stops nothing
+    m mut&.render(block mut&[..]);
+    check(m&.playing(again), "a stale id stops nothing"&);
+    m mut&.stop_all();
+    for _ in 0..10 { m mut&.render(block mut&[..]) }
+
+    // a mono mixer gets both sides averaged; extra channels stay silent
+    mono := sound.Mixer.new(48000, 1);
+    one_block: [480]f32 = undefined;
+    _ = mono mut&.play(short&, .{ })? orelse panic("no voice");
+    mono mut&.render(one_block mut&[..]);
+    check(near(one_block[0], 0.25), "a mono mixer"&);
+    four := sound.Mixer.new(48000, 4);
+    four_block: [4 * 480]f32 = undefined;
+    _ = four mut&.play(short&, .{ })? orelse panic("no voice");
+    four mut&.render(four_block mut&[..]);
+    check(near(four_block[0], 0.25) and four_block[2] == 0.0 and four_block[3] == 0.0, "4 channels: the first two"&);
+
+    // without rendering, the ring fills and play says so
+    idle := sound.Mixer.new(48000, 2);
+    full := false;
+    for _ in 0..300 {
+        if idle mut&.play(short&, .{ }) == null { full = true }
+        idle mut&.stop_all();
+    }
+    check(full, "a full ring: null"&);
+
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

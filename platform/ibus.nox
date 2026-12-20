@@ -1,0 +1,350 @@
+// Input methods on Linux through IBus, spoken to over D-Bus (dbus.nox)
+// the way GTK and Qt do; Fcitx 5 answers the same calls through its IBus
+// front end. While a text field has the keyboard, each key goes to the
+// input method first. What it takes comes back as signals: text chosen
+// (CommitText), text being composed (UpdatePreeditText) and keys it hands
+// back (ForwardKeyEvent).
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+dbus := import("dbus.nox");
+
+export {
+    Ime,
+    Note,
+    socket_file,
+    read_address,
+    read_text,
+    RELEASE_MASK,
+}
+
+IBUS := "org.freedesktop.IBus"&;
+CONTEXT := "org.freedesktop.IBus.InputContext"&;
+
+CAP_PREEDIT_TEXT: u32 = 1;      // the program draws what is composed
+CAP_FOCUS: u32 = 8;
+RELEASE_MASK: u32 = 0x40000000; // a key's state bit when it goes up
+
+// What a signal from the input method said (see Ime.next).
+Note := union {
+    commit:,                    // text chosen: Ime.committed()
+    composition:,               // what is composed changed: Ime.composing()
+    forward: [3]u32,            // a key given back: keysym, evdev code, X state
+};
+
+Ime := struct {
+    bus: dbus.Bus = .{ },
+    tried: bool = false,        // looked for the input method already
+    context: [160]u8 = undefined,   // our input context's object path
+    context_len: usize = 0,
+    inline: bool = false,       // asked to let the program draw the composition
+    focused: bool = false,
+    area: [4]i32 = [0, 0, 0, 0],    // the caret's box on the screen, as last told
+    composing_bytes: [512]u8 = undefined,
+    composing_len: usize = 0,
+    caret: usize = 0,           // in composing_bytes
+    committed_bytes: [512]u8 = undefined,
+    committed_len: usize = 0,
+};
+
+// Whether an input method is there (and our input context in it).
+Ime.connected := proc(this: *Self) -> bool {
+    return this*.bus.fd >= 0 and this*.context_len > 0;
+};
+
+// The bus's socket, to wait on with the window's (-1: none).
+Ime.fd := proc(this: *Self) -> c.int {
+    return this*.bus.fd if this.connected() else -1;
+};
+
+// Finds the input method and makes our input context in it, once: false
+// when there is none (then keys and text come as without one).
+Ime.start := proc(this: *mut Self, inline: bool) -> bool {
+    if this.connected() {
+        this.set_inline(inline);
+        return true;
+    }
+    if this*.tried { return false }
+    this*.tried = true;
+    a := std.heap.allocator;
+    where := find_address(a)? orelse return false;
+    defer a.free(where);
+    this*.bus = dbus.Bus.connect(where)? orelse return false;
+    name := dbus.Writer{ };
+    defer name mut&.drop();
+    name mut&.text("media"&);
+    if this*.bus mut&.call_wait(IBUS, "/org/freedesktop/IBus"&, IBUS, "CreateInputContext"&, "s"&, name.bytes.elems, 1000)? => m: {
+        r := m&.reader();
+        path := r mut&.text();
+        if r.ok and path.len > 0 and path.len <= this*.context.len {
+            std.mem.copy(this*.context mut&[0..path.len], path);
+            this*.context_len = path.len;
+        }
+        copy := m;
+        copy mut&.free();
+    }
+    if this*.context_len == 0 {
+        this*.bus mut&.close();
+        return false;
+    }
+    // its signals, even when the bus only sends them to those who ask
+    rule := dbus.Writer{ };
+    defer rule mut&.drop();
+    match: [256]u8 = undefined;
+    n := 0;
+    for part: in ["type='signal',interface='"&, CONTEXT, "',path='"&, this.path(), "'"&] {
+        if n + part.len > match.len { break }
+        std.mem.copy(match mut&[n..n + part.len], part);
+        n += part.len;
+    }
+    rule mut&.text(match&[0..n]);
+    _ = this*.bus mut&.call("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "AddMatch"&, "s"&, rule.bytes.elems);
+    this*.inline = !inline;
+    this.set_inline(inline);
+    return true;
+};
+
+Ime.path := proc(this: *Self) -> *[]u8 {
+    return this*.context&[0..this*.context_len];
+};
+
+// A call on our input context, without waiting for its answer.
+Ime.tell := proc(this: *mut Self, member: *[]u8, signature: *[]u8, body: *[]u8) {
+    if !this.connected() { return }
+    _ = this*.bus mut&.call(IBUS, this.path(), CONTEXT, member, signature, body);
+};
+
+Ime.set_inline := proc(this: *mut Self, inline: bool) {
+    if inline == this*.inline { return }
+    this*.inline = inline;
+    caps := dbus.Writer{ };
+    defer caps mut&.drop();
+    caps mut&.u32(CAP_FOCUS | (CAP_PREEDIT_TEXT if inline else 0));
+    this.tell("SetCapabilities"&, "u"&, caps.bytes.elems);
+};
+
+Ime.focus := proc(this: *mut Self, on: bool) {
+    if on == this*.focused or !this.connected() { return }
+    this*.focused = on;
+    this.tell("FocusIn"& if on else "FocusOut"&, ""&, ""&);
+};
+
+// Where the caret is, on the screen: the input method's windows go by it.
+Ime.place := proc(this: *mut Self, area: [4]i32) {
+    if area[0] == this*.area[0] and area[1] == this*.area[1] and area[2] == this*.area[2] and area[3] == this*.area[3] { return }
+    this*.area = area;
+    box := dbus.Writer{ };
+    defer box mut&.drop();
+    for v: in area { box mut&.i32(v) }
+    this.tell("SetCursorLocation"&, "iiii"&, box.bytes.elems);
+};
+
+// Drops what is being composed; true when there was something.
+Ime.reset := proc(this: *mut Self) -> bool {
+    this.tell("Reset"&, ""&, ""&);
+    return this.set_composing(""&, 0);
+};
+
+// Gives a key to the input method: true when it took it (then the key
+// is its own: no key or text events for it). `keysym` as the layout and
+// modifiers make it, `code` the X key code, `state` the X modifier bits.
+Ime.key := proc(this: *mut Self, keysym: u32, code: u8, state: u16, down: bool) -> bool {
+    if !this.connected() or !this*.focused or code < 8 { return false }
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.u32(keysym);
+    body mut&.u32(u32.from(code - 8));
+    body mut&.u32(u32.from(state) | (0 if down else RELEASE_MASK));
+    // waited for, as GTK does: what it says decides whether the key is ours
+    reply := this*.bus mut&.call_wait(IBUS, this.path(), CONTEXT, "ProcessKeyEvent"&, "uuu"&, body.bytes.elems, 300)? orelse return false;
+    copy := reply;
+    defer copy mut&.free();
+    r := reply&.reader();
+    taken := r mut&.boolean();
+    return taken and r.ok;
+};
+
+// The next signal from the input method, without waiting.
+Ime.next := proc(this: *mut Self) -> ?Note {
+    while this.connected() {
+        m := this*.bus mut&.next()? orelse break;
+        copy := m;
+        defer copy mut&.free();
+        if m.kind != dbus.SIGNAL or !m.interface.eq(CONTEXT) or !m.path.eq(this.path()) { continue }
+        r := m&.reader();
+        member := m.member;
+        if member.eq("CommitText"&) {
+            text := read_text(r mut&);
+            n := fit(text, this*.committed_bytes.len);
+            std.mem.copy(this*.committed_bytes mut&[0..n], text[0..n]);
+            this*.committed_len = n;
+            return .commit;
+        }
+        if member.eq("UpdatePreeditText"&) or member.eq("UpdatePreeditTextWithMode"&) {
+            text := read_text(r mut&);
+            cursor := r mut&.u32();
+            visible := r mut&.boolean();
+            if !this.set_composing(text if visible else ""&, usize.from(cursor)) { continue }
+            return .composition;
+        }
+        if member.eq("HidePreeditText"&) {
+            if !this.set_composing(""&, 0) { continue }
+            return .composition;
+        }
+        if member.eq("ForwardKeyEvent"&) {
+            keysym := r mut&.u32();
+            code := r mut&.u32();
+            state := r mut&.u32();
+            if r.ok { return .{ .forward = [keysym, code, state] } }
+        }
+    }
+    if !this.connected() and this*.composing_len > 0 {
+        // the input method went away mid-word
+        _ = this.set_composing(""&, 0);
+        return .composition;
+    }
+    return null;
+};
+
+// The text the last `.commit` chose.
+Ime.committed := proc(this: *Self) -> *str {
+    return (*str).from_unchecked(this*.committed_bytes&[0..this*.committed_len]);
+};
+
+// What is being composed, and its caret (a byte index in it).
+Ime.composing := proc(this: *Self) -> *[]u8 {
+    return this*.composing_bytes&[0..this*.composing_len];
+};
+
+// `cursor` counts characters, as IBus does. False when nothing changed.
+Ime.set_composing := proc(this: *mut Self, text: *[]u8, cursor: usize) -> bool {
+    n := fit(text, this*.composing_bytes.len);
+    was := this*.caret;
+    same := n == this*.composing_len and this.composing().eq(text[0..n]);
+    std.mem.copy(this*.composing_bytes mut&[0..n], text[0..n]);
+    this*.composing_len = n;
+    at: usize = 0;
+    chars: usize = 0;
+    while at < n and chars < cursor {
+        at += 1;
+        while at < n and this*.composing_bytes[at] & 0xc0 == 0x80 { at += 1 }
+        chars += 1;
+    }
+    this*.caret = at;
+    return !same or at != was;
+};
+
+// How much of `text` fits in `room` bytes, ending at a whole character,
+// and only if it is UTF-8 (else nothing).
+fit := proc(text: *[]u8, room: usize) -> usize {
+    _ = (*str).parse(text).ok orelse return 0;
+    n := std.math.min(text.len, room);
+    while n < text.len and n > 0 and text[n]* & 0xc0 == 0x80 { n -= 1 }
+    return n;
+};
+
+// An IBusText in a variant: ("IBusText", attachments, the text, its
+// attributes). Its text; empty when the variant holds something else.
+read_text := proc(r: *mut dbus.Reader) -> *[]u8 {
+    kind := r.signature();
+    if !kind.eq("(sa{sv}sv)"&) {
+        r.skip(kind);
+        return ""&;
+    }
+    r.align(8);
+    _ = r.text();
+    r.skip("a{sv}"&);
+    text := r.text();
+    r.skip("v"&);
+    return text if r*.ok else ""&;
+};
+
+// ---------------------------------------------------------------- the address
+
+// Where IBus writes its address, as ibus_get_socket_path says:
+// <config>/ibus/bus/<machine id>-<host or "unix">-<display number>, the
+// display being Wayland's when there is one, else X's ("host:N.screen").
+socket_file := proc(out: *mut [512]u8, config: *[]u8, machine: *[]u8, wayland: ?*[]u8, display: ?*[]u8) -> ?*[]u8 {
+    host: *[]u8 = "unix"&;
+    number: *[]u8 = "0"&;
+    if wayland? => w: {
+        number = w;
+    } else if display? => d: {
+        colon: usize = 0;
+        while colon < d.len and d[colon]* != ':' { colon += 1 }
+        if colon > 0 { host = d[0..colon] }
+        if colon < d.len {
+            end := colon + 1;
+            while end < d.len and d[end]* != '.' { end += 1 }
+            number = d[colon + 1..end];
+        }
+    }
+    n: usize = 0;
+    for part: in [config, "/ibus/bus/"&, machine, "-"&, host, "-"&, number] {
+        if n + part.len > out*.len { return null }
+        std.mem.copy(out[n..n + part.len], part);
+        n += part.len;
+    }
+    return out[0..n];
+};
+
+// The IBUS_ADDRESS= line's value in the file IBus wrote, copied.
+read_address := proc(a: std.mem.Allocator, bytes: *[]u8) -> ?*mut []u8 {
+    key := "IBUS_ADDRESS="&;
+    at: usize = 0;
+    while at < bytes.len {
+        end := at;
+        while end < bytes.len and bytes[end]* != '\n' { end += 1 }
+        line := bytes[at..end];
+        at = end + 1;
+        if line.starts_with(key) {
+            value := trim(line[key.len..]);
+            if value.len == 0 { return null }
+            out := a.alloc(u8, value.len).ok orelse return null;
+            std.mem.copy(out, value);
+            return out;
+        }
+    }
+    return null;
+};
+
+trim := proc(text: *[]u8) -> *[]u8 {
+    from: usize = 0;
+    to := text.len;
+    while from < to and (text[from]* == ' ' or text[from]* == '\t' or text[from]* == '\r') { from += 1 }
+    while to > from and (text[to - 1]* == ' ' or text[to - 1]* == '\t' or text[to - 1]* == '\r' or text[to - 1]* == '\n') { to -= 1 }
+    return text[from..to];
+};
+
+// IBus's address: IBUS_ADDRESS, else the file it wrote.
+find_address := proc(a: std.mem.Allocator) -> ?*mut []u8 {
+    if std.os.getenv("IBUS_ADDRESS"&)? => given: {
+        out := a.alloc(u8, given.len).ok orelse return null;
+        std.mem.copy(out, given);
+        return out;
+    }
+    s := std.Stream.blocking();
+    file: [512]u8 = undefined;
+    path: *[]u8 = ""&;
+    if std.os.getenv("IBUS_ADDRESS_FILE"&)? => named: {
+        path = named;
+    } else {
+        config: [256]u8 = undefined;
+        dir: *[]u8 = ""&;
+        if std.os.getenv("XDG_CONFIG_HOME"&)? => x: {
+            dir = x;
+        } else {
+            home := std.os.getenv("HOME"&)? orelse return null;
+            if home.len + 8 > config.len { return null }
+            std.mem.copy(config mut&[0..home.len], home);
+            std.mem.copy(config mut&[home.len..home.len + 8], "/.config"&);
+            dir = config&[0..home.len + 8];
+        }
+        machine := std.fs.read_file(s, a, "/var/lib/dbus/machine-id"&).ok orelse (std.fs.read_file(s, a, "/etc/machine-id"&).ok orelse return null);
+        defer a.free(machine);
+        path = socket_file(file mut&, dir, trim(machine), std.os.getenv("WAYLAND_DISPLAY"&), std.os.getenv("DISPLAY"&))? orelse return null;
+    }
+    bytes := std.fs.read_file(s, a, path).ok orelse return null;
+    defer a.free(bytes);
+    return read_address(a, bytes);
+};

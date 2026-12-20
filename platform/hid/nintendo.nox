@@ -1,0 +1,382 @@
+// Nintendo's pads over HID: the Switch Pro Controller and the Joy-Cons
+// (each Joy-Con is a device of its own; hid.nox joins a left and a right
+// into one pad). Reports as the pads send them (the layouts reverse-
+// engineered by the Joy-Con community, read by Linux's hid-nintendo and
+// SDL's HIDAPI driver too):
+//
+// - output 0x01: a packet counter, 8 bytes of rumble (left, right), a
+//   subcommand and its arguments; 0x10: the counter and rumble alone;
+//   0x80 (USB only): the handshake that turns the pad to HID;
+// - input 0x30: the full state (buttons, 12-bit sticks, the battery, three
+//   motion samples 5 ms apart); 0x21: a subcommand's reply after the same
+//   state without motion.
+//
+// Start-up: (USB: the handshake), read the calibration from the pad's
+// flash (motion sensors, then sticks, factory then the user's), turn on
+// the motion sensors and the rumble, ask for 0x30 reports, show the
+// player lights. Each subcommand waits for its reply (sent again twice,
+// then skipped).
+std := import("std.nox");
+using std.prelude;
+types := import("../types.nox");
+device := import("device.nox");
+
+export {
+    start,
+    input,
+    output,
+    rumble_bytes,
+}
+
+Device := device.Device;
+Reading := device.Reading;
+Ask := device.Ask;
+Out := device.Out;
+Motion := types.Motion;
+
+// The steps after the handshake (USB's are 0 to 3): a subcommand and its
+// arguments (up to 5 bytes, `len` of them).
+Step := struct { sub: u8, args: [5]u8, len: usize };
+
+STEPS: [7]Step = [
+    .{ .sub = 0x10, .args = [0x20, 0x60, 0x00, 0x00, 0x18], .len = 5 },    // read: motion calibration
+    .{ .sub = 0x10, .args = [0x3d, 0x60, 0x00, 0x00, 0x12], .len = 5 },    // read: sticks (factory)
+    .{ .sub = 0x10, .args = [0x10, 0x80, 0x00, 0x00, 0x16], .len = 5 },    // read: sticks (the user's)
+    .{ .sub = 0x40, .args = [0x01, 0, 0, 0, 0], .len = 1 },                 // motion sensors on
+    .{ .sub = 0x48, .args = [0x01, 0, 0, 0, 0], .len = 1 },                 // rumble on
+    .{ .sub = 0x03, .args = [0x30, 0, 0, 0, 0], .len = 1 },                 // the full reports
+    .{ .sub = 0x30, .args = [0x00, 0, 0, 0, 0], .len = 1 },                 // player lights (set below)
+];
+HANDSHAKE: [4]u8 = [0x02, 0x03, 0x02, 0x04];
+WAIT: f64 = 0.15;
+
+left_half := proc(d: *Device) -> bool {
+    return d*.kind != .joycon_right;
+};
+
+right_half := proc(d: *Device) -> bool {
+    return d*.kind != .joycon_left;
+};
+
+start := proc(d: *mut Device, now: f64, out: *mut Out) -> Ask {
+    if d*.stage == 0 and d*.awaiting == 0 {
+        // until the pad's own calibration is read: the usual scales
+        for i: in 0..3 {
+            d*.accel_bias[i] = 0.0;
+            d*.accel_scale[i] = device.G / 4096.0;
+            d*.gyro_bias[i] = 0.0;
+            d*.gyro_scale[i] = 936.0 / 13371.0 * device.DEG;
+        }
+        if d*.bluetooth { d*.stage = 4 }
+    }
+    if d*.stage >= 4 + STEPS.len {
+        d*.ready = true;
+        d*.dirty = true;
+        return .nothing;
+    }
+    if d*.awaiting != 0 {
+        if now < d*.waiting_until { return .nothing }
+        // no reply: again, or on to the next step
+        d*.tries += 1;
+        if d*.tries >= 3 {
+            d*.tries = 0;
+            d*.awaiting = 0;
+            d*.stage += 1;
+            return start(d, now, out);
+        }
+    }
+    out.clear();
+    b := out*.bytes mut&[..];
+    d*.waiting_until = now + WAIT;
+    if d*.stage < 4 {
+        // the USB handshake: 0x80 and a command; the last has no reply
+        b[0]* = 0x80;
+        b[1]* = HANDSHAKE[d*.stage];
+        if d*.stage == 3 {
+            d*.stage = 4;
+            d*.awaiting = 0;
+        } else {
+            d*.awaiting = 0x80;
+        }
+        return .{ .write = 2 };
+    }
+    step := STEPS[d*.stage - 4];
+    args := step.args;
+    if step.sub == 0x30 {
+        args[0] = player_lights(d*.player);
+        d*.player_sent = d*.player;
+    }
+    n := subcommand(d, b, step.sub, args&[0..step.len]);
+    d*.awaiting = step.sub;
+    return .{ .write = n };
+};
+
+// A 0x01 report: counter, rumble, subcommand, arguments.
+subcommand := proc(d: *mut Device, b: *mut []u8, sub: u8, args: *[]u8) -> usize {
+    b[0]* = 0x01;
+    b[1]* = d*.counter;
+    d*.counter = (d*.counter + 1) & 0x0f;
+    rumble_into(d, b[2..10]);
+    b[10]* = sub;
+    for a: in args, i: usize in 0.. {
+        b[11 + i]* = a*;
+    }
+    return 49;
+};
+
+// One report from the pad: false unless it held the state.
+input := proc(d: *mut Device, report: *[]u8, now: f64, into: *mut Reading) -> bool {
+    if report.len < 2 { return false }
+    id := report[0]*;
+    if id == 0x81 {
+        // a handshake's answer
+        if d*.awaiting == 0x80 {
+            d*.awaiting = 0;
+            d*.tries = 0;
+            d*.stage += 1;
+        }
+        return false;
+    }
+    if id != 0x30 and id != 0x21 { return false }
+    if report.len < 13 { return false }
+    if id == 0x21 and report.len >= 15 and d*.awaiting != 0 and report[14]* == d*.awaiting {
+        reply(d, report);
+        d*.awaiting = 0;
+        d*.tries = 0;
+        d*.stage += 1;
+    }
+    state(d, report, into);
+    if id == 0x30 and report.len >= 49 {
+        // the newest of the three samples
+        into*.motion = motion(d, report, 37, now);
+    }
+    return true;
+};
+
+// Buttons, sticks, battery: bytes 2 to 11 of 0x30 and 0x21.
+state := proc(d: *Device, r: *[]u8, into: *mut Reading) {
+    battery := r[2]*;
+    into*.has_battery = true;
+    into*.battery = f32.from(battery >> 5) / 4.0;
+    into*.charging = battery & 0x10 != 0;
+    right := r[3]*;
+    shared := r[4]*;
+    left := r[5]*;
+    if right_half(d) {
+        into.button(.west, right & 0x01 != 0);
+        into.button(.north, right & 0x02 != 0);
+        into.button(.south, right & 0x04 != 0);
+        into.button(.east, right & 0x08 != 0);
+        into.button(.right_shoulder, right & 0x40 != 0);
+        into.axis(.right_trigger, 1.0 if right & 0x80 != 0 else 0.0);
+        into.button(.start, shared & 0x02 != 0);
+        into.button(.right_stick, shared & 0x04 != 0);
+        into.button(.guide, shared & 0x10 != 0);
+        if d*.kind == .joycon_right or d*.kind == .joycon_pair {
+            into.button(.right_paddle, right & 0x10 != 0);
+            into.button(.left_paddle, right & 0x20 != 0);
+        }
+        into.axis(.right_x, stick(d, 2, twelve_x(r, 9)));
+        into.axis(.right_y, -stick(d, 3, twelve_y(r, 9)));
+    }
+    if left_half(d) {
+        into.button(.dpad_down, left & 0x01 != 0);
+        into.button(.dpad_up, left & 0x02 != 0);
+        into.button(.dpad_right, left & 0x04 != 0);
+        into.button(.dpad_left, left & 0x08 != 0);
+        into.button(.left_shoulder, left & 0x40 != 0);
+        into.axis(.left_trigger, 1.0 if left & 0x80 != 0 else 0.0);
+        into.button(.back, shared & 0x01 != 0);
+        into.button(.left_stick, shared & 0x08 != 0);
+        into.button(.misc, shared & 0x20 != 0);
+        if d*.kind == .joycon_left or d*.kind == .joycon_pair {
+            into.button(.right_paddle2, left & 0x10 != 0);
+            into.button(.left_paddle2, left & 0x20 != 0);
+        }
+        into.axis(.left_x, stick(d, 0, twelve_x(r, 6)));
+        into.axis(.left_y, -stick(d, 1, twelve_y(r, 6)));
+    }
+};
+
+twelve_x := proc(r: *[]u8, at: usize) -> f32 {
+    return f32.from(u32.from(r[at]*) | (u32.from(r[at + 1]*) & 0x0f) << 8);
+};
+
+twelve_y := proc(r: *[]u8, at: usize) -> f32 {
+    return f32.from(u32.from(r[at + 1]*) >> 4 | u32.from(r[at + 2]*) << 4);
+};
+
+// A stick's raw value as -1..1 (up positive), by its calibration.
+stick := proc(d: *Device, axis: usize, raw: f32) -> f32 {
+    v := raw - d*.stick_centre[axis];
+    range := d*.stick_plus[axis] if v >= 0.0 else d*.stick_minus[axis];
+    if range < 1.0 { return 0.0 }
+    return std.math.clamp(v / range, -1.0, 1.0);
+};
+
+// A motion sample at `at` (accelerometer x y z, gyro x y z), turned to a
+// DualSense's axes (pitch, yaw, roll) as SDL turns them.
+motion := proc(d: *Device, r: *[]u8, at: usize, now: f64) -> Motion {
+    raw_a: [3]f32 = undefined;
+    raw_g: [3]f32 = undefined;
+    for i: in 0..3 {
+        raw_a[i] = (f32.from(device.i16_le(r, at + i * 2)) - d*.accel_bias[i]) * d*.accel_scale[i];
+        raw_g[i] = (f32.from(device.i16_le(r, at + 6 + i * 2)) - d*.gyro_bias[i]) * d*.gyro_scale[i];
+    }
+    m := Motion{ .at = now };
+    m.gyro = [-raw_g[1], raw_g[2], -raw_g[0]];
+    m.accel = [-raw_a[1], raw_a[2], -raw_a[0]];
+    if d*.kind == .joycon_right {
+        // the right Joy-Con's sensor sits turned around
+        m.gyro[0] = -m.gyro[0];
+        m.gyro[1] = -m.gyro[1];
+        m.accel[0] = -m.accel[0];
+        m.accel[1] = -m.accel[1];
+    }
+    return m;
+};
+
+// A subcommand's reply: the flash reads hold the calibration.
+reply := proc(d: *mut Device, r: *[]u8) {
+    if r[14]* != 0x10 or r.len < 20 { return }
+    address := u32.from(device.u16_le(r, 15)) | u32.from(device.u16_le(r, 17)) << 16;
+    data := r[20..];
+    switch address {
+        0x6020 do {
+            if data.len < 24 { return }
+            // accelerometer origin, sensitivity, then the gyro's
+            for i: in 0..3 {
+                a_origin := f32.from(device.i16_le(data, i * 2));
+                a_sens := f32.from(device.i16_le(data, 6 + i * 2));
+                g_origin := f32.from(device.i16_le(data, 12 + i * 2));
+                g_sens := f32.from(device.i16_le(data, 18 + i * 2));
+                if a_sens - a_origin > 1.0 {
+                    d*.accel_bias[i] = 0.0;
+                    d*.accel_scale[i] = 4.0 / (a_sens - a_origin) * device.G;
+                }
+                if g_sens - g_origin > 1.0 {
+                    d*.gyro_bias[i] = g_origin;
+                    d*.gyro_scale[i] = 936.0 / (g_sens - g_origin) * device.DEG;
+                }
+            }
+        }
+        0x603d do {
+            if data.len < 18 { return }
+            left_sticks(d, data[0..9]);
+            right_sticks(d, data[9..18]);
+        }
+        0x8010 do {
+            // the user's calibration, where its magic number says there is one
+            if data.len < 22 { return }
+            if data[0]* == 0xb2 and data[1]* == 0xa1 { left_sticks(d, data[2..11]) }
+            if data[11]* == 0xb2 and data[12]* == 0xa1 { right_sticks(d, data[13..22]) }
+        }
+        else { }
+    }
+};
+
+// Nine bytes: six 12-bit values.
+nine := proc(c: *[]u8) -> [6]f32 {
+    v: [6]f32 = undefined;
+    for i: in 0..3 {
+        at := i * 3;
+        v[i * 2] = f32.from((u32.from(c[at + 1]*) << 8) & 0xf00 | u32.from(c[at]*));
+        v[i * 2 + 1] = f32.from(u32.from(c[at + 2]*) << 4 | u32.from(c[at + 1]*) >> 4);
+    }
+    return v;
+};
+
+// The left stick's: above the middle, the middle, below it.
+left_sticks := proc(d: *mut Device, c: *[]u8) {
+    v := nine(c);
+    if v[2] == 0.0 or v[0] == 0.0 { return }    // (blank flash)
+    d*.stick_plus[0] = v[0];
+    d*.stick_plus[1] = v[1];
+    d*.stick_centre[0] = v[2];
+    d*.stick_centre[1] = v[3];
+    d*.stick_minus[0] = v[4];
+    d*.stick_minus[1] = v[5];
+};
+
+// The right stick's: the middle, below it, above it.
+right_sticks := proc(d: *mut Device, c: *[]u8) {
+    v := nine(c);
+    if v[0] == 0.0 or v[4] == 0.0 { return }
+    d*.stick_centre[2] = v[0];
+    d*.stick_centre[3] = v[1];
+    d*.stick_minus[2] = v[2];
+    d*.stick_minus[3] = v[3];
+    d*.stick_plus[2] = v[4];
+    d*.stick_plus[3] = v[5];
+};
+
+// ---- output
+
+// The report for what the program asked: the player lights when they
+// changed (a subcommand, rumble with it), else the rumble alone.
+output := proc(d: *mut Device, out: *mut Out) -> usize {
+    out.clear();
+    b := out*.bytes mut&[..];
+    if d*.player != d*.player_sent {
+        d*.player_sent = d*.player;
+        args: [1]u8 = [player_lights(d*.player)];
+        return subcommand(d, b, 0x30, args&[..]);
+    }
+    b[0]* = 0x10;
+    b[1]* = d*.counter;
+    d*.counter = (d*.counter + 1) & 0x0f;
+    rumble_into(d, b[2..10]);
+    return 49;
+};
+
+// The four lights: one for player 1, two for 2... as the Switch shows them.
+player_lights := proc(n: u8) -> u8 {
+    switch n {
+        0 do { return 0x00 }
+        1 do { return 0x01 }
+        2 do { return 0x03 }
+        3 do { return 0x07 }
+        4 do { return 0x0f }
+        5 do { return 0x09 }
+        6 do { return 0x05 }
+        7 do { return 0x0d }
+        else { return 0x06 }
+    }
+};
+
+// The eight rumble bytes: the left actuator's four, then the right's.
+rumble_into := proc(d: *Device, b: *mut []u8) {
+    for side: in 0..2 {
+        h := d*.hd[side] if d*.hd_on else [160.0, d*.low, 320.0, d*.high];
+        four := rumble_bytes(h[0], h[1], h[2], h[3]);
+        for i: in 0..4 { b[side * 4 + i]* = four[i] }
+    }
+};
+
+// One actuator's four bytes: a low band (41 to 626 Hz) and a high band (82
+// to 1253 Hz), each with a strength from 0 to 1. Silence is 00 01 40 40.
+rumble_bytes := proc(low_hz: f32, low: f32, high_hz: f32, high: f32) -> [4]u8 {
+    freq := proc(hz: f32, from: f32, to: f32) -> i32 {
+        return i32.from(std.math.round(std.math.log2(std.math.clamp(hz, from, to) / 10.0) * 32.0));
+    };
+    hf := u32.from(std.math.clamp((freq(high_hz, 82.0, 1253.0) - 0x60) * 4, 0, 0x1fc));
+    lf := u32.from(std.math.clamp(freq(low_hz, 41.0, 626.0) - 0x40, 0, 0x7f));
+    hf_amp := u32.from(amplitude(high)) * 2;
+    lf_amp := u32.from(amplitude(low)) / 2 + 0x40;
+    return [u8.truncate(hf), u8.truncate(hf_amp + (hf >> 8)), u8.truncate(lf + (lf_amp >> 8)), u8.truncate(lf_amp)];
+};
+
+// A strength (0 to 1) as the pads' amplitude code (0 to 100).
+amplitude := proc(v: f32) -> u8 {
+    if v <= 0.01 { return 0 }
+    a := std.math.min(v, 1.0);
+    code: f32 = 0.0;
+    if a > 0.23 {
+        code = std.math.log2(a * 8.7) * 32.0;
+    } else if a > 0.12 {
+        code = std.math.log2(a * 17.0) * 16.0;
+    } else {
+        code = (std.math.log2(a) * 32.0 - 96.0) / (5.0 - a * a) - 1.0;
+    }
+    return u8.from(std.math.clamp(std.math.round(code), 0.0, 100.0));
+};

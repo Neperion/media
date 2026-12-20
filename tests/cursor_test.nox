@@ -1,0 +1,110 @@
+// The cursor-theme reader (platform/xcursor.nox) on made-up Xcursor
+// files: the nearest size, an animation's frames, damaged files, X
+// resources and index.theme's `Inherits=`.
+//
+//     nox run tests/cursor_test.nox
+std := import("std.nox");
+using std.prelude;
+xcursor := import("../platform/xcursor.nox");
+
+static failed: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAIL {what}");
+        failed += 1;
+    }
+};
+
+Bytes := std.List(u8);
+
+put := proc(out: *mut Bytes, v: u32) {
+    a := std.heap.allocator;
+    for shift: in [u32.from(0), 8, 16, 24] {
+        _ = out.append(a, u8.truncate(v >> shift));
+    }
+};
+
+// An Xcursor file: square pictures of these nominal sizes (each side =
+// its size), each pixel its picture's index + 1, hot spot (1, 2).
+make := proc(sizes: *[]u32, delay: u32) -> Bytes {
+    out := Bytes{ };
+    for b: in "Xcur"& { _ = out mut&.append(std.heap.allocator, b*) }
+    put(out mut&, 16);
+    put(out mut&, 0x10000);
+    put(out mut&, u32.from(sizes.len));
+    at := 16 + sizes.len * 12;
+    for size: in sizes {
+        put(out mut&, 0xfffd0002);
+        put(out mut&, size*);
+        put(out mut&, u32.from(at));
+        at += 36 + usize.from(size* * size*) * 4;
+    }
+    for size: in sizes, i: in 0.. {
+        for v: in [u32.from(36), 0xfffd0002, size*, 1, size*, size*, 1, 2, delay] { put(out mut&, v) }
+        for _ in 0..size* * size* { put(out mut&, u32.from(i) + 1) }
+    }
+    return out;
+};
+
+test_sizes := proc() {
+    a := std.heap.allocator;
+    file := make([u32.from(24), 32, 48]&, 0);
+    defer file mut&.drop(a);
+    for (want:, got:) in [([u32.from(22), 24]), ([u32.from(30), 32]), ([u32.from(64), 48]), ([u32.from(36), 32])] {
+        if xcursor.parse(a, file.elems, want)? => shape: {
+            check(shape.frames.len == 1, "one frame"&);
+            check(shape.frames[0]*.width == got, "the nearest size"&);
+            check(shape.frames[0]*.hot[0] == 1 and shape.frames[0]*.hot[1] == 2, "hot spot"&);
+            copy := shape;
+            copy mut&.free(a);
+        } else {
+            check(false, "parses"&);
+        }
+    }
+};
+
+test_animation := proc() {
+    a := std.heap.allocator;
+    file := make([u32.from(24), 24, 24, 32]&, 40);
+    defer file mut&.drop(a);
+    if xcursor.parse(a, file.elems, 24)? => shape: {
+        check(shape.frames.len == 3, "three frames of the size"&);
+        check(shape.frames[2]*.pixels[0]* == 3 and shape.frames[2]*.delay == 40, "frames in order, delays"&);
+        copy := shape;
+        copy mut&.free(a);
+    } else {
+        check(false, "animation parses"&);
+    }
+};
+
+test_damaged := proc() {
+    a := std.heap.allocator;
+    file := make([u32.from(24)]&, 0);
+    defer file mut&.drop(a);
+    whole := file.elems;
+    check(xcursor.parse(a, whole[0..whole.len - 1], 24) == null, "a cut picture"&);
+    check(xcursor.parse(a, whole[0..20], 24) == null, "a cut table"&);
+    check(xcursor.parse(a, "Xcux"&, 24) == null, "not a cursor"&);
+    bad := a.alloc(u8, whole.len).ok orelse return;
+    defer a.free(bad);
+    std.mem.copy(bad, whole);
+    bad[28 + 24]* = 99;             // hot x past the width
+    check(xcursor.parse(a, bad, 24) == null, "hot spot outside"&);
+};
+
+test_text := proc() {
+    resources := "Xft.dpi:\t144\nXcursor.theme:\tBreeze_Snow\nXcursor.size: 32\n"&;
+    check((xcursor.resource(resources, "Xcursor.theme"&)? orelse ""&).eq("Breeze_Snow"&), "theme resource"&);
+    check((xcursor.resource(resources, "Xcursor.size"&)? orelse ""&).eq("32"&), "size resource"&);
+    check(xcursor.resource(resources, "Xcursor"&) == null, "a name's start isn't the name"&);
+};
+
+main := proc() -> i32 {
+    test_sizes();
+    test_animation();
+    test_damaged();
+    test_text();
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

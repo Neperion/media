@@ -1,0 +1,324 @@
+// Sony's pads over HID: the DualSense (and DualSense Edge) and the
+// DualShock 4, by USB or Bluetooth. Reports as the pads send them (the
+// layouts Linux's hid-playstation and SDL's HIDAPI drivers read too):
+//
+// - input: USB report 0x01 (the state after the id), Bluetooth 0x31
+//   (DualSense) or 0x11 (DualShock 4) once a feature report has been read
+//   (before that, a short 0x01 with sticks and buttons only);
+// - feature 0x05 (0x02 for a DualShock 4 on USB): the motion sensors'
+//   calibration;
+// - output: USB 0x02 (DualSense) or 0x05 (DualShock 4); Bluetooth 0x31 or
+//   0x11, ended by a CRC-32.
+std := import("std.nox");
+using std.prelude;
+types := import("../types.nox");
+device := import("device.nox");
+
+export {
+    start,
+    feature,
+    input,
+    output,
+}
+
+Device := device.Device;
+Reading := device.Reading;
+Ask := device.Ask;
+Out := device.Out;
+Motion := types.Motion;
+Touch := types.Touch;
+
+dualsense := proc(d: *Device) -> bool {
+    return d*.kind == .ps5;
+};
+
+// ---- start-up: read the calibration (on Bluetooth that also turns on the
+// full reports), then send the lights.
+
+start := proc(d: *mut Device, now: f64, out: *mut Out) -> Ask {
+    _ = out;
+    if d*.stage == 0 {
+        d*.stage = 1;
+        d*.waiting_until = now + 0.5;
+        if !dualsense(d) and !d*.bluetooth {
+            return .{ .feature = .{ .id = 0x02, .len = 37 } };
+        }
+        return .{ .feature = .{ .id = 0x05, .len = 41 } };
+    }
+    // the reply (or none: the usual scales then)
+    d*.ready = true;
+    d*.dirty = true;
+    return .nothing;
+};
+
+// The calibration's feature report (`bytes[0]` its id), or an empty one
+// when the system gave none.
+feature := proc(d: *mut Device, bytes: *[]u8) {
+    d*.ready = true;
+    d*.dirty = true;
+    // the usual scales: 2000 degrees a second over 15 bits, 8192 to a g
+    for i: in 0..3 {
+        d*.gyro_bias[i] = 0.0;
+        d*.gyro_scale[i] = device.DEG / 16.384;
+        d*.accel_bias[i] = 0.0;
+        d*.accel_scale[i] = device.G / 8192.0;
+    }
+    if bytes.len < 35 { return }
+    r := proc(at: usize) -> f32 { return f32.from(device.i16_le(bytes, at)) };
+    // biases, then (pitch, yaw, roll) plus and minus: a DualShock 4 on USB
+    // gives the three pluses then the three minuses, the others pairs
+    plus: [3]f32 = undefined;
+    minus: [3]f32 = undefined;
+    paired := dualsense(d) or d*.bluetooth;
+    for i: in 0..3 {
+        plus[i] = r(7 + i * 4) if paired else r(7 + i * 2);
+        minus[i] = r(9 + i * 4) if paired else r(13 + i * 2);
+    }
+    speed := r(19) + r(21);
+    for i: in 0..3 {
+        range := plus[i] - minus[i];
+        if range > 1.0 and speed > 1.0 {
+            d*.gyro_bias[i] = r(1 + i * 2);
+            d*.gyro_scale[i] = speed / range * device.DEG;
+        }
+        // accelerometer: plus and minus are +1 g and -1 g
+        a_plus := r(23 + i * 4);
+        a_minus := r(25 + i * 4);
+        a_range := a_plus - a_minus;
+        if a_range > 1.0 {
+            d*.accel_bias[i] = a_plus - a_range / 2.0;
+            d*.accel_scale[i] = 2.0 / a_range * device.G;
+        }
+    }
+};
+
+// ---- input
+
+// One input report (`report[0]` its id): false when it isn't a state report.
+input := proc(d: *mut Device, report: *[]u8, now: f64, into: *mut Reading) -> bool {
+    if report.len < 10 { return false }
+    id := report[0]*;
+    if dualsense(d) {
+        if id == 0x01 and report.len >= 64 { return full(d, report[1..], now, into, true) }
+        if id == 0x31 and report.len >= 66 { return full(d, report[2..], now, into, true) }
+    } else {
+        if id == 0x01 and report.len >= 64 { return full(d, report[1..], now, into, false) }
+        if id == 0x11 and report.len >= 66 { return full(d, report[3..], now, into, false) }
+    }
+    if id == 0x01 {
+        // Bluetooth's short report: sticks, buttons, triggers
+        s := report[1..];
+        into.axis(.left_x, device.stick_u8(s[0]*));
+        into.axis(.left_y, device.stick_u8(s[1]*));
+        into.axis(.right_x, device.stick_u8(s[2]*));
+        into.axis(.right_y, device.stick_u8(s[3]*));
+        buttons(into, s[4]*, s[5]*, s[6]*);
+        into.axis(.left_trigger, f32.from(s[7]*) / 255.0);
+        into.axis(.right_trigger, f32.from(s[8]*) / 255.0);
+        return true;
+    }
+    return false;
+};
+
+// The full state, `s` from after the report's header.
+full := proc(d: *mut Device, s: *[]u8, now: f64, into: *mut Reading, ds: bool) -> bool {
+    into.axis(.left_x, device.stick_u8(s[0]*));
+    into.axis(.left_y, device.stick_u8(s[1]*));
+    into.axis(.right_x, device.stick_u8(s[2]*));
+    into.axis(.right_y, device.stick_u8(s[3]*));
+    // where each part is: DualSense, then DualShock 4
+    at_buttons: usize = 7 if ds else 4;
+    at_triggers: usize = 4 if ds else 7;
+    at_gyro: usize = 15 if ds else 12;
+    at_status: usize = 52 if ds else 29;
+    at_touch: usize = 32 if ds else 34;
+    into.axis(.left_trigger, f32.from(s[at_triggers]*) / 255.0);
+    into.axis(.right_trigger, f32.from(s[at_triggers + 1]*) / 255.0);
+    buttons(into, s[at_buttons]*, s[at_buttons + 1]*, s[at_buttons + 2]*);
+    // motion
+    m := Motion{ .at = now };
+    for i: in 0..3 {
+        g := f32.from(device.i16_le(s, at_gyro + i * 2));
+        a := f32.from(device.i16_le(s, at_gyro + 6 + i * 2));
+        m.gyro[i] = (g - d*.gyro_bias[i]) * d*.gyro_scale[i];
+        m.accel[i] = (a - d*.accel_bias[i]) * d*.accel_scale[i];
+    }
+    into*.motion = m;
+    // two fingers: 1920 x 1080 on a DualSense, 1920 x 942 on a DualShock 4
+    touches: [2]Touch = [Touch{ }, Touch{ }];
+    height: f32 = 1080.0 if ds else 942.0;
+    for i: in 0..2 {
+        p := at_touch + i * 4;
+        if s[p]* & 0x80 == 0 {
+            x := u32.from(s[p + 1]*) | (u32.from(s[p + 2]*) & 0x0f) << 8;
+            y := u32.from(s[p + 2]*) >> 4 | u32.from(s[p + 3]*) << 4;
+            touches[i] = .{ .down = true, .x = std.math.clamp(f32.from(x) / 1919.0, 0.0, 1.0), .y = std.math.clamp(f32.from(y) / (height - 1.0), 0.0, 1.0) };
+        }
+    }
+    into*.touches = touches;
+    // the battery
+    status := s[at_status]*;
+    level := status & 0x0f;
+    into*.has_battery = true;
+    if ds {
+        // high half: 0 on battery, 1 charging, 2 full
+        state := status >> 4;
+        into*.charging = state == 1;
+        into*.battery = 1.0 if state == 2 else std.math.min(f32.from(level) * 0.1 + 0.05, 1.0);
+    } else {
+        cable := status & 0x10 != 0;
+        into*.charging = cable and level < 11;
+        into*.battery = std.math.min(f32.from(level) * 0.1 + 0.05, 1.0) if level < 10 else 1.0;
+    }
+    return true;
+};
+
+// The three button bytes the two pads share: a hat and the shapes, the
+// shoulders and the small buttons, then PS, the touchpad, mute and (Edge)
+// the back buttons.
+buttons := proc(into: *mut Reading, b0: u8, b1: u8, b2: u8) {
+    hat := b0 & 0x0f;
+    into.button(.dpad_up, hat == 7 or hat == 0 or hat == 1);
+    into.button(.dpad_right, hat == 1 or hat == 2 or hat == 3);
+    into.button(.dpad_down, hat == 3 or hat == 4 or hat == 5);
+    into.button(.dpad_left, hat == 5 or hat == 6 or hat == 7);
+    into.button(.west, b0 & 0x10 != 0);
+    into.button(.south, b0 & 0x20 != 0);
+    into.button(.east, b0 & 0x40 != 0);
+    into.button(.north, b0 & 0x80 != 0);
+    into.button(.left_shoulder, b1 & 0x01 != 0);
+    into.button(.right_shoulder, b1 & 0x02 != 0);
+    into.button(.back, b1 & 0x10 != 0);
+    into.button(.start, b1 & 0x20 != 0);
+    into.button(.left_stick, b1 & 0x40 != 0);
+    into.button(.right_stick, b1 & 0x80 != 0);
+    into.button(.guide, b2 & 0x01 != 0);
+    into.button(.touchpad, b2 & 0x02 != 0);
+    into.button(.misc, b2 & 0x04 != 0);
+    into.button(.left_paddle, b2 & 0x40 != 0);
+    into.button(.right_paddle, b2 & 0x80 != 0);
+};
+
+// ---- output
+
+// The output report for what the program asked (rumble, light, player
+// lights, triggers): its length in `out`.
+output := proc(d: *mut Device, out: *mut Out) -> usize {
+    out.clear();
+    b := out*.bytes mut&[..];
+    low := device.unit(d*.low);
+    high := device.unit(d*.high);
+    if !dualsense(d) {
+        // DualShock 4: flags (rumble, light), the right (small) motor, the
+        // left, the light
+        at: usize = 3 if d*.bluetooth else 1;
+        if d*.bluetooth {
+            b[0]* = 0x11;
+            b[1]* = 0xc0;           // HID, with a CRC
+        } else {
+            b[0]* = 0x05;
+        }
+        b[at]* = 0x03;
+        b[at + 3]* = high;
+        b[at + 4]* = low;
+        b[at + 5]* = d*.light[0];
+        b[at + 6]* = d*.light[1];
+        b[at + 7]* = d*.light[2];
+        if !d*.bluetooth { return 32 }
+        device.put_u32_le(b, 74, device.crc_bt(0xa2, b[0..74]));
+        return 78;
+    }
+    // DualSense
+    at: usize = 3 if d*.bluetooth else 1;
+    if d*.bluetooth {
+        b[0]* = 0x31;
+        b[1]* = d*.counter << 4;
+        d*.counter = (d*.counter + 1) & 0x0f;
+        b[2]* = 0x10;
+    } else {
+        b[0]* = 0x02;
+    }
+    e := b[at..];
+    e[0]* = 0x01 | 0x02 | 0x04 | 0x08;     // rumble (as a DualShock 4's), both triggers' effects
+    e[1]* = 0x04 | 0x10;                    // the light, the player lights
+    e[2]* = high;
+    e[3]* = low;
+    trigger(d*.triggers[1], e[10..21]);
+    trigger(d*.triggers[0], e[21..32]);
+    e[38]* = 0x04;                          // the newer firmwares' better rumble
+    e[42]* = 0x00;                          // full brightness
+    e[43]* = player_lights(d*.player);
+    e[44]* = d*.light[0];
+    e[45]* = d*.light[1];
+    e[46]* = d*.light[2];
+    if !d*.bluetooth { return 63 }
+    device.put_u32_le(b, 74, device.crc_bt(0xa2, b[0..74]));
+    return 78;
+};
+
+// The five lights under the touchpad for players 1 to 5 (as the PS5 does).
+player_lights := proc(n: u8) -> u8 {
+    switch n {
+        0 do { return 0x00 }
+        1 do { return 0x04 }
+        2 do { return 0x0a }
+        3 do { return 0x15 }
+        4 do { return 0x1b }
+        else { return 0x1f }
+    }
+};
+
+// A trigger's effect as its 11 bytes. The trigger's travel is ten zones;
+// strengths go 1 to 8 (stored as 0 to 7, three bits a zone).
+trigger := proc(effect: types.TriggerEffect, e: *mut []u8) {
+    for x: in e { x* = 0 }
+    zone := proc(v: f32) -> u32 { return u32.from(std.math.clamp(v, 0.0, 1.0) * 9.0 + 0.5) };
+    level := proc(v: f32) -> u32 { return u32.from(std.math.clamp(v, 0.0, 1.0) * 7.0 + 0.5) };
+    switch effect {
+        .off do { e[0]* = 0x05 }
+        .resistance => r: do {
+            if r.strength <= 0.0 {
+                e[0]* = 0x05;
+                return;
+            }
+            active: u32 = 0;
+            forces: u32 = 0;
+            for i: in zone(r.start)..10 {
+                active |= u32.from(1) << i;
+                forces |= level(r.strength) << (3 * i);
+            }
+            e[0]* = 0x21;
+            e[1]* = u8.truncate(active);
+            e[2]* = u8.truncate(active >> 8);
+            device.put_u32_le(e, 3, forces);
+        }
+        .weapon => w: do {
+            // from zone 2 to 7, ending after it starts, up to 8
+            first := std.math.clamp(zone(w.start), 2, 7);
+            last := std.math.clamp(zone(w.end), first + 1, 8);
+            one: u32 = 1;
+            zones := (one << first) | (one << last);
+            e[0]* = 0x25;
+            e[1]* = u8.truncate(zones);
+            e[2]* = u8.truncate(zones >> 8);
+            e[3]* = u8.truncate(level(w.strength));
+        }
+        .vibration => v: do {
+            if v.strength <= 0.0 or v.frequency < 1.0 {
+                e[0]* = 0x05;
+                return;
+            }
+            active: u32 = 0;
+            amplitudes: u32 = 0;
+            for i: in zone(v.start)..10 {
+                active |= u32.from(1) << i;
+                amplitudes |= level(v.strength) << (3 * i);
+            }
+            e[0]* = 0x26;
+            e[1]* = u8.truncate(active);
+            e[2]* = u8.truncate(active >> 8);
+            device.put_u32_le(e, 3, amplitudes);
+            e[9]* = u8.from(std.math.clamp(v.frequency, 1.0, 255.0));
+        }
+    }
+};

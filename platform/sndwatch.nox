@@ -1,0 +1,64 @@
+// Sound devices coming and going on Linux: inotify on /dev/snd, where the
+// kernel adds and removes each card's nodes (controlC0, pcmC0D0p, ...).
+// The window says so with a `.sound_devices` event.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+
+export {
+    SoundWatch,
+}
+
+extern inotify_init1: proc(flags: c.int) -> c.int;
+extern inotify_add_watch: proc(fd: c.int, path: [*]u8, mask: u32) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern close: proc(fd: c.int) -> c.int;
+
+IN_CREATE: u32 = 0x100;
+IN_DELETE: u32 = 0x200;
+IN_MOVED_TO: u32 = 0x80;
+O_NONBLOCK: c.int = 0o4000;
+O_CLOEXEC: c.int = 0o2000000;
+
+SoundWatch := struct {
+    fd: c.int = -1,
+    started: bool = false,
+};
+
+// Starts watching (once); false when it can't (no /dev/snd).
+SoundWatch.start := proc(this: *mut Self) -> bool {
+    if this*.started { return this*.fd >= 0 }
+    this*.started = true;
+    this*.fd = inotify_init1(O_NONBLOCK | O_CLOEXEC);
+    if this*.fd < 0 { return false }
+    if inotify_add_watch(this*.fd, "/dev/snd\x00"&.ptr, IN_CREATE | IN_DELETE | IN_MOVED_TO) < 0 {
+        _ = close(this*.fd);
+        this*.fd = -1;
+    }
+    return this*.fd >= 0;
+};
+
+// Whether a card came or went since the last call (its nodes, read all
+// at once: one answer for a whole card).
+SoundWatch.changed := proc(this: *mut Self) -> bool {
+    if this*.fd < 0 { return false }
+    buffer: [4096]u8 = undefined;
+    changed := false;
+    while true {
+        got := read(this*.fd, buffer mut&[0..].ptr, buffer.len);
+        if got <= 0 { break }
+        at: usize = 0;
+        while at + 16 <= usize.from(got) {
+            length := usize.from(buffer[at + 12]) | usize.from(buffer[at + 13]) << 8 | usize.from(buffer[at + 14]) << 16 | usize.from(buffer[at + 15]) << 24;
+            name := buffer&[at + 16..std.math.min(at + 16 + length, usize.from(got))];
+            if name.starts_with("control"&) or name.starts_with("pcm"&) { changed = true }
+            at += 16 + length;
+        }
+    }
+    return changed;
+};
+
+SoundWatch.close := proc(this: *mut Self) {
+    if this*.fd >= 0 { _ = close(this*.fd) }
+    this*.fd = -1;
+};

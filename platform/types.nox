@@ -11,19 +11,34 @@ export {
     KeyEvent,
     MouseMove,
     MouseButton,
+    Clicks,
     Wheel,
+    Cursor,
+    CURSORS,
+    TextInput,
+    Composition,
+    Screen,
     PadId,
     PadButton,
     PadAxis,
+    PadKind,
+    pad_kind,
     PAD_BUTTONS,
     PAD_AXES,
     Gamepad,
+    Motion,
+    Touch,
+    PadFeatures,
+    TriggerEffect,
     PadButtonEvent,
     PadAxisEvent,
     Event,
     WindowOptions,
     WindowHandle,
     SoundOptions,
+    SoundDevice,
+    DUALSENSE_SOUND,
+    names_device,
     MediaError,
     clipboard_text,
 }
@@ -103,6 +118,34 @@ MouseButton := struct {
     down: bool,
     x: f32,
     y: f32,
+    // presses only: 2 for a double click, 3 for a triple (and on), as
+    // the system counts them (its double-click time and distance); 1 else
+    clicks: u8 = 1,
+};
+
+// Counts quick presses of a button in the same place, for backends whose
+// system doesn't: each press within `time` seconds and `distance` pixels
+// of the last one counts one more.
+Clicks := struct {
+    button: u8 = 0,
+    at: f64 = -100.0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    count: u8 = 0,
+};
+
+Clicks.press := proc(this: *mut Self, button: u8, now: f64, x: f32, y: f32, time: f64, distance: [2]f32) -> u8 {
+    near := std.math.abs(x - this*.x) <= distance[0] and std.math.abs(y - this*.y) <= distance[1];
+    if button == this*.button and now - this*.at <= time and near and this*.count < 255 {
+        this*.count += 1;
+    } else {
+        this*.count = 1;
+    }
+    this*.button = button;
+    this*.at = now;
+    this*.x = x;
+    this*.y = y;
+    return this*.count;
 };
 
 // A wheel turned: in notches (1.0 a notch), up and right positive.
@@ -126,9 +169,14 @@ PadButton := union.open(u8) {
     left_stick: = 7, right_stick: = 8,
     left_shoulder: = 9, right_shoulder: = 10,
     dpad_up: = 11, dpad_down: = 12, dpad_left: = 13, dpad_right: = 14,
-    misc: = 15,             // share, capture or mute
+    misc: = 15,             // Xbox share, Nintendo capture, DualSense mute
+    touchpad: = 16,         // a PlayStation pad's touchpad, pressed
+    left_paddle: = 17,      // the back buttons (Xbox Elite P3 and P1,
+    right_paddle: = 18,     // DualSense Edge), and the right Joy-Con's SL, SR
+    left_paddle2: = 19,     // Xbox Elite P4 and P2, and the left
+    right_paddle2: = 20,    // Joy-Con's SL, SR
 };
-PAD_BUTTONS := 16;
+PAD_BUTTONS := 21;
 
 // Sticks from -1 to 1 (x to the right, y down), triggers from 0 to 1.
 PadAxis := union.open(u8) {
@@ -137,9 +185,77 @@ PadAxis := union.open(u8) {
 };
 PAD_AXES := 6;
 
+// How the pointer looks over the window: the system's own shapes, from
+// the desktop's cursor theme (Xcursor themes on X11, Windows' cursors,
+// CSS cursors in a page). `Window.set_cursor` chooses one.
+Cursor := union.open(u8) {
+    arrow: = 0,             // the usual pointer
+    text: = 1,              // an I-beam, over text to type in or select
+    hand: = 2,              // a pointing hand, over links
+    wait: = 3,              // busy: nothing can be done now
+    progress: = 4,          // busy, but the program still answers (an arrow with a spinner)
+    crosshair: = 5,
+    move: = 6,              // four arrows: drag to move
+    resize_ew: = 7,         // left and right arrows: a side, a splitter
+    resize_ns: = 8,         // up and down arrows
+    resize_nwse: = 9,       // the top left or bottom right corner
+    resize_nesw: = 10,      // the top right or bottom left corner
+    forbidden: = 11,        // can't be done, or dropped here
+    hidden: = 12,           // no pointer (it still moves and clicks)
+};
+CURSORS := 13;
+
+// What a gamepad is, for what its buttons say on them: Xbox's A sits
+// where PlayStation's cross and Nintendo's B do (`.south`), but a game
+// that shows "press A" wants the right letter. `.other`: nothing said
+// (labels as on an Xbox controller, as most pads on a computer have).
+PadKind := union.open(u8) {
+    other: = 0,
+    xbox_360: = 1,
+    xbox: = 2,              // Xbox One and Series
+    ps3: = 3,
+    ps4: = 4,
+    ps5: = 5,               // DualSense
+    switch_pro: = 6,        // and the other Nintendo pads
+    joycon_left: = 7,
+    joycon_right: = 8,
+    joycon_pair: = 9,       // two Joy-Cons as one pad
+};
+
+// A pad's motion sensors, as last read: `gyro` in radians a second (x:
+// pitch, the front up; y: yaw, turning left; z: roll, the right side
+// down... as a DualSense reports them, every pad turned to that), `accel`
+// in metres a second squared, gravity included (lying flat: y = 9.8).
+Motion := struct {
+    gyro: [3]f32 = [0.0, 0.0, 0.0],
+    accel: [3]f32 = [0.0, 0.0, 0.0],
+    at: f64 = 0.0,          // when (media.seconds())
+};
+
+// A finger on a touchpad: x from 0 (left) to 1, y from 0 (top) to 1.
+Touch := struct {
+    down: bool = false,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+};
+
+// What a pad can do beyond buttons and sticks (as far as media drives it).
+PadFeatures := struct {
+    rumble: bool = false,
+    motion: bool = false,           // gyro and accelerometer
+    touchpad: bool = false,
+    light: bool = false,            // a colour light (DualSense, DualShock 4)
+    player_lights: bool = false,    // the player number lights
+    trigger_effects: bool = false,  // DualSense's adaptive triggers
+    hd_rumble: bool = false,        // Nintendo's: a frequency and a strength each side
+};
+
 // A plugged-in gamepad as the program last heard of it (its events so far).
 Gamepad := struct {
     id: PadId,
+    kind: PadKind = .other,
+    vendor: u16 = 0,        // its USB vendor and product, 0 when not known
+    product: u16 = 0,
     buttons: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
     axes: [PAD_AXES]f32 = [0.0].repeat(PAD_AXES),
     name_bytes: [64]u8 = [0].repeat(64),
@@ -148,11 +264,157 @@ Gamepad := struct {
     // the focus (the backends write these)
     held: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
     position: [PAD_AXES]f32 = [0.0].repeat(PAD_AXES),
+    // beyond buttons and sticks: the state as last read (no events)
+    can: PadFeatures = .{ },
+    motion: Motion = .{ },          // a Joy-Con pair: the left one's
+    motion2: Motion = .{ },         // a Joy-Con pair: the right one's
+    touches: [2]Touch = [Touch{ }, Touch{ }],
+    battery: f32 = -1.0,            // 0 to 1, -1: not known (or wired without one)
+    charging: bool = false,
+    wireless: bool = false,
 };
 
 // The name the system gives it (UTF-8, cut at 64 bytes).
 Gamepad.name := proc(this: *Self) -> *[]u8 {
     return this*.name_bytes&[0..this*.name_len];
+};
+
+// What is written on a button, or its usual name ("A", "Cross", "LB",
+// "L1", "ZL" is a trigger: see `axis_label`).
+Gamepad.label := proc(this: *Self, button: PadButton) -> *str {
+    return label_of(this*.kind, button);
+};
+
+// The triggers' names ("LT", "L2", "ZL"), the sticks' ("Left stick X").
+Gamepad.axis_label := proc(this: *Self, axis: PadAxis) -> *str {
+    family := family_of(this*.kind);
+    switch axis {
+        .left_x do { return "Left stick X"& }
+        .left_y do { return "Left stick Y"& }
+        .right_x do { return "Right stick X"& }
+        .right_y do { return "Right stick Y"& }
+        .left_trigger do { return pick(family, "LT"&, "L2"&, "ZL"&) }
+        .right_trigger do { return pick(family, "RT"&, "R2"&, "ZR"&) }
+        else { return ""& }
+    }
+};
+
+pick := proc(family: usize, xbox: *str, playstation: *str, nintendo: *str) -> *str {
+    switch family {
+        1 do { return playstation }
+        2 do { return nintendo }
+        else { return xbox }
+    }
+};
+
+// 0 Xbox (and others), 1 PlayStation, 2 Nintendo.
+family_of := proc(kind: PadKind) -> usize {
+    switch kind {
+        .ps3, .ps4, .ps5 do { return 1 }
+        .switch_pro, .joycon_left, .joycon_right, .joycon_pair do { return 2 }
+        else { return 0 }
+    }
+};
+
+label_of := proc(kind: PadKind, button: PadButton) -> *str {
+    family := family_of(kind);
+    switch button {
+        .south do { return pick(family, "A"&, "Cross"&, "B"&) }
+        .east do { return pick(family, "B"&, "Circle"&, "A"&) }
+        .west do { return pick(family, "X"&, "Square"&, "Y"&) }
+        .north do { return pick(family, "Y"&, "Triangle"&, "X"&) }
+        .left_shoulder do { return pick(family, "LB"&, "L1"&, "L"&) }
+        .right_shoulder do { return pick(family, "RB"&, "R1"&, "R"&) }
+        .left_stick do { return pick(family, "LS"&, "L3"&, "LS"&) }
+        .right_stick do { return pick(family, "RS"&, "R3"&, "RS"&) }
+        .dpad_up do { return "Up"& }
+        .dpad_down do { return "Down"& }
+        .dpad_left do { return "Left"& }
+        .dpad_right do { return "Right"& }
+        .back do {
+            switch kind {
+                .xbox_360 do { return "Back"& }
+                .ps3 do { return "Select"& }
+                .ps4 do { return "Share"& }
+                .ps5 do { return "Create"& }
+                else { return pick(family, "View"&, "Share"&, "−"&) }
+            }
+        }
+        .start do {
+            switch kind {
+                .xbox_360, .ps3 do { return "Start"& }
+                else { return pick(family, "Menu"&, "Options"&, "+"&) }
+            }
+        }
+        .guide do { return pick(family, "Guide"&, "PS"&, "Home"&) }
+        .misc do { return pick(family, "Share"&, "Mute"&, "Capture"&) }
+        .touchpad do { return "Touchpad"& }
+        .left_paddle do { return pick(family, "P3"&, "LB"&, "SL"&) }
+        .right_paddle do { return pick(family, "P1"&, "RB"&, "SR"&) }
+        .left_paddle2 do { return pick(family, "P4"&, "LB"&, "SL"&) }
+        .right_paddle2 do { return pick(family, "P2"&, "RB"&, "SR"&) }
+        else { return ""& }
+    }
+};
+
+// What a pad is, from its USB vendor and product, else from words in its
+// name (a system that gives neither: `.other`).
+pad_kind := proc(vendor: u16, product: u16, name: *[]u8) -> PadKind {
+    switch vendor {
+        0x045e do {                     // Microsoft
+            switch product {
+                0x028e, 0x028f, 0x0291, 0x02a0, 0x02a1, 0x0719 do { return .xbox_360 }
+                else { return .xbox }
+            }
+        }
+        0x054c do {                     // Sony
+            switch product {
+                0x0268 do { return .ps3 }
+                0x0ce6, 0x0df2 do { return .ps5 }
+                else { return .ps4 }
+            }
+        }
+        0x057e do {                     // Nintendo
+            switch product {
+                0x2006 do { return .joycon_left }
+                0x2007 do { return .joycon_right }
+                0x2008, 0x200e do { return .joycon_pair }
+                else { return .switch_pro }
+            }
+        }
+        else { }
+    }
+    if has_word(name, "joy-con"&) {
+        if has_word(name, "l+r"&) or has_word(name, "combined"&) or has_word(name, "pair"&) { return .joycon_pair }
+        if has_word(name, "(l)"&) or has_word(name, "left"&) { return .joycon_left }
+        if has_word(name, "(r)"&) or has_word(name, "right"&) { return .joycon_right }
+        return .joycon_pair;
+    }
+    if has_word(name, "xbox 360"&) { return .xbox_360 }
+    if has_word(name, "xbox"&) or has_word(name, "xinput"&) { return .xbox }
+    if has_word(name, "dualsense"&) or has_word(name, "ps5"&) { return .ps5 }
+    if has_word(name, "dualshock 3"&) or has_word(name, "ps3"&) { return .ps3 }
+    if has_word(name, "dualshock"&) or has_word(name, "ps4"&) or has_word(name, "playstation"&) { return .ps4 }
+    if has_word(name, "nintendo"&) or has_word(name, "pro controller"&) or has_word(name, "switch"&) { return .switch_pro }
+    return .other;
+};
+
+// `word` (lowercase) in `name`, whatever its case.
+has_word := proc(name: *[]u8, word: *[]u8) -> bool {
+    if name.len < word.len { return false }
+    for i: in 0..name.len - word.len + 1 {
+        same := true;
+        for j: in 0..word.len {
+            a := name[i + j]*;
+            if a >= 'A' and a <= 'Z' { a += 32 }
+            if a != word[j]* {
+                same = false;
+                break;
+            }
+        }
+        if same { return true }
+    }
+    return false;
 };
 
 Gamepad.down := proc(this: *Self, button: PadButton) -> bool {
@@ -163,6 +425,18 @@ Gamepad.down := proc(this: *Self, button: PadButton) -> bool {
 Gamepad.axis := proc(this: *Self, axis: PadAxis) -> f32 {
     at := usize.from(PadAxis.tag_of(axis));
     return this*.axes[at] if at < PAD_AXES else 0.0;
+};
+
+// A DualSense trigger's feel (`Window.trigger_effect`). Positions and
+// strengths go from 0 to 1 (0: the trigger at rest).
+TriggerEffect := union {
+    off:,
+    // pushes back from `start` to the end of its travel
+    resistance: struct { start: f32, strength: f32 },
+    // pushes back between `start` and `end`, then gives way: a gun's trigger
+    weapon: struct { start: f32, end: f32, strength: f32 },
+    // shakes from `start` on, `frequency` times a second (up to 255)
+    vibration: struct { start: f32, strength: f32, frequency: f32 },
 };
 
 PadButtonEvent := struct {
@@ -191,6 +465,54 @@ Event := union {
     pad_removed: PadId,
     pad_button: PadButtonEvent,
     pad_axis: PadAxisEvent,
+    composition:,           // the text an input method is composing changed: Window.composition()
+    moved: [2]i32,          // the drawable area's top left is there on the desktop now
+    minimized:,             // to the taskbar or dock
+    maximized:,
+    restored:,              // back from minimized or maximized
+    pointer_inside: bool,   // the pointer came over the window (true) or left it (false)
+    sound_devices:,         // speakers or microphones came or went: media.sound_devices() again
+};
+
+// A screen (a monitor), as `Window.screens` lists them.
+Screen := struct {
+    bounds: [4]i32 = [0, 0, 0, 0],      // x, y, width, height on the desktop, in pixels
+    usable: [4]i32 = [0, 0, 0, 0],      // the same without task bars and docks
+    scale: f32 = 1.0,                   // as Window.scale would be there
+    refresh: f32 = 0.0,                 // times a second it is redrawn (0: not known)
+    primary: bool = false,
+    name_bytes: [64]u8 = [0].repeat(64),
+    name_len: usize = 0,
+};
+
+// What the system calls it ("DP-1", "DELL U2720Q"...).
+Screen.name := proc(this: *Self) -> *[]u8 {
+    return this*.name_bytes&[0..this*.name_len];
+};
+
+Screen.set_name := proc(this: *mut Self, name: *[]u8) {
+    n := std.math.min(name.len, this*.name_bytes.len);
+    std.mem.copy(this*.name_bytes mut&[0..n], name[0..n]);
+    this*.name_len = n;
+};
+
+// Where text is being typed, for input methods (Chinese, Japanese,
+// Korean...: keys compose a word, then a list offers what it may be).
+// `Window.text_input` takes one while a text field has the keyboard.
+TextInput := struct {
+    area: [4]f32 = [0.0, 0.0, 0.0, 0.0],    // the caret's box (x, y, width, height) in pixels: the list shows beside it
+    // the program draws the text being composed itself, at its caret
+    // (`.composition` events, `Window.composition()`); else the input
+    // method shows it in a small window of its own at `area`
+    inline: bool = false,
+};
+
+// The text an input method is composing (not typed yet: what is chosen
+// comes as `.text` events), and where its caret is (a byte index).
+// Empty when nothing is being composed.
+Composition := struct {
+    text: *str,
+    caret: usize,
 };
 
 WindowOptions := struct {
@@ -200,8 +522,14 @@ WindowOptions := struct {
     fullscreen: bool = false,
     // `size` is in normal pixels: the window opens at size × scale
     // (Window.scale) and keeps its size in normal pixels when the scale
-    // changes. Without it the window keeps its size in pixels.
+    // changes. Without it the window keeps its size in pixels. (The
+    // size limits below too.)
     scaled: bool = false,
+    position: ?[2]i32 = null,       // the drawable area's top left on the desktop, null: where the system likes
+    min_size: [2]u32 = [0, 0],      // the smallest the user may make it (0: no limit)
+    max_size: [2]u32 = [0, 0],      // the largest (0: no limit)
+    borderless: bool = false,       // no title bar or frame
+    on_top: bool = false,           // above other windows
 };
 
 // What a GPU library needs to draw in a window: std's WindowHandle (the
@@ -213,6 +541,59 @@ SoundOptions := struct {
     rate: u32 = 48000,      // frames a second
     channels: u32 = 2,      // interleaved: left, right, left, ...
     latency: f32 = 0.02,    // seconds of sound queued ahead, at most
+    // the device (speakers, or a microphone for Microphone.open) whose
+    // name holds these words (any case; names as `sound_devices` lists
+    // them), the system's default when null: `DUALSENSE_SOUND` for a
+    // DualSense's speaker and haptics (desktop only)
+    device: ?*str = null,
+};
+
+// A sound device, as `media.sound_devices` lists them: open it with its
+// name in `SoundOptions.device` (or null for the default).
+SoundDevice := struct {
+    name_bytes: [128]u8 = [0].repeat(128),
+    name_len: usize = 0,
+    default: bool = false,      // the system's choice: what `device = null` opens
+    input: bool = false,        // a microphone (else speakers)
+};
+
+SoundDevice.name := proc(this: *Self) -> *[]u8 {
+    return this*.name_bytes&[0..this*.name_len];
+};
+
+// Keeps `name` (cut at a whole character when too long).
+SoundDevice.set_name := proc(this: *mut Self, name: *[]u8) {
+    n := std.math.min(name.len, this*.name_bytes.len);
+    while n < name.len and n > 0 and name[n]* & 0xc0 == 0x80 { n -= 1 }
+    std.mem.copy(this*.name_bytes mut&[0..n], name[0..n]);
+    this*.name_len = n;
+};
+
+// A DualSense plugged in by USB is also a sound card with four channels:
+// its speaker (or headphones) on the first two, and its two haptic
+// actuators, left and right, on the third and fourth: sound played there
+// is felt in the hands. Open it with
+// `.{ .device = media.DUALSENSE_SOUND, .channels = 4 }`.
+DUALSENSE_SOUND := "Wireless Controller"&;
+
+// Whether `name` holds `words`, whatever their case.
+names_device := proc(name: *[]u8, words: *[]u8) -> bool {
+    if name.len < words.len { return false }
+    for i: in 0..name.len - words.len + 1 {
+        same := true;
+        for j: in 0..words.len {
+            a := name[i + j]*;
+            b := words[j]*;
+            if a >= 'A' and a <= 'Z' { a += 32 }
+            if b >= 'A' and b <= 'Z' { b += 32 }
+            if a != b {
+                same = false;
+                break;
+            }
+        }
+        if same { return true }
+    }
+    return false;
 };
 
 // What went wrong, with the system's own words when it gave any.

@@ -17,11 +17,113 @@ rgb := kit.rgb;
 rgba := kit.rgba;
 L := kit.LOOK;
 
-// How a controller labels its face buttons.
+Atomic := std.atomic.Value;
+
+// A wired DualSense's haptic motors, played as sound on the pad's
+// channels 3 and 4 (its speaker, on 1 and 2, stays quiet). The window
+// thread asks for a shape; the sound thread plays it.
+Haptics := struct {
+    asked: Atomic(u32) = .{ .raw = 0 },     // 1 tap, 2 buzz, 3 sweep; 0 when taken
+    strength: Atomic(u32) = .{ .raw = 700 },  // thousandths
+    shape: u32 = 0,                         // the sound thread's own
+    t: f32 = 0.0,                           // seconds into it
+    phase: f32 = 0.0,
+};
+
+HAPTIC_SHAPES: [3]*str = ["Tap"&, "Buzz"&, "Sweep"&];
+
+Haptics.render := proc(this: *mut Self, out: *mut []f32) {
+    asked := this*.asked mut&.swap(0, .acquire);
+    if asked != 0 {
+        this*.shape = asked;
+        this*.t = 0.0;
+        this*.phase = 0.0;
+    }
+    k := f32.from(this*.strength&.load(.relaxed)) / 1000.0;
+    dt: f32 = 1.0 / 48000.0;
+    frames := out.len / 4;
+    for i: in 0..frames {
+        left: f32 = 0.0;
+        right: f32 = 0.0;
+        t := this*.t;
+        switch this*.shape {
+            1 do {          // a knock: 30 ms at 170 Hz, dying away
+                if t < 0.03 {
+                    v := sine(this*.phase) * f32.from(std.math.exp(f64.from(-t * 120.0)));
+                    left = v;
+                    right = v;
+                }
+                this*.phase += 170.0 * dt;
+            }
+            2 do {          // a hum: 0.4 s at 90 Hz, swelling and fading
+                if t < 0.4 {
+                    v := sine(this*.phase) * sine(t / 0.8);
+                    left = v;
+                    right = v;
+                }
+                this*.phase += 90.0 * dt;
+            }
+            3 do {          // left hand to right hand, rising from 60 to 240 Hz
+                if t < 1.2 {
+                    x := t / 1.2;
+                    v := sine(this*.phase);
+                    left = v * f32.from(std.math.cos(f64.from(x) * 1.5707963));
+                    right = v * f32.from(std.math.sin(f64.from(x) * 1.5707963));
+                    this*.phase += (60.0 + 180.0 * x) * dt;
+                }
+            }
+            else { }
+        }
+        if this*.phase >= 1.0 { this*.phase -= 1.0 }
+        this*.t = t + dt;
+        out[i * 4]* = 0.0;
+        out[i * 4 + 1]* = 0.0;
+        out[i * 4 + 2]* = left * k;
+        out[i * 4 + 3]* = right * k;
+    }
+};
+
+// sin of a turn's fraction
+sine := proc(turns: f32) -> f32 {
+    return f32.from(std.math.sin(f64.from(turns) * 6.2831853));
+};
+
+static haptics: Haptics = .{ };
+
+// How a controller is laid out and labelled.
 Style := union {
-    xbox:,          // A B X Y (and most controllers on a computer)
-    playstation:,   // cross, circle, square, triangle
-    nintendo:,      // B A Y X: A on the right
+    xbox:,          // A B X Y, LB/RB, LT/RT (and most controllers on a computer)
+    playstation:,   // cross, circle, square, triangle; L1/R1, L2/R2; a touchpad
+    nintendo:,      // B A Y X (A on the right); L/R, ZL/ZR; minus and plus
+};
+
+// Where a style puts its parts, in the controller's 640 x 360 units.
+Layout := struct {
+    left_stick: [2]f32,
+    right_stick: [2]f32,
+    dpad: [2]f32,
+    face: [2]f32,       // the middle of the four
+    guide: [2]f32,
+    back: [2]f32,
+    start: [2]f32,
+    misc: [2]f32,
+};
+
+layout_of := proc(style: Style) -> Layout {
+    switch style {
+        .xbox do {
+            return .{ .left_stick = [206.0, 146.0], .right_stick = [380.0, 232.0], .dpad = [262.0, 232.0], .face = [436.0, 146.0],
+                .guide = [320.0, 112.0], .back = [286.0, 150.0], .start = [354.0, 150.0], .misc = [320.0, 176.0] };
+        }
+        .nintendo do {
+            return .{ .left_stick = [206.0, 146.0], .right_stick = [380.0, 232.0], .dpad = [262.0, 232.0], .face = [436.0, 146.0],
+                .guide = [350.0, 178.0], .back = [282.0, 116.0], .start = [358.0, 116.0], .misc = [290.0, 178.0] };
+        }
+        .playstation do {
+            return .{ .left_stick = [262.0, 232.0], .right_stick = [380.0, 232.0], .dpad = [206.0, 146.0], .face = [436.0, 146.0],
+                .guide = [321.0, 194.0], .back = [246.0, 100.0], .start = [394.0, 100.0], .misc = [320.0, 116.0] };
+        }
+    }
 };
 
 TRAIL := 40;
@@ -48,8 +150,20 @@ App := struct {
     rumbled: bool = true,           // the controller said it can
     shaking: bool = false,          // rumbling: the body moves (not in the base then)
     connected_at: f64 = -10.0,
+    // the extras: what was last asked of the pad
+    player: u8 = 0,
+    colour: usize = 0,
+    effect: usize = 0,              // 0 off, 1 resistance, 2 weapon, 3 vibration
+    effect_strength: f32 = 0.7,
+    hd_pitch: f32 = 0.35,           // 0..1: 40 to 1250 Hz
+    hd_strength: f32 = 0.7,
+    told_pad: media.PadId = 0,      // the pad the lights were set on
+    motors: ?media.Speakers = null, // a wired DualSense's sound card, once asked
+    motors_failed: bool = false,
     // the pictures' boxes this frame
     title_box: u32 = 0,
+    motion_box: u32 = 0,
+    swatch_boxes: [6]u32 = [0, 0, 0, 0, 0, 0],
     stage_box: u32 = 0,
     sticks_box: u32 = 0,
     triggers_box: u32 = 0,
@@ -104,6 +218,14 @@ App.step := proc(this: *mut Self) -> bool {
         moving = true;
     }
     if s*.now < this*.rumble_until or s*.now - this*.connected_at < 1.5 { moving = true }
+    if pad? => p: {
+        if p*.can.motion or p*.can.touchpad { moving = true }
+        // a new pad: show it as player 1, in the chosen colour
+        if p*.id != this*.told_pad {
+            this*.told_pad = p*.id;
+            this.lights();
+        }
+    }
     s*.animate = moving;
     if s.wants_frame() {
         u := s.begin_ui();
@@ -149,7 +271,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
                     u.heading("Triggers");
                     this*.triggers_box = s.place("triggers"&, .{ .width = .grow, .height = .{ .fixed = 58.0 } });
                 });
-                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                     u.heading("Rumble");
                     u.caption("Each motor alone, then both.");
                     u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
@@ -170,8 +292,174 @@ describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
                 });
             });
         });
+        if pad? => p: { extras(this, u, p) }
     });
-    _ = pad;
+};
+
+COLOURS: [6]u32 = [0x3d6dff, 0xff3b5c, 0x29d17a, 0xffb020, 0xb062ff, 0xffffff];
+EFFECTS: [4]*str = ["Off"&, "Resistance"&, "Weapon"&, "Vibration"&];
+
+// The cards for what a pad has beyond buttons and sticks: motion, lights,
+// the triggers' feel (DualSense) or the rumble's pitch (Nintendo).
+extras := proc(this: *mut App, u: *mut ui.Ui, p: *media.Gamepad) {
+    s := this*.shell mut&;
+    can := p*.can;
+    if !can.motion and !can.light and !can.player_lights and !can.trigger_effects and !can.hd_rumble { return }
+    u.row(.{ .width = .grow, .height = .{ .fixed = 192.0 }, .gap = 16.0 }, proc() {
+        if can.motion {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                u.heading("Motion");
+                this*.motion_box = s.place("motion"&, .{ .width = .grow, .height = .grow });
+            });
+        }
+        if can.light or can.player_lights {
+            u.box(kit.card(.{ .width = .{ .fixed = 270.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.heading("Lights");
+                if can.light {
+                    u.row(.{ .width = .grow, .height = .{ .fixed = 30.0 }, .gap = 8.0 }, proc() {
+                        for i: in 0..COLOURS.len {
+                            u.scope(u64.from(i), proc() {
+                                box := s.place("swatch"&, .{ .width = .grow, .height = .grow });
+                                this*.swatch_boxes[i] = box;
+                                if u.press(box).clicked {
+                                    this*.colour = i;
+                                    this.lights();
+                                }
+                            });
+                        }
+                    });
+                }
+                if can.player_lights {
+                    u.caption("Player");
+                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                        for n: in 0..5 {
+                            u.scope(u64.from(n), proc() {
+                                style := u*.theme.primary if u8.from(n) == this*.player else u*.theme.button;
+                                if u.button_styled(f"{n}" if n > 0 else f"Off", style) {
+                                    this*.player = u8.from(n);
+                                    this.lights();
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        }
+        if can.trigger_effects {
+            u.box(kit.card(.{ .width = .{ .fixed = 380.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.heading("Trigger feel");
+                u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                    for e: in 0..EFFECTS.len {
+                        u.scope(u64.from(e), proc() {
+                            style := u*.theme.primary if e == this*.effect else u*.theme.button;
+                            if u.button_styled(EFFECTS[e]*, style) {
+                                this*.effect = e;
+                                this.feel();
+                            }
+                        });
+                    }
+                });
+                u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
+                    u.label("Strength");
+                    if u.slider("feel"&, this*.effect_strength mut&, 0.1, 1.0) { this.feel() }
+                });
+                if p*.kind == .ps5 and !p*.wireless {
+                    u.row(.{ .width = .grow, .gap = 6.0, .align_y = .center }, proc() {
+                        u.label("Haptics");
+                        u.spacer();
+                        for h: in 0..HAPTIC_SHAPES.len {
+                            u.scope(u64.from(h), proc() {
+                                if u.button(HAPTIC_SHAPES[h]*) { this.haptic(u32.from(h) + 1) }
+                            });
+                        }
+                    });
+                    if this*.motors_failed { u.caption("Its sound card isn't there: haptics need the cable.") }
+                } else {
+                    u.caption("Pull either trigger to feel it.");
+                }
+            });
+        } else if can.hd_rumble {
+            u.box(kit.card(.{ .width = .{ .fixed = 380.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.heading("HD rumble");
+                u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
+                    u.label("Pitch");
+                    _ = u.slider("pitch"&, this*.hd_pitch mut&, 0.0, 1.0);
+                    u.label(f"{hz(this*.hd_pitch)#.0f} Hz");
+                });
+                u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
+                    u.label("Strength");
+                    _ = u.slider("hd strength"&, this*.hd_strength mut&, 0.0, 1.0);
+                });
+                u.row(.{ .width = .grow, .gap = 8.0 }, proc() {
+                    if u.button("Left") { this.buzz(0) }
+                    if u.button("Right") { this.buzz(1) }
+                    u.spacer();
+                    if u.button_primary("Both") { this.buzz(2) }
+                });
+            });
+        }
+    });
+};
+
+// 0..1 as 40 to 1250 Hz, evenly in pitch.
+hz := proc(v: f32) -> f32 {
+    return 40.0 * f32.from(std.math.pow(f64.from(1250.0 / 40.0), f64.from(v)));
+};
+
+App.lights := proc(this: *mut Self) {
+    pad := this.pad()? orelse return;
+    if this*.shell.demo { return }
+    c := COLOURS[this*.colour];
+    win := this*.shell.win mut&;
+    _ = win.pad_light(pad*.id, u8.truncate(c >> 16), u8.truncate(c >> 8), u8.truncate(c));
+    _ = win.pad_player(pad*.id, this*.player);
+};
+
+App.feel := proc(this: *mut Self) {
+    pad := this.pad()? orelse return;
+    k := this*.effect_strength;
+    effect: media.TriggerEffect = .off;
+    switch this*.effect {
+        1 do { effect = .{ .resistance = .{ .start = 0.15, .strength = k } } }
+        2 do { effect = .{ .weapon = .{ .start = 0.3, .end = 0.6, .strength = k } } }
+        3 do { effect = .{ .vibration = .{ .start = 0.1, .strength = k, .frequency = 30.0 } } }
+        else { }
+    }
+    win := this*.shell.win mut&;
+    _ = win.trigger_effect(pad*.id, 0, effect);
+    _ = win.trigger_effect(pad*.id, 1, effect);
+};
+
+// A DualSense's haptic motors, through its sound card (opened the
+// first time).
+App.haptic := proc(this: *mut Self, shape: u32) {
+    if this*.shell.demo { return }
+    if this*.motors == null and !this*.motors_failed {
+        options := media.SoundOptions{ .device = media.DUALSENSE_SOUND, .channels = 4 };
+        switch media.Speakers.open(options, haptics mut&, Haptics.render) {
+            .ok => s: do { this*.motors = s }
+            .err do { this*.motors_failed = true }
+        }
+    }
+    if this*.motors == null { return }
+    haptics.strength mut&.store(u32.from(this*.effect_strength * 1000.0), .relaxed);
+    haptics.asked mut&.store(shape, .release);
+};
+
+// Nintendo's rumble at the chosen pitch: the low band there (an octave
+// up in the high band), on one side or both, for a second.
+App.buzz := proc(this: *mut Self, side: u32) {
+    pad := this.pad()? orelse return;
+    f := hz(this*.hd_pitch);
+    k := this*.hd_strength;
+    low_hz := std.math.clamp(f, 41.0, 626.0);
+    high_hz := std.math.clamp(f * 2.0, 82.0, 1253.0);
+    bands: [4]f32 = [low_hz, k if f <= 626.0 else 0.0, high_hz, k * 0.6 if f <= 626.0 else k];
+    if this*.shell.win mut&.rumble_hd(pad*.id, side, bands, 1.0) {
+        this*.rumble_until = this*.shell.now + 1.0;
+        this*.rumble_low = k if side != 1 else 0.0;
+        this*.rumble_high = k if side != 0 else 0.0;
+    }
 };
 
 App.rumble := proc(this: *mut Self, low: f32, high: f32) {
@@ -216,7 +504,7 @@ draw_still := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     }
     if !this*.shaking {
         pc := this.stage(c);
-        body(pc&, 1.0 if pad != null else 0.35);
+        body(pc&, 1.0 if pad != null else 0.35, style_of(pad));
     }
 };
 
@@ -226,7 +514,7 @@ draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     pc := this.stage(c);
     style := style_of(pad);
     if pad? => p: {
-        if this*.shaking { body(pc&, 1.0) }
+        if this*.shaking { body(pc&, 1.0, style) }
         controller(this, pc&, p, style, 1.0);
         if this*.shaking { waves(this, pc&, f32.from(s*.now)) }
     } else {
@@ -257,8 +545,30 @@ draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
         lt = p.axis(.left_trigger);
         rt = p.axis(.right_trigger);
     }
-    kit.meter(tc&, 0.0, 0.0, tg.w / k, "Left"&, lt);
-    kit.meter(tc&, 0.0, 32.0, tg.w / k, "Right"&, rt);
+    shown := pad? orelse Pad0&;
+    kit.meter(tc&, 0.0, 0.0, tg.w / k, shown.axis_label(.left_trigger), lt);
+    kit.meter(tc&, 0.0, 32.0, tg.w / k, shown.axis_label(.right_trigger), rt);
+
+    if pad? => p: {
+        // the battery, left of the "Connected" pill
+        if p*.battery >= 0.0 {
+            tr := s.rect_of(this*.title_box);
+            t := c.fit(tr, tr.w / k, tr.h / k);
+            battery(t&, tr.w / k - 140.0, 28.0, p*.battery, p*.charging);
+        }
+        if p*.can.motion {
+            mr := s.rect_of(this*.motion_box);
+            mc := c.fit(mr, mr.w / k, mr.h / k);
+            motion(mc&, mr.w / k, mr.h / k, p);
+        }
+        if p*.can.light {
+            for box: in this*.swatch_boxes&, i: usize in 0.. {
+                r := s.rect_of(box*);
+                sc2 := c.fit(r, r.w / k, r.h / k);
+                swatch(sc2&, r.w / k, r.h / k, kit.rgb(COLOURS[i]), i == this*.colour);
+            }
+        }
+    }
 };
 
 static Pad0: media.Gamepad = .{ .id = 0 };
@@ -266,41 +576,17 @@ static Pad0: media.Gamepad = .{ .id = 0 };
 // What `-- N picture.png demo` shows.
 static Demo: media.Gamepad = .{
     .id = 1,
-    .buttons = [true, false, false, false, false, false, false, false, false, false, true, false, false, true, false, false],
     .axes = [0.62, -0.38, -0.25, 0.7, 0.3, 0.85],
 };
 DEMO_NAME := "Xbox Wireless Controller";
 
-contains_any := proc(name: *[]u8, words: *[]*str) -> bool {
-    for w: in words {
-        if name.len < w*.len { continue }
-        for i: in 0..name.len - w*.len + 1 {
-            same := true;
-            for j: in 0..w*.len {
-                a := name[i + j]*;
-                if a >= 'A' and a <= 'Z' { a += 32 }
-                if a != w*[j]* {
-                    same = false;
-                    break;
-                }
-            }
-            if same { return true }
-        }
-    }
-    return false;
-};
-
-XBOX := ["xbox"&, "xinput"&, "microsoft"&];
-SONY := ["sony"&, "playstation"&, "dualsense"&, "dualshock"&, "wireless controller"&, "ps4"&, "ps5"&];
-NINTENDO := ["nintendo"&, "pro controller"&, "joy-con"&, "switch"&];
-
 style_of := proc(pad: ?*media.Gamepad) -> Style {
     p := pad? orelse return .xbox;
-    name := p.name();
-    if contains_any(name, XBOX&[..]) { return .xbox }
-    if contains_any(name, SONY&[..]) { return .playstation }
-    if contains_any(name, NINTENDO&[..]) { return .nintendo }
-    return .xbox;
+    switch p*.kind {
+        .ps3, .ps4, .ps5 do { return .playstation }
+        .switch_pro, .joycon_left, .joycon_right, .joycon_pair do { return .nintendo }
+        else { return .xbox }
+    }
 };
 
 // ---- the controller, 640 x 360 units
@@ -320,44 +606,90 @@ controller := proc(this: *mut App, c: *Canvas, p: *media.Gamepad, style: Style, 
     lit := proc(b: media.PadButton) -> f32 {
         return light[usize.from(media.PadButton.tag_of(b))]* if alpha >= 1.0 else 0.0;
     };
-    accent := L.accent;
-    // triggers, then bumpers, behind the body
-    // triggers and bumpers: behind the body (cut by it)
-    trigger(c, 160.0, 0.0, "LT"&, p.axis(.left_trigger) if alpha >= 1.0 else 0.0, alpha);
-    trigger(c, 400.0, 0.0, "RT"&, p.axis(.right_trigger) if alpha >= 1.0 else 0.0, alpha);
-    bumper(c, 140.0, 46.0, "LB"&, lit(.left_shoulder), alpha);
-    bumper(c, 380.0, 46.0, "RB"&, lit(.right_shoulder), alpha);
+    at := layout_of(style);
+    // triggers and bumpers: behind the body (cut by it), named as the pad names them
+    trigger(c, 160.0, 0.0, p.axis_label(.left_trigger), p.axis(.left_trigger) if alpha >= 1.0 else 0.0, alpha);
+    trigger(c, 400.0, 0.0, p.axis_label(.right_trigger), p.axis(.right_trigger) if alpha >= 1.0 else 0.0, alpha);
+    bumper(c, 140.0, 46.0, p.label(.left_shoulder), lit(.left_shoulder), alpha);
+    bumper(c, 380.0, 46.0, p.label(.right_shoulder), lit(.right_shoulder), alpha);
 
     // sticks
-    stick(c, 206.0, 146.0, p.axis(.left_x), p.axis(.left_y), lit(.left_stick), alpha);
-    stick(c, 380.0, 232.0, p.axis(.right_x), p.axis(.right_y), lit(.right_stick), alpha);
+    stick(c, at.left_stick[0], at.left_stick[1], p.axis(.left_x), p.axis(.left_y), lit(.left_stick), alpha);
+    stick(c, at.right_stick[0], at.right_stick[1], p.axis(.right_x), p.axis(.right_y), lit(.right_stick), alpha);
     // the d-pad
-    dpad(c, 262.0, 232.0, lit(.dpad_up), lit(.dpad_down), lit(.dpad_left), lit(.dpad_right), alpha);
+    dpad(c, at.dpad[0], at.dpad[1], lit(.dpad_up), lit(.dpad_down), lit(.dpad_left), lit(.dpad_right), alpha);
     // face buttons
-    face(c, 436.0, 180.0, style, .south, lit(.south), alpha);
-    face(c, 472.0, 146.0, style, .east, lit(.east), alpha);
-    face(c, 400.0, 146.0, style, .west, lit(.west), alpha);
-    face(c, 436.0, 112.0, style, .north, lit(.north), alpha);
-    // the middle: guide, back, start, share
-    g := lit(.guide);
-    c.circle(320.0, 112.0, 18.0, L.part.mix(accent, g).fade(alpha));
-    c.ring(320.0, 112.0, 18.0, 1.5, L.part_edge.mix(accent, g).fade(alpha));
-    c.ring(320.0, 112.0, 8.5, 2.5, L.dim.mix(rgb(0xffffff), g).fade(alpha));
-    if g > 0.0 { c.glow(320.0, 112.0, 18.0, 14.0, accent.fade(g * 0.5 * alpha)) }
-    small(c, 286.0, 150.0, lit(.back), alpha, 0);
-    small(c, 354.0, 150.0, lit(.start), alpha, 1);
-    small(c, 320.0, 176.0, lit(.misc), alpha, 2);
+    fx := at.face[0];
+    fy := at.face[1];
+    face(c, fx, fy + 34.0, style, .south, lit(.south), alpha);
+    face(c, fx + 36.0, fy, style, .east, lit(.east), alpha);
+    face(c, fx - 36.0, fy, style, .west, lit(.west), alpha);
+    face(c, fx, fy - 34.0, style, .north, lit(.north), alpha);
+    // the middle: guide, back, start, share (or touchpad, or capture)
+    if style == .playstation {
+        touchpad(c, at.misc[0], at.misc[1], lit(.touchpad), alpha, p*.touches&);
+    } else {
+        small(c, at.misc[0], at.misc[1], lit(.misc), alpha, style, .misc);
+    }
+    guide(c, at.guide[0], at.guide[1], lit(.guide), alpha, style);
+    small(c, at.back[0], at.back[1], lit(.back), alpha, style, .back);
+    small(c, at.start[0], at.start[1], lit(.start), alpha, style, .start);
+};
+
+// The guide button: Xbox's big round one, PlayStation's and Nintendo's small
+// ones (Home with a house on it).
+guide := proc(c: *Canvas, cx: f32, cy: f32, g: f32, alpha: f32, style: Style) {
+    accent := L.accent;
+    r: f32 = 18.0 if style == .xbox else 11.0;
+    if g > 0.0 { c.glow(cx, cy, r, 14.0, accent.fade(g * 0.5 * alpha)) }
+    c.circle(cx, cy, r, L.part.mix(accent, g).fade(alpha));
+    c.ring(cx, cy, r, 1.5, L.part_edge.mix(accent, g).fade(alpha));
+    mark := L.dim.mix(rgb(0xffffff), g).fade(alpha);
+    switch style {
+        .xbox do { c.ring(cx, cy, 8.5, 2.5, mark) }
+        .playstation do { c.circle(cx, cy, 3.0, mark) }
+        .nintendo do {
+            // a house
+            c.triangle(cx, cy - 6.0, cx - 6.5, cy - 0.5, cx + 6.5, cy - 0.5, mark);
+            c.rect(cx - 4.0, cy - 1.0, 8.0, 6.0, 0.8, mark);
+        }
+    }
+};
+
+// The touchpad (PlayStation): lit while it is pressed.
+touchpad := proc(c: *Canvas, cx: f32, cy: f32, v: f32, alpha: f32, touches: *[2]media.Touch) {
+    w: f32 = 128.0;
+    h: f32 = 66.0;
+    x := cx - w / 2.0;
+    y := cy - h / 2.0;
+    if v > 0.0 { c.glow(cx, cy, 30.0, 26.0, L.accent.fade(v * 0.4 * alpha)) }
+    c.rect_fade(x, y, w, h, 12.0, rgb(0x2c323e).mix(L.accent, v * 0.6).fade(alpha), rgb(0x222731).mix(L.accent, v * 0.4).fade(alpha));
+    c.frame(x, y, w, h, 12.0, 1.4, L.part_edge.mix(L.accent, v).fade(alpha));
+    fingers := false;
+    for t: in touches {
+        if t*.down and alpha >= 1.0 {
+            fingers = true;
+            fx := x + 6.0 + t*.x * (w - 12.0);
+            fy := y + 6.0 + t*.y * (h - 12.0);
+            c.glow(fx, fy, 6.0, 10.0, L.accent.fade(0.6));
+            c.circle(fx, fy, 6.0, rgb(0xffffff));
+        }
+    }
+    if !fingers {
+        c.label(cx, cy, 11.0, .regular, L.faint.mix(rgb(0xffffff), v).fade(alpha), .center, "Touchpad");
+    }
 };
 
 // The controller's shell, its shadow, the sticks' wells.
-body := proc(c: *Canvas, alpha: f32) {
+body := proc(c: *Canvas, alpha: f32, style: Style) {
+    at := layout_of(style);
     c.soft(60.0, 60.0, 580.0, 380.0, proc(x: f32, y: f32) -> f32 { return body_sd(x, y - 18.0) }, 28.0, rgba(0x00000090).fade(alpha));
     c.shape_fade(70.0, 60.0, 570.0, 370.0, body_sd, L.body_top.fade(alpha), L.body_bottom.fade(alpha));
     c.edge(70.0, 60.0, 570.0, 370.0, body_sd, 1.6, L.body_edge.fade(alpha * 0.9));
     // a sheen along the top
     c.soft(150.0, 70.0, 490.0, 96.0, proc(x: f32, y: f32) -> f32 { return kit.sd_box(x, y, 320.0, 86.0, 160.0, 5.0, 5.0) }, 14.0, rgba(0xffffff0e).fade(alpha));
-    well(c, 206.0, 146.0, alpha);
-    well(c, 380.0, 232.0, alpha);
+    well(c, at.left_stick[0], at.left_stick[1], alpha);
+    well(c, at.right_stick[0], at.right_stick[1], alpha);
 };
 
 well := proc(c: *Canvas, cx: f32, cy: f32, alpha: f32) {
@@ -525,23 +857,66 @@ face := proc(c: *Canvas, cx: f32, cy: f32, style: Style, b: media.PadButton, v: 
     }
 };
 
-// back (0), start (1), share (2)
-small := proc(c: *Canvas, cx: f32, cy: f32, v: f32, alpha: f32, kind: u32) {
-    w: f32 = 26.0 if kind < 2 else 18.0;
-    h: f32 = 14.0 if kind < 2 else 9.0;
-    c.rect(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, L.part.mix(L.accent, v).fade(alpha));
-    c.frame(cx - w / 2.0, cy - h / 2.0, w, h, h / 2.0, 1.2, L.part_edge.mix(L.accent, v).fade(alpha));
+// The small buttons: back, start and misc (Xbox's view, menu and share;
+// PlayStation's create and options; Nintendo's minus, plus and capture).
+small := proc(c: *Canvas, cx: f32, cy: f32, v: f32, alpha: f32, style: Style, which: media.PadButton) {
+    w: f32 = 26.0;
+    h: f32 = 14.0;
+    if style == .nintendo {
+        w = 18.0;
+        h = 18.0;
+    } else if style == .playstation {
+        w = 12.0;
+        h = 22.0;
+    } else if which == .misc {
+        w = 18.0;
+        h = 9.0;
+    }
+    r := kit.minf(w, h) / 2.0;
+    if style == .nintendo and which == .misc { r = 3.5 }
+    c.rect(cx - w / 2.0, cy - h / 2.0, w, h, r, L.part.mix(L.accent, v).fade(alpha));
+    c.frame(cx - w / 2.0, cy - h / 2.0, w, h, r, 1.2, L.part_edge.mix(L.accent, v).fade(alpha));
     mark := L.dim.mix(rgb(0xffffff), v).fade(alpha);
-    if kind == 0 {
-        // two small windows
-        c.frame(cx - 5.0, cy - 3.5, 6.0, 5.0, 1.0, 1.1, mark);
-        c.frame(cx - 1.0, cy - 1.5, 6.0, 5.0, 1.0, 1.1, mark);
-    } else if kind == 1 {
-        // three lines
-        for i: in 0..3 {
-            yy := cy - 3.0 + f32.from(i) * 3.0;
-            c.line(cx - 4.5, yy, cx + 4.5, yy, 1.2, mark);
+    switch style {
+        .xbox do {
+            if which == .back {
+                // two small windows
+                c.frame(cx - 5.0, cy - 3.5, 6.0, 5.0, 1.0, 1.1, mark);
+                c.frame(cx - 1.0, cy - 1.5, 6.0, 5.0, 1.0, 1.1, mark);
+            } else if which == .start {
+                three_lines(c, cx, cy, mark);
+            }
         }
+        .playstation do {
+            if which == .back {
+                // create: three short strokes, like a spark
+                c.line(cx, cy - 6.0, cx, cy - 2.0, 1.2, mark);
+                c.line(cx - 3.0, cy + 1.0, cx - 1.0, cy + 4.0, 1.2, mark);
+                c.line(cx + 3.0, cy + 1.0, cx + 1.0, cy + 4.0, 1.2, mark);
+            } else {
+                for i: in 0..3 {
+                    yy := cy - 4.0 + f32.from(i) * 4.0;
+                    c.line(cx - 2.5, yy, cx + 2.5, yy, 1.2, mark);
+                }
+            }
+        }
+        .nintendo do {
+            if which == .back {
+                c.line(cx - 4.5, cy, cx + 4.5, cy, 1.8, mark);
+            } else if which == .start {
+                c.line(cx - 4.5, cy, cx + 4.5, cy, 1.8, mark);
+                c.line(cx, cy - 4.5, cx, cy + 4.5, 1.8, mark);
+            } else {
+                c.ring(cx, cy, 4.0, 1.4, mark);         // capture
+            }
+        }
+    }
+};
+
+three_lines := proc(c: *Canvas, cx: f32, cy: f32, mark: Color) {
+    for i: in 0..3 {
+        yy := cy - 3.0 + f32.from(i) * 3.0;
+        c.line(cx - 4.5, yy, cx + 4.5, yy, 1.2, mark);
     }
 };
 
@@ -556,6 +931,79 @@ waves := proc(this: *App, c: *Canvas, now: f32) {
         if left > 0.0 { c.arc(140.0, 300.0, r, 2.2, 3.7, 3.0, L.accent.fade(a * left)) }
         if right > 0.0 { c.arc(500.0, 300.0, r, -0.55, 0.95, 3.0, L.accent.fade(a * right)) }
     }
+};
+
+// A battery: its outline filled as far as it is charged (a bolt when charging).
+battery := proc(c: *Canvas, right: f32, cy: f32, level: f32, charging: bool) {
+    pct := u32.from(kit.clamp01(level) * 100.0 + 0.5);
+    col := L.good if level > 0.3 or charging else L.warn if level > 0.12 else L.bad;
+    w: f32 = 26.0;
+    h: f32 = 13.0;
+    x := right - w - 50.0;
+    y := cy - h / 2.0;
+    c.frame(x, y, w, h, 3.0, 1.4, L.dim);
+    c.rect(x + w + 1.5, cy - 3.0, 2.5, 6.0, 1.0, L.dim);
+    fill := (w - 4.0) * kit.clamp01(level);
+    if fill > 0.5 { c.rect(x + 2.0, y + 2.0, fill, h - 4.0, 1.5, col) }
+    if charging {
+        c.triangle(x + w / 2.0 + 2.0, y + 1.0, x + w / 2.0 - 4.0, cy + 1.0, x + w / 2.0 + 0.5, cy + 1.0, rgb(0xffffff));
+        c.triangle(x + w / 2.0 - 2.0, y + h - 1.0, x + w / 2.0 + 4.0, cy - 1.0, x + w / 2.0 - 0.5, cy - 1.0, rgb(0xffffff));
+    }
+    c.label(x + w + 10.0, cy, 12.5, .bold, L.dim, .left, f"{pct}%");
+};
+
+// The motion sensors: a level per sensor (where gravity pulls), and the
+// turning speed about each axis.
+motion := proc(c: *Canvas, w: f32, h: f32, p: *media.Gamepad) {
+    r := kit.minf(h / 2.0 - 10.0, 46.0);
+    pair := p*.kind == .joycon_pair;
+    level(c, r + 2.0, h / 2.0 - 6.0, r, p*.motion&, "Left"& if pair else "Tilt"&);
+    x0 := r * 2.0 + 24.0;
+    if pair {
+        level(c, x0 + r, h / 2.0 - 6.0, r, p*.motion2&, "Right"&);
+        x0 += r * 2.0 + 22.0;
+    }
+    names: [3]*str = ["Pitch"&, "Yaw"&, "Roll"&];
+    for i: in 0..3 {
+        y := 8.0 + f32.from(i) * 34.0;
+        dps := p*.motion.gyro[i] / 0.017453292;
+        c.label(x0, y + 6.0, 12.0, .regular, L.dim, .left, names[i]*);
+        bx := x0 + 48.0;
+        bl := w - bx - 64.0;
+        c.rect(bx, y, bl, 12.0, 6.0, L.well);
+        mid := bx + bl / 2.0;
+        v := std.math.clamp(dps / 720.0, -1.0, 1.0) * bl / 2.0;
+        if std.math.abs(v) > 0.5 {
+            c.rect(std.math.min(mid, mid + v), y, std.math.abs(v), 12.0, 4.0, L.accent);
+        }
+        c.rect(mid - 0.75, y - 2.0, 1.5, 16.0, 0.0, L.faint);
+        c.label(w, y + 6.0, 12.0, .regular, L.text, .right, f"{dps#+.0f}°/s");
+    }
+};
+
+// Where gravity pulls, seen from above: the dot stays in the middle while
+// the pad lies flat.
+level := proc(c: *Canvas, cx: f32, cy: f32, r: f32, m: *media.Motion, name: *str) {
+    c.circle(cx, cy, r, L.well);
+    c.ring(cx, cy, r, 1.2, L.card_edge);
+    c.ring(cx, cy, r * 0.5, 1.0, L.faint.fade(0.4));
+    c.line(cx - r + 6.0, cy, cx + r - 6.0, cy, 1.0, L.faint.fade(0.4));
+    c.line(cx, cy - r + 6.0, cx, cy + r - 6.0, 1.0, L.faint.fade(0.4));
+    gx := m*.accel[0] / 9.80665;
+    gz := m*.accel[2] / 9.80665;
+    len := kit.length(gx, gz);
+    k: f32 = 1.0 if len <= 1.0 else 1.0 / len;
+    px := cx + gx * k * (r - 8.0);
+    py := cy + gz * k * (r - 8.0);
+    c.glow(px, py, 7.0, 9.0, L.accent.fade(0.5));
+    c.circle(px, py, 7.0, L.accent);
+    c.label(cx, cy + r + 13.0, 12.0, .regular, L.dim, .center, name*);
+};
+
+// A colour to pick for the light (a ring around the chosen one).
+swatch := proc(c: *Canvas, w: f32, h: f32, col: Color, chosen: bool) {
+    c.rect(1.0, 1.0, w - 2.0, h - 2.0, 8.0, col);
+    if chosen { c.frame(-2.0, -2.0, w + 4.0, h + 4.0, 10.0, 2.0, rgb(0xffffff)) }
 };
 
 // A stick's position in its circle, with the path it took lately.
@@ -584,10 +1032,42 @@ stick_plot := proc(c: *Canvas, cx: f32, cy: f32, s: *Stick, x: f32, y: f32, pres
 static app: App = undefined;
 
 main := proc() -> i32 {
-    app = .{ .shell = kit.Shell.open("Gamepad"&, [1080, 640])? orelse return 1 };
+    app = .{ .shell = kit.Shell.open("Gamepad"&, [1240, 820])? orelse return 1 };
     if app.shell.demo {
-        std.mem.copy(Demo.name_bytes mut&[0..DEMO_NAME.len], DEMO_NAME&);
-        Demo.name_len = DEMO_NAME.len;
+        // `-- N picture.png demo ps5` (or switch, joycon): another controller
+        name := DEMO_NAME&;
+        as := app.shell.demo_as;
+        Demo.buttons[0] = true;                 // south, right shoulder, d-pad left
+        Demo.buttons[10] = true;
+        Demo.buttons[13] = true;
+        Demo.can.rumble = true;
+        if as.eq("ps5"&) {
+            Demo.kind = .ps5;
+            name = "DualSense Wireless Controller"&;
+            Demo.can = .{ .rumble = true, .motion = true, .touchpad = true, .light = true, .player_lights = true, .trigger_effects = true };
+            Demo.touches[0] = .{ .down = true, .x = 0.3, .y = 0.6 };
+            Demo.motion = .{ .gyro = [1.2, -0.4, 0.3], .accel = [2.1, 9.3, -2.5] };
+            Demo.battery = 0.65;
+            app.player = 1;
+            app.effect = 2;
+        } else if as.eq("switch"&) {
+            Demo.kind = .switch_pro;
+            name = "Pro Controller"&;
+        } else if as.eq("joycon"&) {
+            Demo.kind = .joycon_pair;
+            name = "Joy-Con L+R"&;
+            Demo.can = .{ .rumble = true, .motion = true, .player_lights = true, .hd_rumble = true };
+            Demo.motion = .{ .gyro = [0.2, 1.5, -0.6], .accel = [-3.0, 9.0, 1.5] };
+            Demo.motion2 = .{ .gyro = [0.0, 0.0, 0.0], .accel = [1.0, 9.7, -0.5] };
+            Demo.battery = 0.25;
+            Demo.charging = true;
+            app.player = 2;
+            Demo.buttons[6] = true;             // plus
+        } else {
+            Demo.kind = .xbox;
+        }
+        std.mem.copy(Demo.name_bytes mut&[0..name.len], name);
+        Demo.name_len = name.len;
     }
     media.run(app mut&, App.step);
     return 0;

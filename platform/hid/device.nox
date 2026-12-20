@@ -1,0 +1,151 @@
+// What every HID driver shares: a controller as media talks to it (what
+// the program asked of it, its calibration, where its start-up is), what
+// one of its reports said (`Reading`), and the small readers and writers
+// of report bytes. The drivers (sony.nox, nintendo.nox) turn bytes into
+// readings and wishes into bytes; they never touch the system: a
+// transport (hidraw.nox, hidwin.nox) moves the bytes, so they run the same
+// on every system and in tests on made-up reports.
+std := import("std.nox");
+using std.prelude;
+types := import("../types.nox");
+
+export {
+    Device,
+    Reading,
+    Ask,
+    Out,
+    PAD_BUTTONS,
+    PAD_AXES,
+    OUT_MAX,
+    u16_le,
+    i16_le,
+    put_u32_le,
+    unit,
+    byte_of,
+    stick_u8,
+    crc_bt,
+    DEG,
+    G,
+}
+
+PAD_BUTTONS := types.PAD_BUTTONS;
+PAD_AXES := types.PAD_AXES;
+OUT_MAX := 80;
+
+DEG: f32 = 0.017453292;     // a degree in radians
+G: f32 = 9.80665;           // a g in metres a second squared
+
+// What one input report said. A Joy-Con says only its half of a pad:
+// `has` and `has_axis` say which buttons and axes it speaks for.
+Reading := struct {
+    buttons: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
+    has: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
+    axes: [PAD_AXES]f32 = [0.0].repeat(PAD_AXES),
+    has_axis: [PAD_AXES]bool = [false].repeat(PAD_AXES),
+    motion: ?types.Motion = null,
+    touches: ?[2]types.Touch = null,
+    battery: f32 = -1.0,
+    charging: bool = false,
+    has_battery: bool = false,
+};
+
+Reading.button := proc(this: *mut Self, b: types.PadButton, down: bool) {
+    at := usize.from(types.PadButton.tag_of(b));
+    this*.buttons[at] = down;
+    this*.has[at] = true;
+};
+
+Reading.axis := proc(this: *mut Self, a: types.PadAxis, v: f32) {
+    at := usize.from(types.PadAxis.tag_of(a));
+    this*.axes[at] = v;
+    this*.has_axis[at] = true;
+};
+
+// What a driver wants the transport to do next.
+Ask := union {
+    nothing:,
+    write: usize,                   // send `out.bytes[0..n]` (an output report)
+    feature: struct { id: u8, len: usize },     // read a feature report, give it to `feature`
+};
+
+Out := struct {
+    bytes: [OUT_MAX]u8 = [0].repeat(OUT_MAX),
+};
+
+Out.clear := proc(this: *mut Self) {
+    for b: in this*.bytes mut& { b* = 0 }
+};
+
+// One controller driven by media (one HID device: a Joy-Con pair is two).
+Device := struct {
+    kind: types.PadKind = .other,
+    bluetooth: bool = false,
+    // start-up: which step, and a reply awaited until when
+    stage: u32 = 0,
+    tries: u32 = 0,
+    waiting_until: f64 = 0.0,
+    awaiting: u8 = 0,               // (Switch) the subcommand whose reply is awaited
+    counter: u8 = 0,                // (Switch) output packets; (DualSense Bluetooth) its sequence
+    ready: bool = false,            // started: state reports come
+    // what the program asked for
+    low: f32 = 0.0,
+    high: f32 = 0.0,
+    rumble_until: f64 = 0.0,
+    hd: [2][4]f32 = [[160.0, 0.0, 320.0, 0.0], [160.0, 0.0, 320.0, 0.0]],     // per side: low Hz, strength, high Hz, strength
+    hd_on: bool = false,
+    light: [3]u8 = [0, 0, 64],
+    player: u8 = 0,                 // 0: none shown
+    player_sent: u8 = 255,          // (Switch) the player lights last sent
+    triggers: [2]types.TriggerEffect = [types.TriggerEffect{ .off }, types.TriggerEffect{ .off }],
+    dirty: bool = true,             // an output report is due
+    sent_at: f64 = 0.0,
+    // calibration (Sony: gyro and accelerometer; Nintendo: sticks too)
+    gyro_bias: [3]f32 = [0.0, 0.0, 0.0],
+    gyro_scale: [3]f32 = [1.0, 1.0, 1.0],      // to radians a second
+    accel_bias: [3]f32 = [0.0, 0.0, 0.0],
+    accel_scale: [3]f32 = [1.0, 1.0, 1.0],     // to metres a second squared
+    stick_centre: [4]f32 = [2048.0, 2048.0, 2048.0, 2048.0],
+    stick_minus: [4]f32 = [1450.0, 1450.0, 1450.0, 1450.0],
+    stick_plus: [4]f32 = [1450.0, 1450.0, 1450.0, 1450.0],
+};
+
+// ---- bytes
+
+u16_le := proc(b: *[]u8, at: usize) -> u16 {
+    if at + 2 > b.len { return 0 }
+    return u16.from(b[at]*) | u16.from(b[at + 1]*) << 8;
+};
+
+i16_le := proc(b: *[]u8, at: usize) -> i16 {
+    return i16.bitcast(u16_le(b, at));
+};
+
+put_u32_le := proc(b: *mut []u8, at: usize, v: u32) {
+    for i: in 0..4 {
+        b[at + i]* = u8.truncate(v >> u32.truncate(i * 8));
+    }
+};
+
+byte_of := proc(b: *[]u8, at: usize) -> u8 {
+    return b[at]* if at < b.len else 0;
+};
+
+// 0..1 to 0..255
+unit := proc(v: f32) -> u8 {
+    return u8.from(std.math.clamp(v, 0.0, 1.0) * 255.0 + 0.5);
+};
+
+// A stick byte (0..255, 128 the middle) as -1..1.
+stick_u8 := proc(v: u8) -> f32 {
+    return std.math.clamp((f32.from(v) - 128.0) / 127.0, -1.0, 1.0);
+};
+
+// The CRC-32 a Sony pad checks on Bluetooth: of `seed` (0xa2 output, 0xa1
+// input, 0xa3 feature) and then the report.
+crc_bt := proc(seed: u8, report: *[]u8) -> u32 {
+    c := std.compress.Crc32{ };
+    s: [1]u8 = [seed];
+    c mut&.update(s&[..]);
+    c mut&.update(report);
+    return c&.value();
+};

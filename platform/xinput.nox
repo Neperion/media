@@ -95,7 +95,8 @@ XInput.update := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
             continue;
         }
         if this*.ids[slot] == 0 {
-            this*.ids[slot] = p.add(slot_name(slot))? orelse continue;
+            this*.ids[slot] = p.add(slot_name(slot), 0x045e, 0)? orelse continue;     // (an Xbox pad as far as labels go)
+            if p.find(this*.ids[slot])? => g: { g*.can.rumble = true }
             this*.packets[slot] = state.packet + 1;  // (tell its state)
         }
         if this*.rumble_until[slot] > 0.0 and now >= this*.rumble_until[slot] {

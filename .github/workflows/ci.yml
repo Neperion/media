@@ -44,6 +44,17 @@ jobs:
           nox run tests/sound_test.nox
           nox run tests/text_test.nox
           nox run tests/pads_test.nox
+          nox run tests/hid_test.nox
+          nox run tests/cursor_test.nox
+          nox run tests/ime_test.nox
+          nox run tests/mixer_test.nox
+          nox run tests/pulse_test.nox
+      - name: Point ui at this media
+        # ui's build.nox fetches media at a pinned commit: the testers use ui
+        # with the media under test instead (one copy of it)
+        run: |
+          perl -0pi -e 's|^    \.media = \.\{\n.*?\n    \},|    .media = .{ .path = "../media" },|ms' ui/build.nox
+          grep -n 'media = ' ui/build.nox
       - name: Build the examples and testers (Linux, Windows, page)
         working-directory: media
         run: |

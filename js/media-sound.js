@@ -1,5 +1,7 @@
-// The audio worklet of media.js: plays the blocks the page sends (one or
-// two channels, interleaved), and says how many frames it has played.
+// The audio worklets of media.js: "media-sound" plays the blocks the page
+// sends (one or two channels, interleaved) and says how many frames it
+// has played; "media-listen" sends what a microphone hears, interleaved,
+// in blocks of 1024 frames.
 class NoxMediaSound extends AudioWorkletProcessor {
     constructor() {
         super();
@@ -46,3 +48,32 @@ class NoxMediaSound extends AudioWorkletProcessor {
 }
 
 registerProcessor("media-sound", NoxMediaSound);
+
+class NoxMediaListen extends AudioWorkletProcessor {
+    constructor(options) {
+        super();
+        this.channels = options.processorOptions?.channels ?? 1;
+        this.block = new Float32Array(1024 * this.channels);
+        this.at = 0;
+    }
+
+    process(inputs) {
+        const input = inputs[0];
+        if (!input || input.length === 0) return true;
+        const frames = input[0].length;
+        for (let i = 0; i < frames; i++) {
+            for (let c = 0; c < this.channels; c++) {
+                // a mono microphone fills both sides of a stereo block
+                this.block[this.at * this.channels + c] = (input[c] ?? input[0])[i];
+            }
+            if (++this.at === 1024) {
+                this.port.postMessage(this.block, [this.block.buffer]);
+                this.block = new Float32Array(1024 * this.channels);
+                this.at = 0;
+            }
+        }
+        return true;
+    }
+}
+
+registerProcessor("media-listen", NoxMediaListen);
