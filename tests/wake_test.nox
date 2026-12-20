@@ -1,0 +1,125 @@
+// What ends a Linux window's wait besides the window system: `wake`
+// from another thread while a wait sleeps, wakes folded into one
+// `.woken`, and a watched pipe's `.fd_ready` (until it is read, or the
+// pipe is no longer watched).
+//
+//     nox run tests/wake_test.nox        (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("../platform/types.nox");
+evdev := import("../platform/evdev.nox");
+waker := import("../platform/waker.nox");
+clock := import("../platform/clock.nox");
+
+extern pipe: proc(fds: *mut [2]c.int) -> c.int;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern close: proc(fd: c.int) -> c.int;
+extern usleep: proc(us: c.uint) -> c.int;
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+Got := struct {
+    events: [1 + waker.MAX_WATCHED]types.Event = undefined,
+    count: usize = 0,
+};
+
+take := proc(w: *mut waker.Waker) -> Got {
+    got := Got{ };
+    got.count = w.take(got.events mut&);
+    return got;
+};
+
+is_woken := proc(e: types.Event) -> bool {
+    switch e {
+        .woken do { return true }
+        else { return false }
+    }
+};
+
+ready_fd := proc(e: types.Event) -> i32 {
+    switch e {
+        .fd_ready => fd: do { return fd }
+        else { return -1 }
+    }
+};
+
+later := proc(w: *waker.Waker) {
+    _ = usleep(50000);
+    w.wake();
+};
+
+main := proc() -> i32 {
+    w := waker.Waker{ };
+    check(w mut&.ready(), "an eventfd");
+    check(take(w mut&).count == 0, "nothing at first");
+
+    // two wakes before a look: one `.woken`
+    w&.wake();
+    w&.wake();
+    got := take(w mut&);
+    check(got.count == 1 and is_woken(got.events[0]), "two wakes as one .woken");
+    check(take(w mut&).count == 0, "taken");
+
+    // a wait (a poll of the set, as the windows do) that another thread ends
+    t := std.thread.Thread.spawn(std.heap.allocator, later, (w&,)).ok orelse return 1;
+    fds: [1 + waker.MAX_WATCHED]evdev.PollFd = undefined;
+    count := w&.fds(fds mut&[0..], 0);
+    start := clock.seconds();
+    n := evdev.poll(fds mut&[0..].ptr, c.ulong.from(count), 5000);
+    waited := clock.seconds() - start;
+    t.join();
+    check(n == 1, f"the wait ended by the wake ({n})");
+    check(waited < 4.0, "before its time ran out");
+    got = take(w mut&);
+    check(got.count == 1 and is_woken(got.events[0]), "the thread's .woken");
+
+    // a watched pipe: `.fd_ready` while there is something to read
+    ends: [2]c.int = [-1, -1];
+    check(pipe(ends mut&) == 0, "a pipe");
+    reader := i32.from(ends[0]);
+    check(w mut&.watch(reader, true), "watched");
+    check(take(w mut&).count == 0, "an empty pipe isn't ready");
+    _ = write(ends[1], "x"&.ptr, 1);
+    got = take(w mut&);
+    check(got.count == 1 and ready_fd(got.events[0]) == reader, "the pipe's .fd_ready");
+    got = take(w mut&);
+    check(got.count == 1, "still ready until read");
+    byte: [1]u8 = [0];
+    _ = read(ends[0], byte mut&[0..].ptr, 1);
+    check(take(w mut&).count == 0, "read: not ready");
+
+    // a wake and a pipe at once; then the pipe no longer watched
+    _ = write(ends[1], "y"&.ptr, 1);
+    w&.wake();
+    got = take(w mut&);
+    check(got.count == 2, f"both ({got.count})");
+    check(w mut&.watch(reader, false), "no longer watched");
+    check(take(w mut&).count == 0, "an unwatched pipe says nothing");
+    check(!w mut&.watch(reader, false), "not watched twice");
+
+    // at most MAX_WATCHED files
+    for i: in 0..waker.MAX_WATCHED { check(w mut&.watch(100 + i32.from(i), true), "room") }
+    check(!w mut&.watch(200, true), "full");
+    check(w mut&.watch(100, true), "already watched is fine when full");
+
+    for i: in 0..waker.MAX_WATCHED { _ = w mut&.watch(100 + i32.from(i), false) }
+
+    // a watched file closed without saying so: dropped, no endless .fd_ready
+    check(w mut&.watch(reader, true), "watched again");
+    _ = close(ends[0]);
+    _ = close(ends[1]);
+    check(take(w mut&).count == 0, "a closed file says nothing");
+    check(!w mut&.watch(reader, false), "and was dropped");
+    w mut&.close();
+    if failed == 0 { println("wake_test: all passed") } else { println(f"wake_test: {failed} failed") }
+    return 0 if failed == 0 else 1;
+};

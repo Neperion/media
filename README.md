@@ -159,6 +159,15 @@ for e: in win mut&.poll(events mut&[..]) {
 - `win mut&.present(pixels, width, height)` shows a picture made on the
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
   a GPU.
+- `win&.wake()`, from any thread, makes a waiting `wait` return with
+  `.woken` (a worker that finished, a message for the loop); wakes before
+  the next look may come as one. Linux: an eventfd in the wait's poll set;
+  Windows: a message posted to the window; a page: the next `poll` has it.
+- `win mut&.watch_fd(fd, true)` (Linux) adds the program's own file (a
+  socket, a pipe) to what a wait watches: `.fd_ready` with it when it can
+  be read. Read it before the next wait, or it says so again;
+  `watch_fd(fd, false)` stops (a file closed while watched is dropped). At
+  most 8; false when full, and always false on Windows and in a page.
 
 ### Several windows, dialogs and popups
 
@@ -1011,7 +1020,7 @@ headless Chrome and keeps a picture of it.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
 - `platform/linux.nox`: Wayland or X11, chosen when the window opens.
 - `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `tools/wayland_protocols.nox`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `tools/keysym_names.nox` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
-- `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`, `platform/v4l2.nox` (cameras; `platform/frames.nox` turns their pictures into pixels): Linux.
+- `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`, `platform/waker.nox` (`wake`, `watch_fd`), `platform/v4l2.nox` (cameras; `platform/frames.nox` turns their pictures into pixels): Linux.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/mfcamera.nox` (cameras): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
@@ -1092,6 +1101,9 @@ headless Chrome and keeps a picture of it.
   (`tests/power/`), locales as languages, the portal's look from a
   ReadAll reply, the taskbar progress signal, drag areas, app ids, key
   names, premultiplied colours.
+- `tests/wake_test.nox`: what ends a Linux wait besides the window
+  system: a wake from another thread, wakes folded into one, a watched
+  pipe until it is read or no longer watched, a closed one dropped.
 - `tests/shell_test.nox`: a notification's Notify call, the server's
   answers (buttons, closing, other programs' notifications), the tray
   icon and its menu as a tray reads them (layout, submenus, choosing,

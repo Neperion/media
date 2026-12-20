@@ -680,6 +680,8 @@ Event := union {
     // (on the program's other windows too, which get the press as well),
     // or the program lost the keyboard: close it
     dismissed:,
+    woken:,                 // `Window.wake` was called (from any thread)
+    fd_ready: i32,          // a file `Window.watch_fd` watches can be read (Linux)
 };
 
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):

@@ -13,6 +13,7 @@ clock := import("clock.nox");
 keymap := import("keymap.nox");
 xcursor := import("xcursor.nox");
 ibus := import("ibus.nox");
+waker := import("waker.nox");
 sndwatch := import("sndwatch.nox");
 portal := import("portal.nox");
 system := import("system.nox");
@@ -350,6 +351,7 @@ Window := struct {
     argb_format: u32 = 0,           // RENDER's 32-bit ARGB picture format (0: not looked for, NONE: none)
     text_on: ?types.TextInput = .{ },   // null: input methods off (Window.text_input)
     ime: ibus.Ime = .{ },
+    waker: waker.Waker = .{ },      // `wake` and `watch_fd`
     sound_watch: sndwatch.SoundWatch = .{ },
     ime_keys: [256]bool = [false].repeat(256),  // presses the input method took (their releases are its too)
     pads: pads.Pads = .{ },
@@ -684,6 +686,7 @@ Window.create := proc(conn: *mut Connection, screen: *mut Screen, options: Windo
         this mut&.watch_screens();
         this mut&.watch_clipboard();
     }
+    _ = this.waker mut&.ready();
     _ = xcb_flush(conn);
     return this;
 };
@@ -820,6 +823,7 @@ Window.check_occluded := proc(this: *mut Self) {
 };
 
 Window.close := proc(this: *mut Self) {
+    this*.waker mut&.close();
     if this*.captured {
         this.capture(false);
     }
@@ -992,6 +996,28 @@ Window.read_shown := proc(this: *Self) -> u8 {
         if a == this*.atoms.net_wm_state_maximized_horz { horz = true }
     }
     return 2 if vert and horz else 0;
+};
+
+// Makes a waiting `wait` return with `.woken` (from any thread; a
+// `poll` sees it too).
+Window.wake := proc(this: *Self) {
+    this*.waker&.wake();
+};
+
+// Watches `fd` too while waiting (`on`; false: no more): a `.fd_ready`
+// when it can be read (read it before the next wait, or it says so
+// again). At most 8; false when full.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    _ = this*.waker mut&.ready();
+    return this*.waker mut&.watch(fd, on);
+};
+
+// The wakes' and watched files' events, kept for gather; whether any came.
+Window.take_wakes := proc(this: *mut Self) -> bool {
+    got: [1 + waker.MAX_WATCHED]Event = undefined;
+    n := this*.waker mut&.take(got mut&);
+    for e: in got&[0..n] { this.later(e*) }
+    return n > 0;
 };
 
 // Keeps an event for the next poll (one system event that says two things).
@@ -2047,9 +2073,9 @@ Window.next_raw := proc(this: *mut Self, wait: bool) -> ?*mut GenericEvent {
         if xcb_connection_has_error(this*.conn) != 0 {
             return null;
         }
-        fds: [1 + 1 + evdev.MAX_DEVICES + 3]evdev.PollFd = undefined;
+        fds: [1 + 1 + evdev.MAX_DEVICES + 3 + 1 + waker.MAX_WATCHED]evdev.PollFd = undefined;
         fds[0] = .{ .fd = xcb_get_file_descriptor(this*.conn), .events = evdev.POLLIN, .revents = 0 };
-        count := this*.evdev&.fds(fds mut&[0..fds.len - 3], 1);
+        count := this*.evdev&.fds(fds mut&[0..fds.len - 4 - waker.MAX_WATCHED], 1);
         dialog := this*.portal&.fd();
         if dialog >= 0 {
             fds[count] = .{ .fd = c.int.from(dialog), .events = evdev.POLLIN, .revents = 0 };
@@ -2066,8 +2092,13 @@ Window.next_raw := proc(this: *mut Self, wait: bool) -> ?*mut GenericEvent {
             fds[count] = .{ .fd = bus, .events = evdev.POLLIN, .revents = 0 };
             count += 1;
         }
+        woken_at := count;
+        count = this*.waker&.fds(fds mut&[0..], count);
         // pads over HID: looked at often while there are some, else for new ones once a second
         _ = evdev.poll(fds mut&[0..].ptr, c.ulong.from(count), 8 if this*.hid&.any() else 1000);
+        for f: in fds&[woken_at..count] {
+            if f*.revents != 0 { return null }      // a wake, or a watched file (each window has its own)
+        }
         if !this*.first { continue }
         this*.hid mut&.update(this*.pads mut&, clock.seconds());
         this*.evdev mut&.update(this*.pads mut&, this*.hid mut&);
@@ -2077,10 +2108,10 @@ Window.next_raw := proc(this: *mut Self, wait: bool) -> ?*mut GenericEvent {
         if dialog >= 0 and fds[dialog_at].revents != 0 {
             return null;            // the file dialog answered
         }
-        if bus >= 0 and fds[count - 1].revents != 0 {
+        if bus >= 0 and fds[woken_at - 1].revents != 0 {
             return null;            // the input method spoke: so does gather
         }
-        if cards >= 0 and fds[count - 1 - (1 if bus >= 0 else 0)].revents != 0 {
+        if cards >= 0 and fds[woken_at - 1 - (1 if bus >= 0 else 0)].revents != 0 {
             return null;            // a sound card came or went
         }
     }
@@ -2133,7 +2164,13 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
             this*.extra_count -= 1;
             continue;
         }
-        raw := this.next_raw(wait and n == 0)? orelse break;
+        next := this.next_raw(wait and n == 0);
+        if next == null {
+            // a wake, or a watched file: their events, then the loop again
+            if this.take_wakes() { continue }
+            break;
+        }
+        raw := next?;
         if this.translate(raw)? => e: {
             if this.ime_key(e, raw) {
                 free(([*mut]u8).from(raw));

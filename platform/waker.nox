@@ -1,0 +1,108 @@
+// What ends a Linux window's wait besides the window system: `wake`
+// (an eventfd, written from any thread) and the program's own files
+// (`watch_fd`: a D-Bus socket, a pipe...), both in the wait's poll set.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("types.nox");
+evdev := import("evdev.nox");
+
+export {
+    Waker,
+    MAX_WATCHED,
+}
+
+extern eventfd: proc(initial: c.uint, flags: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern close: proc(fd: c.int) -> c.int;
+
+EFD_NONBLOCK := 2048;
+EFD_CLOEXEC := 524288;
+MAX_WATCHED := 8;
+POLLNVAL := 32;
+
+Waker := struct {
+    fd: c.int = -1,                     // the eventfd (made on the first wake or watch)
+    watched: [MAX_WATCHED]c.int = [-1].repeat(MAX_WATCHED),
+};
+
+// The eventfd, made the first time (false: the system has none to give).
+Waker.ready := proc(this: *mut Self) -> bool {
+    if this*.fd < 0 { this*.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) }
+    return this*.fd >= 0;
+};
+
+// Ends a wait (from any thread, once `ready` made the eventfd: the
+// window does that when it opens).
+Waker.wake := proc(this: *Self) {
+    if this*.fd < 0 { return }
+    one: u64 = 1;
+    _ = write(this*.fd, ([*]u8).from(one&), 8);
+};
+
+// Adds `fd` to the files a wait watches (`on`), or takes it out.
+Waker.watch := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    for w: in this*.watched mut& {
+        if w* == c.int.from(fd) {
+            if !on { w* = -1 }
+            return true;
+        }
+    }
+    if !on { return false }
+    for w: in this*.watched mut& {
+        if w* < 0 {
+            w* = c.int.from(fd);
+            return true;
+        }
+    }
+    return false;
+};
+
+// Its files into a poll set from `at`; where the set ends now.
+Waker.fds := proc(this: *Self, out: *mut []evdev.PollFd, at: usize) -> usize {
+    n := at;
+    if this*.fd >= 0 and n < out.len {
+        out[n]* = .{ .fd = this*.fd, .events = evdev.POLLIN, .revents = 0 };
+        n += 1;
+    }
+    for w: in this*.watched& {
+        if w* >= 0 and n < out.len {
+            out[n]* = .{ .fd = w*, .events = evdev.POLLIN, .revents = 0 };
+            n += 1;
+        }
+    }
+    return n;
+};
+
+// What is ready now: `.woken` (once, however many wakes came) and a
+// `.fd_ready` for each watched file that can be read; how many.
+Waker.take := proc(this: *mut Self, out: *mut [1 + MAX_WATCHED]types.Event) -> usize {
+    fds: [1 + MAX_WATCHED]evdev.PollFd = undefined;
+    count := this.fds(fds mut&[0..], 0);
+    if count == 0 { return 0 }
+    if evdev.poll(fds mut&[0..].ptr, c.ulong.from(count), 0) <= 0 { return 0 }
+    n: usize = 0;
+    for f: in fds&[0..count] {
+        if f*.revents == 0 { continue }
+        if f*.revents & POLLNVAL != 0 {
+            // closed without `watch_fd(fd, false)`: no longer watched
+            _ = this.watch(i32.from(f*.fd), false);
+            continue;
+        }
+        if f*.fd == this*.fd {
+            got: u64 = 0;
+            _ = read(this*.fd, ([*mut]u8).from(got mut&), 8);
+            out[n]* = .woken;
+        } else {
+            out[n]* = .{ .fd_ready = i32.from(f*.fd) };
+        }
+        n += 1;
+    }
+    return n;
+};
+
+Waker.close := proc(this: *mut Self) {
+    if this*.fd >= 0 { _ = close(this*.fd) }
+    this*.fd = -1;
+};

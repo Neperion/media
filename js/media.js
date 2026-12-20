@@ -41,7 +41,7 @@ const BUTTON = [1, 2, 3, 4, 5];
 
 const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
     DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20,
-    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23;
+    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23, WOKEN = 26;
 // WindowKind's tags
 const DIALOG = 1, POPUP_MENU = 2, TOOLTIP = 3;
 
@@ -166,6 +166,10 @@ export class Media {
                 },
                 media_window_close(id) { self.closeWindow(id); },
                 media_window_float(id, parent, kind, x, y, placed, modal) { self.floatWindow(id, parent, kind, x, y, Boolean(placed), Boolean(modal)); },
+                media_window_wake(id) {
+                    const w = self.windows[id];
+                    if (w && w.events.length < 4096 && !w.events.some(e => e[0] === WOKEN)) w.events.push([WOKEN]);
+                },
                 media_window_title(id, title, titleLen) {
                     const w = self.windows[id];
                     if (w) w.title = document.title = text(title, titleLen);

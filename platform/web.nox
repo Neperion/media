@@ -32,6 +32,7 @@ SoundOptions := types.SoundOptions;
 extern "media" media_window_open: proc(title: [*]u8, title_len: u32, width: u32, height: u32, resizable: bool, scaled: bool) -> u32;
 extern "media" media_window_close: proc(id: u32);
 extern "media" media_window_float: proc(id: u32, parent: u32, kind: u32, x: i32, y: i32, placed: bool, modal: bool);
+extern "media" media_window_wake: proc(id: u32);
 extern "media" media_window_title: proc(id: u32, title: [*]u8, title_len: u32);
 extern "media" media_window_size: proc(id: u32, out: [*mut]u32);
 extern "media" media_window_capture: proc(id: u32, on: bool);
@@ -752,6 +753,18 @@ Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
     return .ok;
 };
 
+// Gives the next `poll` a `.woken` (the page's waits are polls: it
+// only says that `wake` was called).
+Window.wake := proc(this: *Self) {
+    media_window_wake(this*.id);
+};
+
+// A page has no files to watch: false.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    _ = this; _ = fd; _ = on;
+    return false;
+};
+
 // A page can't wait: the same as `poll`.
 Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     return this.poll(events);
@@ -793,6 +806,7 @@ decode := proc(r: *[6]f64) -> ?Event {
         20 do { return Event{ .occluded = r*[1] != 0.0 } }
         21 do { return .clipboard_changed }
         23 do { return .dismissed }
+        26 do { return .woken }
         22 do { return Event{ .notification = .{ .id = u32.from(r*[1]), .action = .clicked if r*[2] == 0.0 else .closed } } }
         else { return null }
     }
