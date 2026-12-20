@@ -79,6 +79,18 @@ export {
     EDGE_BOTTOM,
     EDGE_LEFT,
     EDGE_RIGHT,
+    Picture,
+    MenuItem,
+    Tray,
+    Urgency,
+    Notification,
+    NotificationEvent,
+    Noted,
+    ClipItem,
+    ClipKinds,
+    ClipStore,
+    TEXT_KIND,
+    is_text_kind,
 }
 
 // A key, by where it is on the keyboard, not by what it types: `.w` is the
@@ -655,6 +667,10 @@ Event := union {
     screen_changed:,        // the window moved to another screen (its scale or refresh may differ)
     screens_changed:,       // screens came, went or changed: Window.screens() again
     occluded: bool,         // the window can't be seen at all (true: hidden behind others, on another desktop...) or can again
+    tray_clicked:,          // the tray icon was clicked (`Window.set_tray`)
+    tray_menu: u32,         // this item of the tray icon's menu was chosen (its `MenuItem.id`)
+    notification: NotificationEvent, // a notification was clicked, one of its buttons pressed, or it went away
+    clipboard_changed:,     // another program (or this one) put something new on the clipboard
 };
 
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):
@@ -1181,4 +1197,190 @@ FileList.drop := proc(this: *mut Self, a: Allocator) {
     this*.paths mut&.drop(a);
     this*.text mut&.drop(a);
     this* = .{ };
+};
+
+// ---- tray icons, notifications and the clipboard beyond text
+
+// A small picture: 0xAARRGGBB pixels (not premultiplied), row by row from
+// the top left. Tray icons and notifications show one.
+Picture := struct {
+    pixels: *[]u32,
+    width: u32,
+    height: u32,
+};
+
+// An item of a tray icon's menu. The menu is a flat list: an item whose
+// `parent` is another item's `id` is in that item's submenu (which then
+// opens from it rather than being chosen), in list order.
+MenuItem := struct {
+    label: *str = ""&,
+    id: u32 = 0,                    // what `.tray_menu` says; give each its own (not 0)
+    parent: u32 = 0,                // 0: the menu itself
+    enabled: bool = true,
+    checked: ?bool = null,          // a tick box: ticked or not
+    separator: bool = false,        // a line between items (no label)
+};
+
+// The program's icon in the system tray (the notification area on
+// Windows, the panel's status icons on Linux): `Window.set_tray`.
+// A click gives `.tray_clicked`; the menu opens on a right click.
+Tray := struct {
+    icon: Picture,
+    tooltip: *str = ""&,
+    menu: *[]MenuItem = NO_MENU&[0..0],
+};
+
+NO_MENU: [1]MenuItem = [.{ .separator = true }];
+
+// How much a notification matters: `.critical` ones stay until the person
+// closes them (on desktops that do so).
+Urgency := union { low:, normal:, critical: };
+
+// A message the desktop shows outside the window for a while
+// (`Window.notify`): a title, a line or two, an icon and up to 3 buttons.
+Notification := struct {
+    title: *str,
+    text: *str = ""&,
+    icon: ?Picture = null,          // null: the window's icon
+    buttons: *[]*str = NO_BUTTONS&[0..0],
+    urgency: Urgency = .normal,
+    seconds: ?f32 = null,           // how long it shows; null: as the desktop likes
+};
+
+NO_BUTTONS: [1]*str = [""&];
+
+// What happened to a notification (`.notification` events): `id` is what
+// `Window.notify` gave.
+NotificationEvent := struct {
+    id: u32,
+    action: Noted,
+};
+
+Noted := union {
+    clicked:,               // its body: the program usually comes to the front
+    button: usize,          // the button at this index of `Notification.buttons`
+    closed:,                // it went away unanswered (closed or timed out)
+};
+
+// One form of what is on the clipboard: its MIME type ("image/png",
+// "text/html", "text/uri-list"...) and its bytes. Programs offer the same
+// thing in several forms; the pasting one takes the form it likes best.
+ClipItem := struct {
+    kind: *str,
+    bytes: *[]u8,
+};
+
+// Plain text's kind (the clipboard's text, UTF-8).
+TEXT_KIND := "text/plain;charset=utf-8"&;
+
+// Whether `kind` is plain text, however it is named.
+is_text_kind := proc(kind: *[]u8) -> bool {
+    return kind.eq(TEXT_KIND) or kind.eq("text/plain"&) or kind.eq("UTF8_STRING"&) or kind.eq("STRING"&) or kind.eq("TEXT"&) or kind.eq("text/plain;charset=UTF-8"&);
+};
+
+MAX_CLIP_KINDS := 48;
+
+// The kinds the clipboard holds now (`Window.clipboard_kinds`): `count`
+// of them, each `name(i)`.
+ClipKinds := struct {
+    bytes: [2048]u8 = undefined,
+    ends: [MAX_CLIP_KINDS]u16 = undefined,
+    count: usize = 0,
+};
+
+ClipKinds.clear := proc(this: *mut Self) {
+    this*.count = 0;
+};
+
+ClipKinds.name := proc(this: *Self, i: usize) -> *str {
+    start := 0 if i == 0 else usize.from(this*.ends[i - 1]);
+    return (*str).from_unchecked(this*.bytes&[start..usize.from(this*.ends[i])]);
+};
+
+ClipKinds.has := proc(this: *Self, kind: *[]u8) -> bool {
+    for i: in 0..this*.count {
+        if this.name(i).eq(kind) { return true }
+    }
+    return false;
+};
+
+// Adds a kind (once; ones that aren't UTF-8 or don't fit are left out).
+ClipKinds.add := proc(this: *mut Self, kind: *[]u8) {
+    if kind.len == 0 or this*.count == MAX_CLIP_KINDS or this.has(kind) { return }
+    switch (*str).parse(kind) {
+        .ok do { }
+        .err do { return }
+    }
+    start := 0 if this*.count == 0 else usize.from(this*.ends[this*.count - 1]);
+    if start + kind.len > this*.bytes.len { return }
+    std.mem.copy(this*.bytes mut&[start..start + kind.len], kind);
+    this*.ends[this*.count] = u16.truncate(start + kind.len);
+    this*.count += 1;
+};
+
+MAX_CLIP_ITEMS := 16;
+
+// What a window keeps while the clipboard (or the primary selection) is
+// its: copies of the items it put there, to give the programs that paste.
+ClipStore := struct {
+    kinds: [MAX_CLIP_ITEMS]?*mut str = [null].repeat(MAX_CLIP_ITEMS),
+    data: [MAX_CLIP_ITEMS]?*mut []u8 = [null].repeat(MAX_CLIP_ITEMS),
+    count: usize = 0,
+};
+
+ClipStore.clear := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    for i: in 0..this*.count {
+        if this*.kinds[i]? => k: { a.free(k) }
+        if this*.data[i]? => d: { a.free(d) }
+        this*.kinds[i] = null;
+        this*.data[i] = null;
+    }
+    this*.count = 0;
+};
+
+// Keeps copies of `items` (the first 16); false when out of memory.
+ClipStore.set := proc(this: *mut Self, items: *[]ClipItem) -> bool {
+    this.clear();
+    a := std.heap.allocator;
+    for item: in items {
+        if this*.count == MAX_CLIP_ITEMS { break }
+        kind := a.dupe_str(item*.kind).ok orelse return false;
+        this*.kinds[this*.count] = kind;
+        this*.count += 1;                   // (so clear() frees it)
+        bytes := a.alloc(u8, item*.bytes.len).ok orelse return false;
+        std.mem.copy(bytes, item*.bytes);
+        this*.data[this*.count - 1] = bytes;
+    }
+    return true;
+};
+
+ClipStore.kind := proc(this: *Self, i: usize) -> *str {
+    return this*.kinds[i]? orelse ""&;
+};
+
+ClipStore.bytes := proc(this: *Self, i: usize) -> *[]u8 {
+    if this*.data[i]? => d: { return d }
+    return ""&;
+};
+
+// The bytes of `kind` (plain text under any of its names), if kept.
+ClipStore.find := proc(this: *Self, kind: *[]u8) -> ?*[]u8 {
+    for i: in 0..this*.count {
+        if this.kind(i).eq(kind) { return this.bytes(i) }
+    }
+    if is_text_kind(kind) {
+        for i: in 0..this*.count {
+            if is_text_kind(this.kind(i)) { return this.bytes(i) }
+        }
+    }
+    return null;
+};
+
+// Whether some plain text is kept.
+ClipStore.has_text := proc(this: *Self) -> bool {
+    for i: in 0..this*.count {
+        if is_text_kind(this.kind(i)) { return true }
+    }
+    return false;
 };

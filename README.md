@@ -338,7 +338,7 @@ if pasted? => text: {
 }
 ```
 
-- Text only, UTF-8, lines ending in `\n` (Windows' `\r\n` is turned into
+- Text is UTF-8, lines ending in `\n` (Windows' `\r\n` is turned into
   `\n` and back).
 - On X11 the window owns what it copied and hands it to the programs that
   paste while it is open. A paste from another program waits for it (a
@@ -354,6 +354,80 @@ if pasted? => text: {
 - `examples/clipboard.nox` copies and pastes from the command line; in
   `examples/hello.nox` Ctrl+C copies a line and Ctrl+V prints the
   clipboard.
+
+Beyond text: the same thing in several forms, each a MIME type and its
+bytes. The pasting program takes the form it likes best.
+
+```nox
+items := [
+    media.ClipItem{ .kind = media.TEXT_KIND, .bytes = "A gradient"& },
+    media.ClipItem{ .kind = "text/html"&, .bytes = "<b>A gradient</b>"& },
+    media.ClipItem{ .kind = "image/png"&, .bytes = png },
+];
+try win mut&.set_clipboard_items(items&[..]);
+
+kinds := media.ClipKinds{ };
+for i: in 0..win mut&.clipboard_kinds(kinds mut&) { println(kinds&.name(i)) }
+got := try win mut&.clipboard_data(a, "image/png"&);    // null: no such kind there
+if got? => bytes: {
+    defer a.free(bytes);
+    picture := try media.image.decode(a, bytes);
+}
+```
+
+- `.clipboard_changed` comes when anything new is put there (by another
+  program or this one): XFIXES on X11, the compositor's selection on
+  Wayland (also said again when the window gets the keyboard back),
+  `WM_CLIPBOARDUPDATE` on Windows, a paste or a copy in a page.
+- `set_primary(text)` / `primary(a)`: the primary selection, what a
+  middle click pastes on Linux (X11's PRIMARY; Wayland's
+  `zwp_primary_selection`, where the compositor has it). Windows and
+  pages have none: the window just keeps the text.
+- X11 and Wayland carry any MIME type as it is. Windows maps them:
+  plain text to `CF_UNICODETEXT`, `text/html` to "HTML Format" (its
+  header added and taken off), `image/png` to "PNG", `image/bmp` to
+  `CF_DIB` (a `.bmp` file's bytes without its 14-byte header; offer it
+  too for programs such as Paint that read only bitmaps),
+  `text/uri-list` to `CF_HDROP` (files to paste in Explorer), and other
+  kinds to formats registered under their own names.
+- A page writes plain text, `text/html` and `image/png` (what browsers
+  take, shortly after a click or a key) and keeps every kind it was given;
+  it reads what the user pastes into it, pictures included.
+
+### Tray icons and notifications
+
+```nox
+icon := media.Picture{ .pixels = pixels&[..], .width = 32, .height = 32 };   // 0xAARRGGBB
+menu := [
+    media.MenuItem{ .label = "Open"&, .id = 1 },
+    media.MenuItem{ .label = "Muted"&, .id = 2, .checked = muted },
+    media.MenuItem{ .separator = true },
+    media.MenuItem{ .label = "Recent"&, .id = 3 },
+    media.MenuItem{ .label = "notes.txt"&, .id = 4, .parent = 3 },   // in Recent's submenu
+    media.MenuItem{ .label = "Quit"&, .id = 9 },
+];
+shown := win mut&.set_tray(.{ .icon = icon, .tooltip = "My program"&, .menu = menu&[..] });
+// later: .tray_clicked, .tray_menu => id; set_tray again to change it, set_tray(null) to take it away
+
+buttons := ["Reply"&, "Later"&];
+id := win mut&.notify(.{ .title = "New message"&, .text = "From Ada"&, .icon = icon, .buttons = buttons&[..] });
+// later: .notification => n (n.id, n.action: .clicked, .button => i, .closed); withdraw(id) takes it away
+```
+
+- Linux: the tray icon is a StatusNotifierItem with its menu as a
+  `com.canonical.dbusmenu`, spoken over the session bus by media itself
+  (`platform/shell.nox`): KDE Plasma, XFCE, LXQt, Cinnamon, waybar and
+  GNOME with the AppIndicator extension show it, on X11 and Wayland
+  alike. `set_tray` returns false when no tray is there; a tray that
+  starts later still gets the icon. Notifications go to
+  `org.freedesktop.Notifications` (GNOME, KDE, XFCE, dunst, mako...),
+  with the picture, urgency, how long, and the buttons.
+- Windows: `Shell_NotifyIconW`; the menu opens on a right click (ticks,
+  greyed items, submenus). A notification shows from the tray icon (or
+  an icon added for as long as it shows): a toast on Windows 10 and 11,
+  one at a time, without buttons.
+- A page: no tray (`set_tray` returns false). Notifications use the
+  browser's: the first asks whether the page may show them; no buttons.
 
 ### Gamepads
 
@@ -684,7 +758,7 @@ Windows and in a page:
 | `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
 | `testers/files.nox` | Files or text dragged onto it (a highlight and a dot while held over, a ring where they land), Open files, Open a folder and Save as through the system's dialogs, a button opening the Nox website in the browser, the files listed, and the first picture among them shown (a GIF animated) or the text. |
 | `testers/joystick.nox` | Every controller plugged in, raw: its axes as bars from the middle, its hats as compasses, its buttons as numbered lights that flash when pressed; what kind it is, its vendor, product and GUID, and whether a mapping makes it a gamepad (the testers carry SDL_GameControllerDB). A wheel with force feedback gets a spring, pulls left and right, a shake and Stop. |
-| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, the desktop's look, power and languages, see-through, taskbar progress, a message box, a pointer picture, and what happened lately (moves, the pointer coming and going, screen changes, being hidden, the look changing). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
+| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, the desktop's look, power and languages, see-through, taskbar progress, a message box, a pointer picture, a tray icon with a menu, notifications, a picture, HTML and text on the clipboard and the kinds it holds, and what happened lately (moves, the pointer coming and going, screen changes, being hidden, the look changing). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
 
 ```sh
 nox run testers/gamepad.nox
@@ -711,8 +785,8 @@ headless Chrome and keeps a picture of it.
 - `platform/linux.nox`: Wayland or X11, chosen when the window opens.
 - `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `tools/wayland_protocols.nox`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `tools/keysym_names.nox` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
 - `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
-- `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`).
-- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links): Windows.
+- `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
+- `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
@@ -769,6 +843,11 @@ headless Chrome and keeps a picture of it.
   (`tests/power/`), locales as languages, the portal's look from a
   ReadAll reply, the taskbar progress signal, drag areas, app ids, key
   names, premultiplied colours.
+- `tests/shell_test.nox`: a notification's Notify call, the server's
+  answers (buttons, closing, other programs' notifications), the tray
+  icon and its menu as a tray reads them (layout, submenus, choosing,
+  the picture, properties, unknown calls) over a socket pair, and what
+  the clipboard keeps.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
 
@@ -798,6 +877,11 @@ Input methods on Linux with a real IBus: `eval $(dbus-launch --sh-syntax)`,
 `DISPLAY=:7 ibus-daemon -d -x -r`, then an engine (`ibus engine hangul`,
 with `gsettings set org.freedesktop.ibus.engine.hangul initial-input-mode
 hangul`) and keys from `xdotool type gks` (한).
+
+Tray icons and notifications on Linux: a session bus
+(`dbus-launch`), then `xfce4-panel` (its status tray takes
+StatusNotifierItems) and `dunst` in the X server; `xdotool` clicks the
+icon and opens its menu.
 
 ## Licence
 

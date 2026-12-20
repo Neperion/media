@@ -551,3 +551,75 @@ Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> boo
         .wayland mut& => w: do { return w.fullscreen_mode(mode) }
     }
 };
+
+// Shows a notification outside the window, for a while (the desktop's
+// notification server): its id, which `.notification` events name; null
+// when the desktop has none.
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    switch this*.b {
+        .x11 mut& => w: do { return w.notify(n) }
+        .wayland mut& => w: do { return w.notify(n) }
+    }
+};
+
+// Takes a notification away before it is answered.
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    switch this*.b {
+        .x11 mut& => w: do { w.withdraw(id) }
+        .wayland mut& => w: do { w.withdraw(id) }
+    }
+};
+
+// Shows the program's icon in the system tray, changes it, or (null) takes
+// it away: false when the desktop has no tray that takes it. A click
+// gives `.tray_clicked`, a menu item `.tray_menu`.
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.set_tray(tray) }
+        .wayland mut& => w: do { return w.set_tray(tray) }
+    }
+};
+
+// Puts the same thing in several forms on the clipboard (each a MIME type
+// and its bytes: "image/png", "text/html", plain text as TEXT_KIND...):
+// the pasting program takes the one it likes.
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.set_clipboard_items(items) }
+        .wayland mut& => w: do { return w.set_clipboard_items(items) }
+    }
+};
+
+// The kinds (MIME types) the clipboard holds now, into `out`: their count.
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    switch this*.b {
+        .x11 mut& => w: do { return w.clipboard_kinds(out) }
+        .wayland mut& => w: do { return w.clipboard_kinds(out) }
+    }
+};
+
+// The clipboard's bytes as `kind` (a MIME type `clipboard_kinds` lists),
+// allocated with `a`; null when it doesn't hold that kind.
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.clipboard_data(a, kind) }
+        .wayland mut& => w: do { return w.clipboard_data(a, kind) }
+    }
+};
+
+// Puts `text` in the primary selection: what a middle click pastes in
+// other programs, kept apart from the clipboard.
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.set_primary(text) }
+        .wayland mut& => w: do { return w.set_primary(text) }
+    }
+};
+
+// The primary selection's text (allocated with `a`), null if none.
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    switch this*.b {
+        .x11 mut& => w: do { return w.primary(a) }
+        .wayland mut& => w: do { return w.primary(a) }
+    }
+};

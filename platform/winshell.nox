@@ -12,6 +12,7 @@ export {
     stop_drops,
     add_hdrop,
     add_hdrop_at,
+    to_wide,
     choose,
     open_link,
     set_progress,

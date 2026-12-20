@@ -53,6 +53,7 @@ jobs:
           nox run tests/mapping_test.nox -- mappings/gamecontrollerdb.txt
           nox run tests/keymap_test.nox
           nox run tests/system_test.nox
+          nox run tests/shell_test.nox
       - name: Wayland (a headless Weston)
         working-directory: media
         run: |

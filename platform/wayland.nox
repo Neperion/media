@@ -115,8 +115,11 @@ KIND_DATA_SOURCE: u8 = 17;
 KIND_TOKEN: u8 = 18;
 KIND_IGNORED: u8 = 19;
 KIND_FRAME: u8 = 20;
+KIND_PRIMARY_DEVICE: u8 = 21;
+KIND_PRIMARY_OFFER: u8 = 22;
+KIND_PRIMARY_SOURCE: u8 = 23;
 
-static kinds: [21]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+static kinds: [24]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
 static linked: bool = false;
 
 // Whether a Wayland compositor is there to talk to (WAYLAND_DISPLAY, or
@@ -156,6 +159,8 @@ Offer := struct {
     utf8: bool = false,                     // text/plain;charset=utf-8
     utf8_string: bool = false,              // UTF8_STRING
     plain: bool = false,                    // text/plain
+    primary: bool = false,                  // the primary selection's (not wl_data_offer)
+    kinds: types.ClipKinds = .{ },          // every MIME type offered
 };
 
 // A piece of the frame media draws (decor.nox): the title bar, the
@@ -177,7 +182,7 @@ Drawn := struct {
 };
 
 MAX_OUTPUTS := 8;
-MAX_OFFERS := 4;
+MAX_OFFERS := 6;
 QUEUE := 256;
 
 State := struct {
@@ -197,6 +202,7 @@ State := struct {
     relative_manager: ?*mut Proxy = null,
     constraints: ?*mut Proxy = null,
     data_manager: ?*mut Proxy = null,
+    primary_manager: ?*mut Proxy = null,
     warper: ?*mut Proxy = null,
     icon_manager: ?*mut Proxy = null,
     output_manager: ?*mut Proxy = null,
@@ -218,6 +224,7 @@ State := struct {
     locked: ?*mut Proxy = null,
     text_input: ?*mut Proxy = null,
     data_device: ?*mut Proxy = null,
+    primary_device: ?*mut Proxy = null,
     cursor_surface: ?*mut Proxy = null,
     cursor_buffer: Buffer = .{ },
     cursor_hot: [2]i32 = [0, 0],
@@ -314,7 +321,10 @@ State := struct {
     drag_serial: u32 = 0,
     drag_at: [2]f32 = [0.0, 0.0],
     source: ?*mut Proxy = null,
-    copied: ?*mut str = null,
+    clip: types.ClipStore = .{ },           // what is on the clipboard while it is ours
+    primary_offer: ?*mut Proxy = null,      // the primary selection's offer (or none)
+    primary_source: ?*mut Proxy = null,
+    chosen_text: types.ClipStore = .{ },    // the primary selection, while ours
     file_list: types.FileList = .{ },
     // the rest, as on X11
     pads: pads.Pads = .{ },
@@ -435,6 +445,11 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
             if opcode == p.WL_DATA_OFFER_OFFER_EVENT { state.on_mime(proxy, text_of(args[0]*.s)) }
         }
         17 do { state.on_source(proxy, opcode, args) }
+        21 do { state.on_primary_device(opcode, args) }
+        22 do {
+            if opcode == p.ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER_EVENT { state.on_mime(proxy, text_of(args[0]*.s)) }
+        }
+        23 do { state.on_primary_source(proxy, opcode, args) }
         18 do {
             if opcode == p.XDG_ACTIVATION_TOKEN_V1_DONE_EVENT {
                 if state*.activation? => act: { if state*.surface? => surface: {
@@ -513,6 +528,8 @@ State.on_registry := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
         this*.constraints = bind(this, registry, name, p.zwp_pointer_constraints_v1&, 1, KIND_IGNORED);
     } else if what.eq("wl_data_device_manager"&) {
         this*.data_manager = bind(this, registry, name, p.wl_data_device_manager&, at_most(offered, 3), KIND_IGNORED);
+    } else if what.eq("zwp_primary_selection_device_manager_v1"&) {
+        this*.primary_manager = bind(this, registry, name, p.zwp_primary_selection_device_manager_v1&, 1, KIND_IGNORED);
     } else if what.eq("wp_pointer_warp_v1"&) {
         this*.warper = bind(this, registry, name, p.wp_pointer_warp_v1&, 1, KIND_IGNORED);
     } else if what.eq("xdg_toplevel_icon_manager_v1"&) {
@@ -705,6 +722,13 @@ State.on_seat := proc(this: *mut Self, caps: u32) {
             made := wl_proxy_marshal_flags(manager, p.WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE, p.wl_data_device&, version_of(manager), 0, usize.from(0), seat);
             if made? => d: { listen(this, d, KIND_DATA_DEVICE) }
             this*.data_device = made;
+        }
+    }
+    if this*.primary_manager? => manager: {
+        if this*.primary_device == null {
+            made := wl_proxy_marshal_flags(manager, p.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE, p.zwp_primary_selection_device_v1&, version_of(manager), 0, usize.from(0), seat);
+            if made? => d: { listen(this, d, KIND_PRIMARY_DEVICE) }
+            this*.primary_device = made;
         }
     }
     if this*.text_manager? => manager: {
@@ -1375,8 +1399,26 @@ State.offer_of := proc(this: *mut Self, proxy: ?*mut Proxy) -> ?*mut Offer {
 
 State.forget_offer := proc(this: *mut Self, proxy: ?*mut Proxy) {
     if this.offer_of(proxy)? => o: {
-        destroy(o*.proxy, p.WL_DATA_OFFER_DESTROY);
+        destroy(o*.proxy, p.ZWP_PRIMARY_SELECTION_OFFER_V1_DESTROY if o*.primary else p.WL_DATA_OFFER_DESTROY);
         o* = .{ };
+    }
+};
+
+// A new offer (`primary`: of the primary selection): kept, its types follow.
+State.new_offer := proc(this: *mut Self, made: *mut Proxy, primary: bool) {
+    for o: in this*.offers mut& {
+        if o*.proxy == null {
+            o* = .{ .proxy = made, .primary = primary };
+            return;
+        }
+    }
+    // no room: forget the oldest that isn't in use
+    for o: in this*.offers mut& {
+        if o*.proxy != this*.selection and o*.proxy != this*.drag and o*.proxy != this*.primary_offer {
+            destroy(o*.proxy, p.ZWP_PRIMARY_SELECTION_OFFER_V1_DESTROY if o*.primary else p.WL_DATA_OFFER_DESTROY);
+            o* = .{ .proxy = made, .primary = primary };
+            return;
+        }
     }
 };
 
@@ -1386,6 +1428,7 @@ State.on_mime := proc(this: *mut Self, proxy: *mut Proxy, mime: *[]u8) {
     if mime.eq("text/plain;charset=utf-8"&) { o*.utf8 = true }
     if mime.eq("UTF8_STRING"&) { o*.utf8_string = true }
     if mime.eq("text/plain"&) { o*.plain = true }
+    o*.kinds mut&.add(types.TEXT_KIND if types.is_text_kind(mime) else mime);
 };
 
 // The text type an offer has that we read (null: none).
@@ -1402,20 +1445,7 @@ State.on_data_device := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
         0 do {                          // data_offer: a new offer, its types follow
             made := args[0]*.o? orelse return;
             listen(this, made, KIND_DATA_OFFER);
-            for o: in this*.offers mut& {
-                if o*.proxy == null {
-                    o* = .{ .proxy = made };
-                    return;
-                }
-            }
-            // no room: forget the oldest that isn't in use
-            for o: in this*.offers mut& {
-                if o*.proxy != this*.selection and o*.proxy != this*.drag {
-                    destroy(o*.proxy, p.WL_DATA_OFFER_DESTROY);
-                    o* = .{ .proxy = made };
-                    return;
-                }
-            }
+            this.new_offer(made, false);
         }
         1 do {                          // enter: serial, surface, x, y, offer
             this*.drag_serial = args[0]*.u;
@@ -1443,6 +1473,8 @@ State.on_data_device := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
         5 do {                          // selection: the clipboard's offer (or none)
             if this*.selection != this*.drag { this.forget_offer(this*.selection) }
             this*.selection = args[0]*.o;
+            // (also when the keyboard comes back: the compositor says it again)
+            if this*.configured { this.push(.clipboard_changed) }
         }
         else { }
     }
@@ -1482,6 +1514,17 @@ State.on_drop := proc(this: *mut Self) {
     this.push(.{ .drop = this*.drag_at } if got else .drag_left);
 };
 
+State.on_primary_device := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
+    if opcode == p.ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER_EVENT {
+        made := args[0]*.o? orelse return;
+        listen(this, made, KIND_PRIMARY_OFFER);
+        this.new_offer(made, true);
+    } else if opcode == p.ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION_EVENT {
+        this.forget_offer(this*.primary_offer);
+        this*.primary_offer = args[0]*.o;
+    }
+};
+
 // An offer's bytes as `mime` (a pipe the other program writes into; a
 // second at most), allocated with `a`. Null when none came.
 State.receive := proc(this: *mut Self, a: Allocator, offer: *mut Proxy, mime: *str) -> ?*mut []u8 {
@@ -1491,7 +1534,9 @@ State.receive := proc(this: *mut Self, a: Allocator, offer: *mut Proxy, mime: *s
     name: [128]u8 = [0].repeat(128);
     if mime.len >= name.len { _ = close(fds[0]); _ = close(fds[1]); return null }
     std.mem.copy(name mut&[0..mime.len], mime);
-    _ = wl_proxy_marshal_flags(offer, p.WL_DATA_OFFER_RECEIVE, null, version_of(offer), 0, name&[0..].ptr, fds[1]);
+    receive_code := p.WL_DATA_OFFER_RECEIVE;
+    if this.offer_of(offer)? => o: { if o*.primary { receive_code = p.ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE } }
+    _ = wl_proxy_marshal_flags(offer, receive_code, null, version_of(offer), 0, name&[0..].ptr, fds[1]);
     _ = close(fds[1]);
     _ = wl_display_flush(this*.display);
     out: std.List(u8) = .{ };
@@ -1517,28 +1562,42 @@ State.receive := proc(this: *mut Self, a: Allocator, offer: *mut Proxy, mime: *s
 // What we put on the clipboard, given to the program pasting it.
 State.on_source := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
     switch opcode {
-        1 do {                          // send: mime type, fd
-            fd := args[1]*.h;
-            if this*.copied? => text: {
-                at: usize = 0;
-                while at < text.len {
-                    n := write(fd, text[at..].ptr, text.len - at);
-                    if n <= 0 { break }
-                    at += usize.from(n);
-                }
-            }
-            _ = close(fd);
-        }
+        1 do { send_kept(this*.clip&, text_of(args[0]*.s), args[1]*.h) }    // send: mime type, fd
         2 do {                          // cancelled: another program's clipboard now
             if this*.source == proxy {
                 this*.source = null;
-                if this*.copied? => text: { std.heap.allocator.free(text) }
-                this*.copied = null;
+                this*.clip mut&.clear();
             }
             destroy(proxy, p.WL_DATA_SOURCE_DESTROY);
         }
         else { }
     }
+};
+
+State.on_primary_source := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
+    if opcode == p.ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND_EVENT {
+        send_kept(this*.chosen_text&, text_of(args[0]*.s), args[1]*.h);
+    } else {
+        if this*.primary_source == proxy {
+            this*.primary_source = null;
+            this*.chosen_text mut&.clear();
+        }
+        destroy(proxy, p.ZWP_PRIMARY_SELECTION_SOURCE_V1_DESTROY);
+    }
+};
+
+// Writes what `store` keeps as `mime` into `fd` (the pasting program's
+// pipe), then closes it.
+send_kept := proc(store: *types.ClipStore, mime: *[]u8, fd: c.int) {
+    if store.find(mime)? => bytes: {
+        at: usize = 0;
+        while at < bytes.len {
+            n := write(fd, bytes[at..].ptr, bytes.len - at);
+            if n <= 0 { break }
+            at += usize.from(n);
+        }
+    }
+    _ = close(fd);
 };
 
 // ---- the window
@@ -1645,7 +1704,8 @@ Window.close := proc(this: *mut Self) {
     s*.preedit mut&.drop(a);
     s*.preedit_next mut&.drop(a);
     s*.commit_next mut&.drop(a);
-    if s*.copied? => text: { a.free(text) }
+    s*.clip mut&.clear();
+    s*.chosen_text mut&.clear();
     if s*.keys? => k: { a.destroy(k) }
     for b: in s*.buffers mut& { State.drop_buffer(b) }
     State.drop_buffer(s*.cursor_buffer mut&);
@@ -1790,6 +1850,22 @@ Window.set_borderless := proc(this: *mut Self, on: bool) {
 Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
     s := this*.s;
     s*.portal mut&.set_progress(s*.app&.text(), progress);
+};
+
+// Notifications and the tray icon: on the session bus, as on X11.
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    s := this*.s;
+    return s*.portal mut&.notify(s*.app&.text(), n);
+};
+
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    s := this*.s;
+    s*.portal mut&.withdraw(id);
+};
+
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    s := this*.s;
+    return s*.portal mut&.set_tray(s*.app&.text(), tray);
 };
 
 // Where `set_drag_areas` says a press moves or resizes the window.
@@ -2169,10 +2245,12 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
         if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
         if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
+        while s*.portal mut&.take()? => e: { s.push(e) }
     }
     s.repeat_keys(clock.seconds());
     if s*.sound_watch mut&.changed() { s.push(.sound_devices) }
     if s*.portal mut&.answer(s*.file_list mut&)? => got: { s.push(.{ .chosen = got }) }
+    while s*.portal mut&.take()? => e: { s.push(e) }
     if s*.portal mut&.appearance_changed()? => look: { s.push(.{ .appearance = look }) }
     if s*.screens_dirty {
         s*.screens_dirty = false;
@@ -2241,17 +2319,37 @@ Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, e
 // Puts `text` on the clipboard: the window keeps a copy and gives it to
 // the programs that paste, while the clipboard is its.
 Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    return this.set_clipboard_items(items&[0..]);
+};
+
+TEXT_MIMES: [3]*[]u8 = ["text/plain;charset=utf-8\x00"&, "UTF8_STRING\x00"&, "text/plain\x00"&];
+
+// Offers `store`'s kinds on `source` (`code`: its "offer" request).
+offer_kinds := proc(source: *mut Proxy, code: u32, store: *types.ClipStore) {
+    if store.has_text() {
+        for mime: in TEXT_MIMES { _ = wl_proxy_marshal_flags(source, code, null, version_of(source), 0, mime.ptr) }
+    }
+    for i: in 0..store*.count {
+        kind := store.kind(i);
+        if types.is_text_kind(kind) or kind.len >= 255 { continue }
+        name: [256]u8 = [0].repeat(256);  // (a 0 after it: libwayland reads a C string)
+        std.mem.copy(name mut&[0..kind.len], kind);
+        _ = wl_proxy_marshal_flags(source, code, null, version_of(source), 0, name&[0..].ptr);
+    }
+};
+
+// Puts the same thing in several forms (MIME types) on the clipboard.
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
     s := this*.s;
-    a := std.heap.allocator;
     manager := s*.data_manager? orelse return .{ .window = "the compositor has no clipboard"& };
     device := s*.data_device? orelse return .{ .window = "no seat for the clipboard"& };
-    copy := a.dupe_str(text).ok orelse return .out_of_memory;
-    if s*.copied? => old: { a.free(old) }
-    s*.copied = copy;
-    source := make(s, manager, p.WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, p.wl_data_source&, KIND_DATA_SOURCE)? orelse return .{ .window = "can't offer the text"& };
-    for mime: in ["text/plain;charset=utf-8\x00"&, "UTF8_STRING\x00"&, "text/plain\x00"&] {
-        _ = wl_proxy_marshal_flags(source, p.WL_DATA_SOURCE_OFFER, null, version_of(source), 0, mime.ptr);
+    if !s*.clip mut&.set(items) {
+        s*.clip mut&.clear();
+        return .out_of_memory;
     }
+    source := make(s, manager, p.WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, p.wl_data_source&, KIND_DATA_SOURCE)? orelse return .{ .window = "can't offer the clipboard"& };
+    offer_kinds(source, p.WL_DATA_SOURCE_OFFER, s*.clip&);
     _ = wl_proxy_marshal_flags(device, p.WL_DATA_DEVICE_SET_SELECTION, null, version_of(device), 0, source, s*.serial);
     if s*.source? => old: {
         if old != source { destroy(old, p.WL_DATA_SOURCE_DESTROY) }
@@ -2266,14 +2364,88 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
 // most.
 Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
     s := this*.s;
-    if s*.copied? => text: {
-        return a.dupe_str(text).ok orelse return .out_of_memory;
-    }
+    if s*.source != null { return kept_text(a, s*.clip&) }
     s.pump(0);
     o := s.offer_of(s*.selection)? orelse return null;
     mime := text_mime(o)? orelse return null;
     bytes := s.receive(a, o*.proxy?, mime)? orelse return null;
     return types.clipboard_text(a, bytes)? orelse return .out_of_memory;      // (takes `bytes`)
+};
+
+kept_text := proc(a: std.mem.Allocator, store: *types.ClipStore) -> Result(MediaError, ?*mut str) {
+    text := store.find(types.TEXT_KIND)? orelse return null;
+    copy := a.alloc(u8, text.len).ok orelse return .out_of_memory;
+    std.mem.copy(copy, text);
+    return types.clipboard_text(a, copy)? orelse return .out_of_memory;
+};
+
+// The kinds (MIME types) the clipboard holds now, into `out`: their count.
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    s := this*.s;
+    out.clear();
+    if s*.source != null {
+        for i: in 0..s*.clip.count { out.add(s*.clip&.kind(i)) }
+        return out*.count;
+    }
+    s.pump(0);
+    if s.offer_of(s*.selection)? => o: {
+        for i: in 0..o*.kinds.count { out.add(o*.kinds&.name(i)) }
+    }
+    return out*.count;
+};
+
+// The clipboard's bytes as `kind`, allocated with `a`; null when it
+// doesn't hold that kind.
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    s := this*.s;
+    if s*.source != null {
+        found := s*.clip&.find(kind)? orelse return null;
+        copy := a.alloc(u8, found.len).ok orelse return .out_of_memory;
+        std.mem.copy(copy, found);
+        return copy;
+    }
+    s.pump(0);
+    o := s.offer_of(s*.selection)? orelse return null;
+    mime: *str = kind;
+    if types.is_text_kind(kind) {
+        mime = text_mime(o)? orelse return null;
+    } else if !o*.kinds&.has(kind) {
+        return null;
+    }
+    return s.receive(a, o*.proxy?, mime);
+};
+
+// Puts `text` in the primary selection (what a middle click pastes), on
+// compositors that have one (zwp_primary_selection).
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    s := this*.s;
+    manager := s*.primary_manager? orelse return .{ .window = "the compositor has no primary selection"& };
+    device := s*.primary_device? orelse return .{ .window = "no seat for the primary selection"& };
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    if !s*.chosen_text mut&.set(items&[0..]) {
+        s*.chosen_text mut&.clear();
+        return .out_of_memory;
+    }
+    source := make(s, manager, p.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE, p.zwp_primary_selection_source_v1&, KIND_PRIMARY_SOURCE)? orelse return .{ .window = "can't offer the selection"& };
+    offer_kinds(source, p.ZWP_PRIMARY_SELECTION_SOURCE_V1_OFFER, s*.chosen_text&);
+    _ = wl_proxy_marshal_flags(device, p.ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION, null, version_of(device), 0, source, s*.serial);
+    if s*.primary_source? => old: {
+        if old != source { destroy(old, p.ZWP_PRIMARY_SELECTION_SOURCE_V1_DESTROY) }
+    }
+    s*.primary_source = source;
+    _ = wl_display_flush(s*.display);
+    return .ok;
+};
+
+// The primary selection's text (allocated with `a`), null if none.
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    s := this*.s;
+    if s*.primary_source != null { return kept_text(a, s*.chosen_text&) }
+    s.pump(0);
+    o := s.offer_of(s*.primary_offer)? orelse return null;
+    mime := text_mime(o)? orelse return null;
+    bytes := s.receive(a, o*.proxy?, mime)? orelse return null;
+    return types.clipboard_text(a, bytes)? orelse return .out_of_memory;
 };
 
 // What was dropped last.

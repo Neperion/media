@@ -74,6 +74,14 @@ extern "media" media_window_opacity: proc(id: u32, opacity: f32);
 extern "media" media_appearance: proc(out: [*mut]f64);
 extern "media" media_power: proc(out: [*mut]f64);
 extern "media" media_languages: proc(out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_clipboard_begin: proc();
+extern "media" media_clipboard_add: proc(kind: [*]u8, kind_len: u32, bytes: [*]u8, len: u32);
+extern "media" media_clipboard_commit: proc();
+extern "media" media_clipboard_kinds: proc(out: [*mut]u8, cap: u32) -> u32;
+extern "media" media_clipboard_data_length: proc(kind: [*]u8, kind_len: u32) -> f64;
+extern "media" media_clipboard_data_copy: proc(kind: [*]u8, kind_len: u32, out: [*mut]u8);
+extern "media" media_notify: proc(id: u32, title: [*]u8, title_len: u32, body: [*]u8, body_len: u32, icon: ?[*]u32, width: u32, height: u32, critical: bool, seconds: f64) -> bool;
+extern "media" media_withdraw: proc(id: u32);
 
 // Seconds since the page started (performance.now()).
 seconds := proc() -> f64 {
@@ -230,6 +238,47 @@ message_box := proc(box: types.MessageBox) -> ?usize {
 Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
     _ = this;
     return message_box(box);
+};
+
+// A page has no tray: false.
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    _ = this;
+    return tray == null;
+};
+
+static notes: u32 = 0;
+
+// Shows a notification (the browser's Notification API: the first one
+// asks the person whether the page may show them, and shows once they
+// agree). No buttons in a page; null when the browser has none or the
+// person said no before.
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    _ = this;
+    notes += 1;
+    pixels: ?[*]u32 = null;
+    w: u32 = 0;
+    h: u32 = 0;
+    if n.icon? => icon: {
+        if u64.from(icon.pixels.len) >= u64.from(icon.width) * u64.from(icon.height) {
+            pixels = icon.pixels.ptr;
+            w = icon.width;
+            h = icon.height;
+        }
+    }
+    critical := false;
+    switch n.urgency {
+        .critical do { critical = true }
+        else { }
+    }
+    seconds: f64 = -1.0;
+    if n.seconds? => sec: { seconds = f64.from(sec) }
+    if !media_notify(notes, n.title.ptr, u32.from(n.title.len), n.text.ptr, u32.from(n.text.len), pixels, w, h, critical, seconds) { return null }
+    return notes;
+};
+
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    _ = this;
+    media_withdraw(id);
 };
 
 // A page has no taskbar button: nothing.
@@ -485,6 +534,62 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
     return .ok;
 };
 
+// Puts the same thing in several forms on the clipboard. Browsers take
+// plain text, "text/html" and "image/png"; the window keeps every kind
+// for its own `clipboard_data`.
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
+    _ = this;
+    media_clipboard_begin();
+    for item: in items {
+        media_clipboard_add(item*.kind.ptr, u32.from(item*.kind.len), item*.bytes.ptr, u32.from(item*.bytes.len));
+    }
+    media_clipboard_commit();
+    return .ok;
+};
+
+// The kinds of what the person last pasted into the page (or of the last
+// set_clipboard_items), into `out`: their count.
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    _ = this;
+    out.clear();
+    names: [2048]u8 = undefined;
+    n := usize.from(media_clipboard_kinds(names mut&[0..].ptr, u32.from(names.len)));
+    start: usize = 0;
+    for i: in 0..std.math.min(n, names.len) + 1 {
+        if i == std.math.min(n, names.len) or names[i] == '\n' {
+            if i > start { out.add(names&[start..i]) }
+            start = i + 1;
+        }
+    }
+    return out*.count;
+};
+
+// What was pasted (or set) as `kind`, allocated with `a`; null if not that.
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    _ = this;
+    length := media_clipboard_data_length(kind.ptr, u32.from(kind.len));
+    if length < 0.0 { return null }
+    out := a.alloc(u8, usize.from(length)).ok orelse return .out_of_memory;
+    media_clipboard_data_copy(kind.ptr, u32.from(kind.len), out.ptr);
+    return out;
+};
+
+static chosen_text: types.ClipStore = .{ };
+
+// A page has no primary selection: the text is kept, for `primary()`.
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    _ = this;
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    if !chosen_text mut&.set(items&[0..]) { return .out_of_memory }
+    return .ok;
+};
+
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    _ = this;
+    text := chosen_text&.find(types.TEXT_KIND)? orelse return null;
+    return a.dupe_str((*str).from_unchecked(text)).ok orelse return .out_of_memory;
+};
+
 // The clipboard's text (allocated with `a`), null if it holds none.
 // A page can't read the clipboard when it likes: this is the text the user
 // last pasted into the page, or else the last set_clipboard's. The text of
@@ -658,6 +763,8 @@ decode := proc(r: *[6]f64) -> ?Event {
         18 do { return .screen_changed }
         19 do { return .screens_changed }
         20 do { return Event{ .occluded = r*[1] != 0.0 } }
+        21 do { return .clipboard_changed }
+        22 do { return Event{ .notification = .{ .id = u32.from(r*[1]), .action = .clicked if r*[2] == 0.0 else .closed } } }
         else { return null }
     }
 };
