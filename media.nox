@@ -38,11 +38,12 @@ text := import("text.nox");
 
 web := builtin.target.arch == .wasm32;
 windows := builtin.target.os == .windows;
+macos := builtin.target.os == .macos;
 // this target's backend
-backend := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/linux.nox");
-sound_backend := import("platform/web.nox" if web else "platform/wasapi.nox" if windows else "platform/alsa.nox");
-camera_backend := import("platform/web.nox" if web else "platform/mfcamera.nox" if windows else "platform/v4l2.nox");
-clock := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/clock.nox");
+backend := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/cocoa.nox" if macos else "platform/linux.nox");
+sound_backend := import("platform/web.nox" if web else "platform/wasapi.nox" if windows else "platform/coreaudio.nox" if macos else "platform/alsa.nox");
+camera_backend := import("platform/web.nox" if web else "platform/mfcamera.nox" if windows else "platform/avcamera.nox" if macos else "platform/v4l2.nox");
+clock := import("platform/web.nox" if web else "platform/win32.nox" if windows else "platform/cocoa.nox" if macos else "platform/clock.nox");
 
 export {
     Window,

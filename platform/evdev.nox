@@ -23,6 +23,9 @@ export {
     MAX_DEVICES,
     number_of,
     path_of,
+    read_caps,
+    has,
+    InputEvent,
 }
 
 PadId := types.PadId;

@@ -1,0 +1,2143 @@
+// The window on macOS: AppKit through the Objective-C runtime (objc.nox),
+// with no Objective-C compiler and no framework flags. An NSWindow whose
+// content is a layer-backed view of media's own class: `present` makes
+// the pixels a CGImage and gives it to the layer; `handle` puts a
+// CAMetalLayer there for GPU programs. Events come from the application's
+// queue (nextEventMatchingMask), keys by their key codes (mackeys.nox),
+// and from the delegate methods media adds to its classes at run time.
+// Gamepads come from the GameController framework.
+//
+// The desktop's coordinates (positions, screens) are in pixels of the
+// main screen: points times its scale, from its top left.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+types := import("types.nox");
+pads := import("pads.nox");
+objc := import("objc.nox");
+mackeys := import("mackeys.nox");
+
+export {
+    Window,
+    power,
+    languages,
+    message_box,
+    seconds,
+}
+
+Obj := objc.Obj;
+Sel := objc.Sel;
+Point := objc.Point;
+Size := objc.Size;
+Rect := objc.Rect;
+Event := types.Event;
+Key := types.Key;
+Mods := types.Mods;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+
+send := objc.send;
+send_o := objc.send_o;
+send_oo := objc.send_oo;
+send_u := objc.send_u;
+send_d := objc.send_d;
+get_u := objc.get_u;
+get_d := objc.get_d;
+get_bool := objc.get_bool;
+class := objc.class;
+string := objc.string;
+sel := objc.sel;
+
+ANY_EVENT: usize = 0xffffffffffffffff;
+QUEUE := 256;
+MAX_WINDOWS := 8;
+
+// NSWindowStyleMask
+TITLED: usize = 1;
+CLOSABLE: usize = 2;
+MINIATURIZABLE: usize = 4;
+RESIZABLE: usize = 8;
+FULL_SCREEN: usize = 1 << 14;
+
+// NSEventModifierFlags, and the left/right bits (NX_DEVICE...KEYMASK)
+CAPS_LOCK: usize = 1 << 16;
+SHIFT: usize = 1 << 17;
+CONTROL: usize = 1 << 18;
+OPTION: usize = 1 << 19;
+COMMAND: usize = 1 << 20;
+
+// CGImage bitmap info: 32-bit little-endian words, alpha first
+OPAQUE_PIXELS: u32 = 0x2000 | 6;            // the top byte skipped
+PREMULTIPLIED_PIXELS: u32 = 0x2000 | 2;
+STRAIGHT_PIXELS: u32 = 0x2000 | 4;
+
+// Core Graphics and friends, found once (objc.sym)
+Graphics := struct {
+    ok: bool = false,
+    space: usize = 0,                       // CGColorSpaceRef, device RGB
+    data_create: usize = 0,                 // CFDataCreate
+    provider: usize = 0,                    // CGDataProviderCreateWithCFData
+    image_create: usize = 0,                // CGImageCreate
+    image_release: usize = 0,
+    provider_release: usize = 0,
+    cf_release: usize = 0,
+    associate: usize = 0,                   // CGAssociateMouseAndMouseCursorPosition
+    warp: usize = 0,                        // CGWarpMouseCursorPosition
+    main_display: usize = 0,
+    all_modes: usize = 0,                   // CGDisplayCopyAllDisplayModes
+    copy_mode: usize = 0,                   // CGDisplayCopyDisplayMode
+    set_mode: usize = 0,                    // CGDisplaySetDisplayMode
+    mode_width: usize = 0,                  // CGDisplayModeGetPixelWidth
+    mode_height: usize = 0,
+    mode_refresh: usize = 0,
+    array_count: usize = 0,                 // CFArrayGetCount
+    array_at: usize = 0,                    // CFArrayGetValueAtIndex
+    retain: usize = 0,                      // CFRetain
+};
+
+static gfx: Graphics = .{ };
+
+load_graphics := proc() {
+    if gfx.ok { return }
+    gfx.ok = true;
+    sym := objc.sym;
+    create_space := sym("CGColorSpaceCreateDeviceRGB\x00"&);
+    if create_space != 0 {
+        f := (*proc.callconv(.C)() -> usize).from(create_space);
+        gfx.space = f*();
+    }
+    gfx.data_create = sym("CFDataCreate\x00"&);
+    gfx.provider = sym("CGDataProviderCreateWithCFData\x00"&);
+    gfx.image_create = sym("CGImageCreate\x00"&);
+    gfx.image_release = sym("CGImageRelease\x00"&);
+    gfx.provider_release = sym("CGDataProviderRelease\x00"&);
+    gfx.cf_release = sym("CFRelease\x00"&);
+    gfx.retain = sym("CFRetain\x00"&);
+    gfx.associate = sym("CGAssociateMouseAndMouseCursorPosition\x00"&);
+    gfx.warp = sym("CGWarpMouseCursorPosition\x00"&);
+    gfx.main_display = sym("CGMainDisplayID\x00"&);
+    gfx.all_modes = sym("CGDisplayCopyAllDisplayModes\x00"&);
+    gfx.copy_mode = sym("CGDisplayCopyDisplayMode\x00"&);
+    gfx.set_mode = sym("CGDisplaySetDisplayMode\x00"&);
+    gfx.mode_width = sym("CGDisplayModeGetPixelWidth\x00"&);
+    gfx.mode_height = sym("CGDisplayModeGetPixelHeight\x00"&);
+    gfx.mode_refresh = sym("CGDisplayModeGetRefreshRate\x00"&);
+    gfx.array_count = sym("CFArrayGetCount\x00"&);
+    gfx.array_at = sym("CFArrayGetValueAtIndex\x00"&);
+};
+
+cf_release := proc(o: usize) {
+    if o == 0 or gfx.cf_release == 0 { return }
+    f := (*proc.callconv(.C)(o: usize)).from(gfx.cf_release);
+    f*(o);
+};
+
+// A CGImage of `pixels` (0xAARRGGBB, rows from the top), copied: release
+// it with image_release. 0 when Core Graphics isn't there.
+make_image := proc(pixels: *[]u32, width: u32, height: u32, info: u32) -> usize {
+    load_graphics();
+    if gfx.space == 0 or gfx.data_create == 0 or gfx.provider == 0 or gfx.image_create == 0 { return 0 }
+    bytes := usize.from(width) * usize.from(height) * 4;
+    create := (*proc.callconv(.C)(a: usize, bytes: [*]u8, len: isize) -> usize).from(gfx.data_create);
+    data := create*(0, ([*]u8).from(pixels.ptr), isize.from(bytes));
+    if data == 0 { return 0 }
+    provide := (*proc.callconv(.C)(data: usize) -> usize).from(gfx.provider);
+    provider := provide*(data);
+    cf_release(data);
+    if provider == 0 { return 0 }
+    image_of := (*proc.callconv(.C)(w: usize, h: usize, bits: usize, pixel_bits: usize, row: usize, space: usize, info: u32, provider: usize, decode: usize, interpolate: u8, intent: i32) -> usize).from(gfx.image_create);
+    image := image_of*(usize.from(width), usize.from(height), 8, 32, usize.from(width) * 4, gfx.space, info, provider, 0, 0, 0);
+    release_provider := (*proc.callconv(.C)(p: usize)).from(gfx.provider_release);
+    release_provider*(provider);
+    return image;
+};
+
+image_release := proc(image: usize) {
+    if image == 0 { return }
+    f := (*proc.callconv(.C)(i: usize)).from(gfx.image_release);
+    f*(image);
+};
+
+// An NSImage of a picture, autoreleased: `size` in points.
+ns_image := proc(pixels: *[]u32, width: u32, height: u32, size: Size) -> Obj {
+    if width == 0 or height == 0 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return null }
+    image := make_image(pixels, width, height, STRAIGHT_PIXELS);
+    if image == 0 { return null }
+    made := objc.send_o_size(send(class("NSImage\x00"&), "alloc\x00"&), "initWithCGImage:size:\x00"&, Obj.from(image), size);
+    image_release(image);
+    return objc.autorelease(made);
+};
+
+// Seconds since some moment before the program started.
+seconds := proc() -> f64 {
+    t := Timespec{ .seconds = 0, .nanoseconds = 0 };
+    _ = clock_gettime(6, t mut&);              // CLOCK_MONOTONIC on macOS
+    return f64.from(t.seconds) + f64.from(t.nanoseconds) * 1.0e-9;
+};
+
+Timespec := struct.ordered { seconds: i64, nanoseconds: i64 };
+extern clock_gettime: proc(clock: i32, time: *mut Timespec) -> i32;
+
+// ---- what a window shares with the methods AppKit calls
+
+Shared := struct {
+    slot: usize = 0,                        // its place in `windows` (wake's events say it)
+    window: Obj = null,
+    view: Obj = null,
+    layer: Obj = null,                      // the view's layer (present's)
+    metal: Obj = null,                      // a CAMetalLayer once `handle` was asked for
+    queue: [QUEUE]Event = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    area: [2]u32 = [0, 0],                  // the drawable area, in pixels
+    points: Size = .{ },                    // the same in points
+    scale: f32 = 1.0,
+    position: [2]i32 = [0, 0],
+    focused: bool = false,
+    zoomed: bool = false,
+    occluded: bool = false,
+    transparent: bool = false,
+    scaled: bool = false,
+    inside: bool = false,
+    pads: pads.Pads = .{ },
+    cursor: types.Cursor = .arrow,
+    picture: Obj = null,                    // set_cursor_picture's NSCursor (retained)
+    hidden: bool = false,                   // the cursor hidden ([NSCursor hide] once)
+    captured: bool = false,
+    last: [2]f32 = [0.0, 0.0],              // the pointer, in pixels
+    flags: usize = 0,                       // the modifier keys as last seen
+    drag_areas: types.DragAreas = .{ },
+    file_list: types.FileList = .{ },
+    composing: [4]u8 = [0, 0, 0, 0],
+    clip_count: isize = -1,                 // the pasteboard's changeCount as last seen
+    look_asked: bool = false,
+    look: types.Appearance = .{ },
+    look_at: f64 = 0.0,
+    old_mode: usize = 0,                    // the screen's mode before fullscreen_mode changed it
+    awake: u32 = 0,                         // keep_awake's power assertion
+    tray: Obj = null,                       // the NSStatusItem
+    badge: bool = false,
+    parent: ?*mut Shared = null,            // a dialog's, popup's or tooltip's opener
+    blocker: ?*mut Shared = null,           // a modal dialog over this window
+    modal: bool = false,
+    popup: bool = false,
+    tooltip: bool = false,
+};
+
+Shared.push := proc(this: *mut Self, e: Event) {
+    if this*.count == QUEUE { return }       // (the program stopped reading: drop)
+    this*.queue[(this*.head + this*.count) % QUEUE] = e;
+    this*.count += 1;
+};
+
+Shared.pop := proc(this: *mut Self) -> ?Event {
+    if this*.count == 0 { return null }
+    e := this*.queue[this*.head];
+    this*.head = (this*.head + 1) % QUEUE;
+    this*.count -= 1;
+    return e;
+};
+
+static windows: [MAX_WINDOWS]?*mut Shared = [null].repeat(MAX_WINDOWS);
+
+shared_of := proc(window: Obj) -> ?*mut Shared {
+    if window == null { return null }
+    for w: in windows& {
+        if w*? => s: {
+            if s*.window == window { return s }
+        }
+    }
+    return null;
+};
+
+// The window a view, a notification or an event belongs to.
+shared_of_view := proc(view: Obj) -> ?*mut Shared {
+    return shared_of(send(view, "window\x00"&));
+};
+
+shared_of_note := proc(note: Obj) -> ?*mut Shared {
+    return shared_of(send(note, "object\x00"&));
+};
+
+every_window := proc(e: Event) {
+    for w: in windows& {
+        if w*? => s: { s.push(e) }
+    }
+};
+
+// ---- the application, once
+
+App := struct {
+    ok: bool = false,
+    tried: bool = false,
+    app: Obj = null,
+    delegate: Obj = null,                   // NoxMediaDelegate: the app's, every window's, the tray's
+    mode: Obj = null,                       // NSDefaultRunLoopMode
+    pasteboard_text: Obj = null,            // "public.utf8-plain-text"
+};
+
+static app: App = .{ };
+
+start := proc() -> bool {
+    if app.tried { return app.ok }
+    app.tried = true;
+    if !objc.load() { return false }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    ns_app := send(class("NSApplication\x00"&), "sharedApplication\x00"&);
+    if ns_app == null { return false }
+    app.app = ns_app;
+    _ = send_u(ns_app, "setActivationPolicy:\x00"&, 0);       // a regular app: a dock icon, a menu bar
+    make_classes();
+    app.delegate = send(class("NoxMediaDelegate\x00"&), "new\x00"&);
+    _ = send_o(ns_app, "setDelegate:\x00"&, app.delegate);
+    mode := objc.sym("NSDefaultRunLoopMode\x00"&);
+    app.mode = (*Obj).from(mode)* if mode != 0 else objc.retain(string("kCFRunLoopDefaultMode"&));
+    app.pasteboard_text = objc.retain(string("public.utf8-plain-text"&));
+    make_menu(ns_app);
+    _ = send(ns_app, "finishLaunching\x00"&);
+    app.ok = true;
+    return true;
+};
+
+// The menu bar's application menu: Hide (Command-H) and Quit (Command-Q,
+// which the program hears as `.quit`).
+make_menu := proc(ns_app: Obj) {
+    bar := objc.autorelease(send(class("NSMenu\x00"&), "new\x00"&));
+    item := objc.autorelease(send(class("NSMenuItem\x00"&), "new\x00"&));
+    _ = send_o(bar, "addItem:\x00"&, item);
+    menu := objc.autorelease(send(class("NSMenu\x00"&), "new\x00"&));
+    entries: [3][3]*str = [
+        ["Hide"&, "hide:\x00"&, "h"&],
+        ["Hide Others"&, "hideOtherApplications:\x00"&, "h"&],
+        ["Quit"&, "terminate:\x00"&, "q"&],
+    ];
+    for e: in entries&, i: in 0.. {
+        if i == 2 { _ = send_o(menu, "addItem:\x00"&, send(class("NSMenuItem\x00"&), "separatorItem\x00"&)) }
+        made := send(class("NSMenuItem\x00"&), "alloc\x00"&);
+        made = objc.send_ooo(made, "initWithTitle:action:keyEquivalent:\x00"&, string(e*[0]), sel(e*[1]), string(e*[2]));
+        if i == 1 { _ = send_u(made, "setKeyEquivalentModifierMask:\x00"&, COMMAND | OPTION) }
+        _ = send_o(menu, "addItem:\x00"&, objc.autorelease(made));
+    }
+    _ = send_o(item, "setSubmenu:\x00"&, menu);
+    _ = send_o(ns_app, "setMainMenu:\x00"&, bar);
+};
+
+// media's classes: NoxMediaWindow (an NSWindow that takes the keyboard
+// even without a title bar), NoxMediaView (the content: takes keys
+// without beeping, files dropped on it, the pointer coming and going) and
+// NoxMediaDelegate (the windows', the application's and the tray's).
+make_classes := proc() {
+    if class("NoxMediaView\x00"&) != null { return }
+    add := objc.add_method;
+    win := objc.make_class("NSWindow\x00"&, "NoxMediaWindow\x00"&);
+    add(win, "canBecomeKeyWindow\x00"&, yes&, "c@:\x00"&);
+    add(win, "canBecomeMainWindow\x00"&, yes&, "c@:\x00"&);
+    objc.register_class(win);
+
+    view := objc.make_class("NSView\x00"&, "NoxMediaView\x00"&);
+    add(view, "acceptsFirstResponder\x00"&, yes&, "c@:\x00"&);
+    add(view, "acceptsFirstMouse:\x00"&, yes&, "c@:@\x00"&);
+    add(view, "keyDown:\x00"&, nothing&, "v@:@\x00"&);
+    add(view, "keyUp:\x00"&, nothing&, "v@:@\x00"&);
+    add(view, "flagsChanged:\x00"&, nothing&, "v@:@\x00"&);
+    add(view, "mouseEntered:\x00"&, mouse_entered&, "v@:@\x00"&);
+    add(view, "mouseExited:\x00"&, mouse_exited&, "v@:@\x00"&);
+    add(view, "cursorUpdate:\x00"&, cursor_update&, "v@:@\x00"&);
+    add(view, "draggingEntered:\x00"&, drag_entered&, "Q@:@\x00"&);
+    add(view, "draggingUpdated:\x00"&, drag_entered&, "Q@:@\x00"&);
+    add(view, "draggingExited:\x00"&, drag_exited&, "v@:@\x00"&);
+    add(view, "performDragOperation:\x00"&, drag_dropped&, "c@:@\x00"&);
+    objc.register_class(view);
+
+    d := objc.make_class("NSObject\x00"&, "NoxMediaDelegate\x00"&);
+    add(d, "windowShouldClose:\x00"&, should_close&, "c@:@\x00"&);
+    add(d, "windowDidResize:\x00"&, did_resize&, "v@:@\x00"&);
+    add(d, "windowDidMove:\x00"&, did_move&, "v@:@\x00"&);
+    add(d, "windowDidBecomeKey:\x00"&, became_key&, "v@:@\x00"&);
+    add(d, "windowDidResignKey:\x00"&, resigned_key&, "v@:@\x00"&);
+    add(d, "windowDidMiniaturize:\x00"&, minimized&, "v@:@\x00"&);
+    add(d, "windowDidDeminiaturize:\x00"&, deminimized&, "v@:@\x00"&);
+    add(d, "windowDidChangeBackingProperties:\x00"&, scale_changed&, "v@:@\x00"&);
+    add(d, "windowDidChangeScreen:\x00"&, screen_changed&, "v@:@\x00"&);
+    add(d, "windowDidChangeOcclusionState:\x00"&, occlusion_changed&, "v@:@\x00"&);
+    add(d, "applicationShouldTerminate:\x00"&, should_terminate&, "Q@:@\x00"&);
+    add(d, "applicationDidChangeScreenParameters:\x00"&, screens_changed&, "v@:@\x00"&);
+    add(d, "trayClicked:\x00"&, tray_clicked&, "v@:@\x00"&);
+    add(d, "trayItem:\x00"&, tray_item&, "v@:@\x00"&);
+    objc.add_method2(d, "userNotificationCenter:didActivateNotification:\x00"&, note_clicked&, "v@:@@\x00"&);
+    objc.add_method2(d, "userNotificationCenter:shouldPresentNotification:\x00"&, yes2&, "c@:@@\x00"&);
+    objc.register_class(d);
+};
+
+// ---- the methods media adds (AppKit calls them while events are handled)
+
+yes := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd; _ = arg;
+    return 1;
+};
+
+yes2 := proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize {
+    _ = this; _ = cmd; _ = a; _ = b;
+    return 1;
+};
+
+// (keys come from the queue: the view only keeps AppKit from beeping)
+nothing := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd; _ = arg;
+    return 0;
+};
+
+mouse_entered := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd; _ = arg;
+    if shared_of_view(this)? => s: {
+        s*.inside = true;
+        s.push(.{ .pointer_inside = true });
+        show_cursor(s);
+    }
+    return 0;
+};
+
+mouse_exited := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd; _ = arg;
+    if shared_of_view(this)? => s: {
+        s*.inside = false;
+        s.push(.{ .pointer_inside = false });
+        if s*.hidden and !s*.captured {
+            _ = send(class("NSCursor\x00"&), "unhide\x00"&);
+            s*.hidden = false;
+        }
+    }
+    return 0;
+};
+
+cursor_update := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd; _ = arg;
+    if shared_of_view(this)? => s: { show_cursor(s) }
+    return 0;
+};
+
+// Where a drag is, in pixels of the drawable area.
+drag_point := proc(s: *mut Shared, info: Obj) -> [2]f32 {
+    p := objc.get_point(info, "draggingLocation\x00"&);
+    return to_pixels(s, p);
+};
+
+drag_entered := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd;
+    if shared_of_view(this)? => s: { s.push(.{ .drag_over = drag_point(s, arg) }) }
+    return 1;                                   // NSDragOperationCopy
+};
+
+drag_exited := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd; _ = arg;
+    if shared_of_view(this)? => s: { s.push(.drag_left) }
+    return 0;
+};
+
+drag_dropped := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd;
+    s := shared_of_view(this)? orelse return 0;
+    a := std.heap.allocator;
+    s*.file_list mut&.clear();
+    board := send(arg, "draggingPasteboard\x00"&);
+    classes := send_o(class("NSArray\x00"&), "arrayWithObject:\x00"&, class("NSURL\x00"&));
+    urls := send_oo(board, "readObjectsForClasses:options:\x00"&, classes, null);
+    for i: in 0..objc.array_count(urls) {
+        url := objc.array_at(urls, i);
+        if get_bool(url, "isFileURL\x00"&) {
+            if objc.string_of(send(url, "path\x00"&))? => path: { _ = s*.file_list mut&.add_path(a, path) }
+        }
+    }
+    if objc.array_count(urls) == 0 {
+        if objc.string_of(send_o(board, "stringForType:\x00"&, app.pasteboard_text))? => text: { _ = s*.file_list mut&.add_text(a, text) }
+    }
+    s.push(.{ .drop = drag_point(s, arg) });
+    return 1;
+};
+
+should_close := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of(arg)? => s: { s.push(.quit) }
+    return 0;                                   // the program closes it
+};
+
+did_resize := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: {
+        old := s*.area;
+        measure(s);
+        if s*.area[0] != old[0] or s*.area[1] != old[1] { s.push(.{ .resized = s*.area }) }
+        zoomed := get_bool(s*.window, "isZoomed\x00"&);
+        if zoomed != s*.zoomed {
+            s*.zoomed = zoomed;
+            s.push(.maximized if zoomed else .restored);
+        }
+        place(s);
+    }
+    return 0;
+};
+
+did_move := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: { place(s) }
+    return 0;
+};
+
+became_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: {
+        s*.focused = true;
+        s.push(.{ .focus = true });
+        if s*.captured { capture_pointer(true) }
+    }
+    return 0;
+};
+
+resigned_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: {
+        s*.focused = false;
+        s.push(.{ .focus = false });
+        if s*.popup { s.push(.dismissed) }      // the program (or another window) took the keyboard
+        if s*.captured { capture_pointer(false) }
+        // keys held go up: the window won't hear them let go
+        release_mods(s);
+    }
+    return 0;
+};
+
+minimized := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: { s.push(.minimized) }
+    return 0;
+};
+
+deminimized := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: { s.push(.restored) }
+    return 0;
+};
+
+scale_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: {
+        old := s*.scale;
+        old_area := s*.area;
+        measure(s);
+        if s*.scale != old {
+            _ = send_d(s*.layer, "setContentsScale:\x00"&, f64.from(s*.scale));
+            if s*.metal != null { _ = send_d(s*.metal, "setContentsScale:\x00"&, f64.from(s*.scale)) }
+            s.push(.{ .scale = s*.scale });
+        }
+        if s*.area[0] != old_area[0] or s*.area[1] != old_area[1] { s.push(.{ .resized = s*.area }) }
+    }
+    return 0;
+};
+
+screen_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: { s.push(.screen_changed) }
+    return 0;
+};
+
+occlusion_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if shared_of_note(arg)? => s: {
+        hidden := get_u(s*.window, "occlusionState\x00"&) & 2 == 0;      // NSWindowOcclusionStateVisible
+        if hidden != s*.occluded {
+            s*.occluded = hidden;
+            s.push(.{ .occluded = hidden });
+        }
+    }
+    return 0;
+};
+
+should_terminate := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd; _ = arg;
+    every_window(.quit);
+    return 0;                                   // NSTerminateCancel: the program ends itself
+};
+
+screens_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd; _ = arg;
+    every_window(.screens_changed);
+    return 0;
+};
+
+static tray_owner: ?*mut Shared = null;
+
+tray_clicked := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd; _ = arg;
+    if tray_owner? => s: { s.push(.tray_clicked) }
+    return 0;
+};
+
+tray_item := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd;
+    if tray_owner? => s: { s.push(.{ .tray_menu = u32.truncate(get_u(arg, "tag\x00"&)) }) }
+    return 0;
+};
+
+note_clicked := proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize {
+    _ = this; _ = cmd; _ = a;
+    id := objc.string_of(send(b, "identifier\x00"&))? orelse return 0;
+    n: u32 = 0;
+    for ch: in id {
+        if ch* < '0' or ch* > '9' { return 0 }
+        n = n * 10 + u32.from(ch* - '0');
+    }
+    if tray_owner? => s: { s.push(.{ .notification = .{ .id = n, .action = .clicked } }) }
+    else { every_window(.{ .notification = .{ .id = n, .action = .clicked } }) }
+    return 0;
+};
+
+// ---- sizes and places
+
+// The drawable area's size and scale, from the view.
+measure := proc(s: *mut Shared) {
+    k := get_d(s*.window, "backingScaleFactor\x00"&);
+    if k <= 0.0 { k = 1.0 }
+    bounds := objc.get_rect(s*.view, "bounds\x00"&);
+    s*.points = bounds.size;
+    s*.scale = f32.from(k);
+    s*.area = [u32.from(std.math.max(bounds.size.width * k + 0.5, 0.0)), u32.from(std.math.max(bounds.size.height * k + 0.5, 0.0))];
+};
+
+// The main screen: its height in points (to turn AppKit's bottom-up
+// places top-down) and its scale.
+main_screen := proc() -> (f64, f64) {
+    screens := send(class("NSScreen\x00"&), "screens\x00"&);
+    if objc.array_count(screens) == 0 { return (0.0, 1.0) }
+    first := objc.array_at(screens, 0);
+    k := get_d(first, "backingScaleFactor\x00"&);
+    return (objc.get_rect(first, "frame\x00"&).size.height, k if k > 0.0 else 1.0);
+};
+
+// The drawable area's top left on the desktop, and `.moved` if it moved.
+place := proc(s: *mut Shared) {
+    frame := objc.get_rect(s*.window, "frame\x00"&);
+    content := content_rect(s*.window, frame);
+    (height:, k:) = main_screen();
+    at := [i32.from((content.origin.x * k)), i32.from((height - content.origin.y - content.size.height) * k)];
+    if at[0] != s*.position[0] or at[1] != s*.position[1] {
+        s*.position = at;
+        s.push(.{ .moved = at });
+    }
+};
+
+content_rect := proc(window: Obj, frame: Rect) -> Rect {
+    view := send(window, "contentView\x00"&);
+    inner := objc.get_rect(view, "frame\x00"&);
+    // the content view's frame is in the window's own coordinates (from its bottom left)
+    return .{ .origin = .{ .x = frame.origin.x + inner.origin.x, .y = frame.origin.y + inner.origin.y }, .size = inner.size };
+};
+
+// A point in the window (AppKit's: points, from the bottom left) in
+// pixels of the drawable area (from the top left).
+to_pixels := proc(s: *Shared, p: Point) -> [2]f32 {
+    k := f64.from(s*.scale);
+    return [f32.from(p.x * k), f32.from((s*.points.height - p.y) * k)];
+};
+
+// ---- the cursor
+
+show_cursor := proc(s: *mut Shared) {
+    if s*.captured { return }
+    if s*.cursor == .hidden {
+        if !s*.hidden and s*.inside {
+            _ = send(class("NSCursor\x00"&), "hide\x00"&);
+            s*.hidden = true;
+        }
+        return;
+    }
+    if s*.hidden {
+        _ = send(class("NSCursor\x00"&), "unhide\x00"&);
+        s*.hidden = false;
+    }
+    if s*.picture != null {
+        _ = send(s*.picture, "set\x00"&);
+        return;
+    }
+    _ = send(cursor_object(s*.cursor), "set\x00"&);
+};
+
+cursor_object := proc(shape: types.Cursor) -> Obj {
+    cursors := class("NSCursor\x00"&);
+    name := "arrowCursor\x00"&;
+    switch shape {
+        .text do { name = "IBeamCursor\x00"& }
+        .hand do { name = "pointingHandCursor\x00"& }
+        .crosshair do { name = "crosshairCursor\x00"& }
+        .move do { name = "openHandCursor\x00"& }
+        .resize_ew do { name = "resizeLeftRightCursor\x00"& }
+        .resize_ns do { name = "resizeUpDownCursor\x00"& }
+        .forbidden do { name = "operationNotAllowedCursor\x00"& }
+        else { }
+    }
+    // the diagonal ones are private: an undocumented class method, when there
+    switch shape {
+        .resize_nwse do {
+            if objc.responds(cursors, "_windowResizeNorthWestSouthEastCursor\x00"&) { return send(cursors, "_windowResizeNorthWestSouthEastCursor\x00"&) }
+        }
+        .resize_nesw do {
+            if objc.responds(cursors, "_windowResizeNorthEastSouthWestCursor\x00"&) { return send(cursors, "_windowResizeNorthEastSouthWestCursor\x00"&) }
+        }
+        .wait, .progress do {
+            if objc.responds(cursors, "busyButClickableCursor\x00"&) { return send(cursors, "busyButClickableCursor\x00"&) }
+        }
+        else { }
+    }
+    return send(cursors, name);
+};
+
+// The pointer stays where it is and only says how it moves.
+capture_pointer := proc(on: bool) {
+    load_graphics();
+    if gfx.associate != 0 {
+        f := (*proc.callconv(.C)(on: u8) -> i32).from(gfx.associate);
+        _ = f*(0 if on else 1);
+    }
+};
+
+// ---- the window
+
+Window := struct {
+    s: *mut Shared,
+    captured: bool = false,         // the pointer is held (`capture`)
+};
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    return make(options, null);
+};
+
+// Another window beside this one: its own events and picture. A dialog,
+// popup menu or tooltip is a child window of this one (it moves with it);
+// a modal dialog keeps this one's input while open.
+Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
+    return make(options, this*.s);
+};
+
+make := proc(options: WindowOptions, parent: ?*mut Shared) -> Result(MediaError, Window) {
+    if !start() { return .{ .window = "no AppKit (is this macOS?)"& } }
+    slot := MAX_WINDOWS;
+    for w: in windows&, i: in 0.. {
+        if w* == null and slot == MAX_WINDOWS { slot = i }
+    }
+    if slot == MAX_WINDOWS { return .{ .window = "too many windows"& } }
+    a := std.heap.allocator;
+    s := a.create(Shared).ok orelse return .out_of_memory;
+    s* = .{ };
+    s*.transparent = options.transparent;
+    s*.scaled = options.scaled;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+
+    (_:, k:) = main_screen();
+    w := f64.from(options.size[0]);
+    h := f64.from(options.size[1]);
+    if !options.scaled {
+        w = w / k;
+        h = h / k;
+    }
+    kind := options.kind if parent != null else types.WindowKind{ .normal };
+    floating := kind == .popup_menu or kind == .tooltip;
+    style := 0 if options.borderless or floating else TITLED | CLOSABLE | MINIATURIZABLE | (RESIZABLE if options.resizable else 0);
+    rect := Rect{ .size = .{ .width = w, .height = h } };
+    window := send(class("NoxMediaWindow\x00"&), "alloc\x00"&);
+    window = objc.send_rect_uuu(window, "initWithContentRect:styleMask:backing:defer:\x00"&, rect, style, 2, 0);
+    if window == null {
+        a.destroy(s);
+        return .{ .window = "AppKit made no window"& };
+    }
+    s*.window = window;
+    _ = send_u(window, "setReleasedWhenClosed:\x00"&, 0);
+    _ = send_o(window, "setDelegate:\x00"&, app.delegate);
+    _ = send_u(window, "setAcceptsMouseMovedEvents:\x00"&, 1);
+    _ = send_u(window, "setCollectionBehavior:\x00"&, 1 << 7);   // FullScreenPrimary
+    _ = send_o(window, "setTitle:\x00"&, string(options.title));
+
+    view := send(class("NoxMediaView\x00"&), "alloc\x00"&);
+    view = objc.send_rect(view, "initWithFrame:\x00"&, rect);
+    s*.view = view;
+    _ = send_u(view, "setWantsLayer:\x00"&, 1);
+    _ = send_o(window, "setContentView:\x00"&, view);
+    _ = send_o(window, "makeFirstResponder:\x00"&, view);
+    s*.layer = send(view, "layer\x00"&);
+    if options.transparent {
+        _ = send_u(window, "setOpaque:\x00"&, 0);
+        _ = send_o(window, "setBackgroundColor:\x00"&, send(class("NSColor\x00"&), "clearColor\x00"&));
+        _ = send_u(s*.layer, "setOpaque:\x00"&, 0);
+    }
+    // the pointer coming, going and moving over the view
+    area := send(class("NSTrackingArea\x00"&), "alloc\x00"&);
+    area = objc.send_rect_uoo(area, "initWithRect:options:owner:userInfo:\x00"&, .{ }, 0x01 | 0x02 | 0x04 | 0x80 | 0x200, view, null);
+    _ = send_o(view, "addTrackingArea:\x00"&, area);
+    objc.release(area);
+    // files and text dropped
+    kinds := send_oo(class("NSArray\x00"&), "arrayWithObjects:count:\x00"&, null, null);
+    kinds = send_o(class("NSArray\x00"&), "arrayWithObject:\x00"&, string("public.file-url"&));
+    kinds = send_o(kinds, "arrayByAddingObject:\x00"&, app.pasteboard_text);
+    _ = send_o(view, "registerForDraggedTypes:\x00"&, kinds);
+
+    if options.min_size[0] > 0 or options.min_size[1] > 0 or options.max_size[0] > 0 or options.max_size[1] > 0 {
+        this := Window{ .s = s };
+        measure(s);
+        this mut&.set_size_limits(options.min_size, options.max_size);
+    }
+    if options.on_top { _ = send_u(window, "setLevel:\x00"&, 3) }
+    windows[slot] = s;
+    s*.slot = slot;
+    measure(s);
+    _ = send_d(s*.layer, "setContentsScale:\x00"&, f64.from(s*.scale));
+    _ = send_u(s*.layer, "setContentsGravity:\x00"&, 0);
+    _ = send_o(s*.layer, "setContentsGravity:\x00"&, string("resize"&));
+    this := Window{ .s = s };
+    if parent? => p: {
+        if kind != .normal {
+            s*.parent = p;
+            objc.send_op(p*.window, "addChildWindow:ordered:\x00"&, window, 1);     // NSWindowAbove
+        }
+        if floating {
+            _ = send_u(window, "setLevel:\x00"&, 101);         // NSPopUpMenuWindowLevel
+            _ = send_u(window, "setHasShadow:\x00"&, 1);
+            s*.popup = kind == .popup_menu;
+            s*.tooltip = kind == .tooltip;
+            if s*.tooltip { _ = send_u(window, "setIgnoresMouseEvents:\x00"&, 1) }
+        }
+        if kind == .dialog and options.modal {
+            s*.modal = true;
+            p*.blocker = s;
+        }
+    }
+    if options.position? => at: {
+        if s*.parent? => p: {
+            this mut&.move_to(p*.position[0] + at[0], p*.position[1] + at[1]);    // from the parent's drawable area
+        } else {
+            this mut&.move_to(at[0], at[1]);
+        }
+    } else if s*.parent? => p: {
+        // centred over the parent
+        k := f64.from(p*.scale);
+        mine := s*.area;
+        this mut&.move_to(p*.position[0] + i32.from(p*.area[0] / 2) - i32.from(f64.from(mine[0]) / 2.0), p*.position[1] + i32.from(p*.area[1] / 2) - i32.from(f64.from(mine[1]) / 2.0));
+        _ = k;
+    } else {
+        _ = send(window, "center\x00"&);
+    }
+    if s*.tooltip {
+        _ = send(window, "orderFrontRegardless\x00"&);     // never the keyboard's
+    } else {
+        _ = send_o(window, "makeKeyAndOrderFront:\x00"&, null);
+        _ = send_u(app.app, "activateIgnoringOtherApps:\x00"&, 1);
+    }
+    place(s);
+    s*.count = 0;                               // (no `.moved` for where it opened)
+    if options.fullscreen { this&.fullscreen(true) }
+    return this;
+};
+
+Window.close := proc(this: *mut Self) {
+    s := this*.s;
+    pool := objc.pool_push();
+    if s*.captured { capture_pointer(false) }
+    if s*.hidden { _ = send(class("NSCursor\x00"&), "unhide\x00"&) }
+    if s*.old_mode != 0 { this.restore_mode() }
+    if s*.awake != 0 { this.keep_awake(false) }
+    _ = this.set_tray(null);
+    if s*.parent? => p: {
+        objc.send_op(p*.window, "removeChildWindow:\x00"&, s*.window, 0);
+        if p*.blocker == s { p*.blocker = null }
+    }
+    for w: in windows& {
+        if w*? => o: {
+            if o*.parent == s { o*.parent = null }
+            if o*.blocker == s { o*.blocker = null }
+        }
+    }
+    _ = send_o(s*.window, "setDelegate:\x00"&, null);
+    _ = send(s*.window, "close\x00"&);
+    objc.release(s*.view);
+    objc.release(s*.window);
+    objc.release(s*.picture);
+    objc.pool_pop(pool);
+    for w: in windows mut& {
+        if w*? => o: {
+            if o == s { w* = null }
+        }
+    }
+    s*.file_list mut&.drop(std.heap.allocator);
+    std.heap.allocator.destroy(s);
+    this* = undefined;
+};
+
+Window.set_title := proc(this: *Self, title: *str) {
+    pool := objc.pool_push();
+    _ = send_o(this*.s*.window, "setTitle:\x00"&, string(title));
+    objc.pool_pop(pool);
+};
+
+// The drawable area's size in pixels (points times the scale).
+Window.size := proc(this: *Self) -> [2]u32 {
+    return this*.s*.area;
+};
+
+// How many pixels a point takes: 2 on a Retina screen, else 1. A
+// `.scale` event says when it changes (the window moved to another screen).
+Window.scale := proc(this: *Self) -> f32 {
+    return this*.s*.scale;
+};
+
+// The pointer is held: hidden, kept where it is, and `.motion` gives only
+// how it moves (dx, dy).
+Window.capture := proc(this: *mut Self, on: bool) {
+    s := this*.s;
+    if on == s*.captured { return }
+    s*.captured = on;
+    this*.captured = on;
+    capture_pointer(on and s*.focused);
+    if on and !s*.hidden {
+        _ = send(class("NSCursor\x00"&), "hide\x00"&);
+        s*.hidden = true;
+    } else if !on {
+        show_cursor(s);
+    }
+};
+
+Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
+    s := this*.s;
+    s*.cursor = shape;
+    objc.release(s*.picture);
+    s*.picture = null;
+    if s*.inside { show_cursor(s) }
+};
+
+// The pointer becomes this picture (0xAARRGGBB, rows from the top, at the
+// window's scale); `hot` is the pixel that points.
+Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32, hot: [2]u32) -> bool {
+    s := this*.s;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    k := f64.from(s*.scale);
+    image := ns_image(pixels, width, height, .{ .width = f64.from(width) / k, .height = f64.from(height) / k });
+    if image == null { return false }
+    hot_at := Point{ .x = f64.from(std.math.min(hot[0], width - 1)) / k, .y = f64.from(std.math.min(hot[1], height - 1)) / k };
+    made := objc.send_o_point(send(class("NSCursor\x00"&), "alloc\x00"&), "initWithImage:hotSpot:\x00"&, image, hot_at);
+    if made == null { return false }
+    objc.release(s*.picture);
+    s*.picture = made;
+    s*.cursor = .arrow;
+    if s*.inside { show_cursor(s) }
+    return true;
+};
+
+// Input methods aren't asked on macOS yet: typed characters come as
+// `.text` (dead keys too), nothing is composed.
+Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
+    _ = this; _ = input;
+};
+
+Window.composition := proc(this: *Self) -> types.Composition {
+    return .{ .text = (*str).from_unchecked(this*.s*.composing&[0..0]), .caret = 0 };
+};
+
+Window.position := proc(this: *Self) -> [2]i32 {
+    return this*.s*.position;
+};
+
+// Moves the drawable area's top left there on the desktop.
+Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
+    s := this*.s;
+    (height:, k:) = main_screen();
+    frame := objc.get_rect(s*.window, "frame\x00"&);
+    content := content_rect(s*.window, frame);
+    // the frame's top left, from the content's top left: the title bar's height above it
+    bar := frame.origin.y + frame.size.height - (content.origin.y + content.size.height);
+    top_left := Point{ .x = f64.from(x) / k, .y = height - f64.from(y) / k + bar };
+    _ = objc.send_point(s*.window, "setFrameTopLeftPoint:\x00"&, top_left);
+    place(s);
+};
+
+// The drawable area's size in pixels.
+Window.resize := proc(this: *mut Self, width: u32, height: u32) {
+    s := this*.s;
+    k := f64.from(s*.scale);
+    _ = objc.send_size(s*.window, "setContentSize:\x00"&, .{ .width = f64.from(width) / k, .height = f64.from(height) / k });
+};
+
+Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
+    s := this*.s;
+    k := f64.from(s*.scale) if !s*.scaled else 1.0;
+    lo := Size{ .width = f64.from(min[0]) / k, .height = f64.from(min[1]) / k };
+    hi := Size{ .width = f64.from(max[0]) / k if max[0] > 0 else 1.0e6, .height = f64.from(max[1]) / k if max[1] > 0 else 1.0e6 };
+    _ = objc.send_size(s*.window, "setContentMinSize:\x00"&, lo);
+    _ = objc.send_size(s*.window, "setContentMaxSize:\x00"&, hi);
+};
+
+Window.minimize := proc(this: *mut Self) {
+    _ = send_o(this*.s*.window, "miniaturize:\x00"&, null);
+};
+
+Window.maximize := proc(this: *mut Self) {
+    if !get_bool(this*.s*.window, "isZoomed\x00"&) { _ = send_o(this*.s*.window, "zoom:\x00"&, null) }
+};
+
+Window.restore := proc(this: *mut Self) {
+    w := this*.s*.window;
+    if get_bool(w, "isMiniaturized\x00"&) {
+        _ = send_o(w, "deminiaturize:\x00"&, null);
+    } else if get_bool(w, "isZoomed\x00"&) {
+        _ = send_o(w, "zoom:\x00"&, null);
+    }
+};
+
+Window.set_borderless := proc(this: *mut Self, on: bool) {
+    w := this*.s*.window;
+    old := get_u(w, "styleMask\x00"&);
+    style := old & (RESIZABLE | FULL_SCREEN);
+    if !on { style = style | TITLED | CLOSABLE | MINIATURIZABLE }
+    _ = send_u(w, "setStyleMask:\x00"&, style);
+    _ = send_o(w, "makeFirstResponder:\x00"&, this*.s*.view);
+};
+
+Window.set_on_top := proc(this: *mut Self, on: bool) {
+    _ = send_u(this*.s*.window, "setLevel:\x00"&, 3 if on else 0);      // NSFloatingWindowLevel
+};
+
+// Bounces the dock icon until the app is looked at.
+Window.flash := proc(this: *mut Self) {
+    if !this*.s*.focused { _ = get_u_u(app.app, "requestUserAttention:\x00"&, 10) }   // NSInformationalRequest
+};
+
+get_u_u := objc.get_u_u;
+
+// What `key` types on the person's layout (Carbon's UCKeyTranslate).
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+    _ = this;
+    code := mackeys.code_of(key)? orelse return null;
+    return typed_by(code, shift);
+};
+
+typed_by := proc(code: u16, shift: bool) -> ?u32 {
+    copy := objc.sym("TISCopyCurrentKeyboardLayoutInputSource\x00"&);
+    property := objc.sym("TISGetInputSourceProperty\x00"&);
+    key_name := objc.sym("kTISPropertyUnicodeKeyLayoutData\x00"&);
+    translate := objc.sym("UCKeyTranslate\x00"&);
+    kind := objc.sym("LMGetKbdType\x00"&);
+    if copy == 0 or property == 0 or key_name == 0 or translate == 0 or kind == 0 { return null }
+    source := (*proc.callconv(.C)() -> usize).from(copy)*();
+    if source == 0 { return null }
+    defer cf_release(source);
+    data := (*proc.callconv(.C)(src: usize, key: Obj) -> Obj).from(property)*(source, (*Obj).from(key_name)*);
+    layout := objc.bytes_of(data);
+    if layout.len == 0 { return null }
+    dead: u32 = 0;
+    chars: [4]u16 = [0, 0, 0, 0];
+    n: usize = 0;
+    keyboard := (*proc.callconv(.C)() -> u8).from(kind)*();
+    f := (*proc.callconv(.C)(layout: [*]u8, code: u16, action: u16, mods: u32, keyboard: u32, options: u32, dead: *mut u32, max: usize, len: *mut usize, out: [*mut]u16) -> i32).from(translate);
+    status := f*(layout.ptr, code, 3, 2 if shift else 0, u32.from(keyboard), 1, dead mut&, 4, n mut&, chars mut&[0..].ptr);
+    if status != 0 or n == 0 { return null }
+    first := u32.from(chars[0]);
+    if first >= 0xd800 and first < 0xdc00 and n > 1 {
+        return 0x10000 + ((first - 0xd800) << 10) + (u32.from(chars[1]) - 0xdc00);
+    }
+    if first < 0x20 or first == 0x7f { return null }
+    return first;
+};
+
+Window.key_name := proc(this: *Self, key: Key, out: *mut [32]u8) -> *str {
+    return types.key_name(key, this.key_char(key, false), out);
+};
+
+// An alert (NSAlert): the button chosen. It waits for the person.
+message_box := proc(box: types.MessageBox) -> ?usize {
+    if !start() { return null }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    alert := objc.autorelease(send(class("NSAlert\x00"&), "new\x00"&));
+    _ = send_o(alert, "setMessageText:\x00"&, string(box.title));
+    _ = send_o(alert, "setInformativeText:\x00"&, string(box.text));
+    style: usize = 1;
+    switch box.kind {
+        .warning do { style = 0 }
+        .error do { style = 2 }
+        else { }
+    }
+    _ = send_u(alert, "setAlertStyle:\x00"&, style);
+    for b: in box.buttons[0..std.math.min(box.buttons.len, 3)] {
+        _ = send_o(alert, "addButtonWithTitle:\x00"&, string(b*));
+    }
+    got := objc.get_i(alert, "runModal\x00"&);
+    if got < 1000 or got >= 1000 + isize.from(box.buttons.len) { return null }
+    return usize.from(got - 1000);
+};
+
+Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
+    _ = this;
+    return message_box(box);
+};
+
+// The menu bar's status item: the icon, its tooltip, and its menu (or a
+// click: `.tray_clicked`).
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    s := this*.s;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    bar := send(class("NSStatusBar\x00"&), "systemStatusBar\x00"&);
+    if tray == null {
+        if s*.tray != null {
+            _ = send_o(bar, "removeStatusItem:\x00"&, s*.tray);
+            objc.release(s*.tray);
+            s*.tray = null;
+        }
+        return true;
+    }
+    t := tray?;
+    if s*.tray == null {
+        s*.tray = objc.retain(send_d(bar, "statusItemWithLength:\x00"&, -1.0));
+        if s*.tray == null { return false }
+    }
+    tray_owner = s;
+    button := send(s*.tray, "button\x00"&);
+    image := ns_image(t.icon.pixels, t.icon.width, t.icon.height, .{ .width = 18.0, .height = 18.0 });
+    _ = send_o(button, "setImage:\x00"&, image);
+    _ = send_o(button, "setToolTip:\x00"&, string(t.tooltip));
+    if t.menu.len == 0 {
+        _ = send_o(s*.tray, "setMenu:\x00"&, null);
+        _ = send_o(button, "setTarget:\x00"&, app.delegate);
+        _ = send_o(button, "setAction:\x00"&, sel("trayClicked:\x00"&));
+    } else {
+        _ = send_o(s*.tray, "setMenu:\x00"&, menu_of(t.menu, 0));
+    }
+    return true;
+};
+
+// The items under `parent` as an NSMenu (autoreleased).
+menu_of := proc(items: *[]types.MenuItem, parent: u32) -> Obj {
+    menu := objc.autorelease(send(class("NSMenu\x00"&), "new\x00"&));
+    _ = send_u(menu, "setAutoenablesItems:\x00"&, 0);
+    for item: in items {
+        if item*.parent != parent { continue }
+        if item*.separator {
+            _ = send_o(menu, "addItem:\x00"&, send(class("NSMenuItem\x00"&), "separatorItem\x00"&));
+            continue;
+        }
+        made := send(class("NSMenuItem\x00"&), "alloc\x00"&);
+        made = objc.autorelease(objc.send_ooo(made, "initWithTitle:action:keyEquivalent:\x00"&, string(item*.label), sel("trayItem:\x00"&), string(""&)));
+        _ = send_o(made, "setTarget:\x00"&, app.delegate);
+        _ = send_u(made, "setTag:\x00"&, usize.from(item*.id));
+        _ = send_u(made, "setEnabled:\x00"&, 1 if item*.enabled else 0);
+        if item*.checked? => on: { _ = send_u(made, "setState:\x00"&, 1 if on else 0) }
+        has_children := false;
+        if item*.id != 0 {
+            for other: in items { if other*.parent == item*.id { has_children = true } }
+        }
+        if has_children { _ = send_o(made, "setSubmenu:\x00"&, menu_of(items, item*.id)) }
+        _ = send_o(menu, "addItem:\x00"&, made);
+    }
+    return menu;
+};
+
+static notes: u32 = 0;
+
+// A notification (NSUserNotificationCenter: shown only for programs in an
+// app bundle; null otherwise). No buttons.
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    center := send(class("NSUserNotificationCenter\x00"&), "defaultUserNotificationCenter\x00"&);
+    if center == null { return null }
+    _ = send_o(center, "setDelegate:\x00"&, app.delegate);
+    note := objc.autorelease(send(class("NSUserNotification\x00"&), "new\x00"&));
+    if note == null { return null }
+    notes += 1;
+    digits: [12]u8 = undefined;
+    _ = send_o(note, "setIdentifier:\x00"&, string(number(notes, digits mut&)));
+    _ = send_o(note, "setTitle:\x00"&, string(n.title));
+    _ = send_o(note, "setInformativeText:\x00"&, string(n.text));
+    if n.icon? => icon: {
+        _ = send_o(note, "setContentImage:\x00"&, ns_image(icon.pixels, icon.width, icon.height, .{ .width = f64.from(icon.width), .height = f64.from(icon.height) }));
+    }
+    _ = send_o(center, "deliverNotification:\x00"&, note);
+    return notes;
+};
+
+number := proc(n: u32, out: *mut [12]u8) -> *str {
+    i: usize = 12;
+    v := n;
+    while true {
+        i -= 1;
+        out[i]* = u8.truncate(v % 10) + '0';
+        v = v / 10;
+        if v == 0 { break }
+    }
+    return (*str).from_unchecked(out[i..12]);
+};
+
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    center := send(class("NSUserNotificationCenter\x00"&), "defaultUserNotificationCenter\x00"&);
+    shown := send(center, "deliveredNotifications\x00"&);
+    digits: [12]u8 = undefined;
+    want := number(id, digits mut&);
+    for i: in 0..objc.array_count(shown) {
+        note := objc.array_at(shown, i);
+        if objc.string_of(send(note, "identifier\x00"&))? => got: {
+            if got.eq(want) { _ = send_o(center, "removeDeliveredNotification:\x00"&, note) }
+        }
+    }
+};
+
+// The dock icon's badge: "40%" while working, "…" busy, "!" failed.
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    tile := send(app.app, "dockTile\x00"&);
+    digits: [12]u8 = undefined;
+    text: ?*str = null;
+    switch progress {
+        .none do { }
+        .busy do { text = "…"& }
+        .value => v: do { text = percent(v, digits mut&) }
+        .paused => v: do { text = percent(v, digits mut&) }
+        .failed do { text = "!"& }
+    }
+    if text? => t: {
+        _ = send_o(tile, "setBadgeLabel:\x00"&, string(t));
+    } else {
+        _ = send_o(tile, "setBadgeLabel:\x00"&, null);
+    }
+};
+
+percent := proc(v: f32, out: *mut [12]u8) -> *str {
+    n := u32.from(std.math.clamp(v, 0.0, 1.0) * 100.0 + 0.5);
+    digits := number(n, out);
+    start := 12 - digits.len;
+    if start == 0 { return digits }
+    out[11]* = '%';
+    // move the digits one left to make room for the sign
+    for i: in start..12 {
+        out[i - 1]* = out[i]*;
+    }
+    out[11]* = '%';
+    return (*str).from_unchecked(out[start - 1..12]);
+};
+
+// Parts of a borderless window that move it (edges 0; a double click
+// zooms). Edges that resize aren't done on macOS yet.
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
+    this*.s*.drag_areas mut&.set(areas);
+};
+
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
+    size := Size{ .width = f64.from(width), .height = f64.from(height) };
+    if width == 0 or height == 0 { size = .{ .width = 0.0, .height = 0.0 } }
+    _ = objc.send_size(this*.s*.window, "setContentAspectRatio:\x00"&, size);
+};
+
+Window.set_opacity := proc(this: *mut Self, opacity: f32) {
+    _ = send_d(this*.s*.window, "setAlphaValue:\x00"&, f64.from(std.math.clamp(opacity, 0.0, 1.0)));
+};
+
+// The dock icon: `pixels` 0xAARRGGBB, rows from the top.
+Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    image := ns_image(pixels, width, height, .{ .width = f64.from(width), .height = f64.from(height) });
+    if image != null { _ = send_o(app.app, "setApplicationIconImage:\x00"&, image) }
+};
+
+// Keeps the screen on while true (an IOKit power assertion).
+Window.keep_awake := proc(this: *mut Self, on: bool) {
+    s := this*.s;
+    if on and s*.awake == 0 {
+        create := objc.sym("IOPMAssertionCreateWithName\x00"&);
+        if create == 0 { return }
+        pool := objc.pool_push();
+        f := (*proc.callconv(.C)(kind: Obj, level: u32, name: Obj, id: *mut u32) -> i32).from(create);
+        id: u32 = 0;
+        if f*(string("PreventUserIdleDisplaySleep"&), 255, string("media: keep_awake"&), id mut&) == 0 { s*.awake = id }
+        objc.pool_pop(pool);
+    } else if !on and s*.awake != 0 {
+        release := objc.sym("IOPMAssertionRelease\x00"&);
+        if release != 0 { _ = (*proc.callconv(.C)(id: u32) -> i32).from(release)*(s*.awake) }
+        s*.awake = 0;
+    }
+};
+
+// The screens (NSScreen), in pixels: places in the desktop's pixels
+// (the main screen's), sizes in each screen's own.
+Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []types.Screen {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    list := send(class("NSScreen\x00"&), "screens\x00"&);
+    (height:, k:) = main_screen();
+    n: usize = 0;
+    for i: in 0..objc.array_count(list) {
+        if n == out.len { break }
+        screen := objc.array_at(list, i);
+        frame := objc.get_rect(screen, "frame\x00"&);
+        usable := objc.get_rect(screen, "visibleFrame\x00"&);
+        own := get_d(screen, "backingScaleFactor\x00"&);
+        if own <= 0.0 { own = 1.0 }
+        got := out[n];
+        got* = .{ .primary = i == 0, .scale = f32.from(own) };
+        got*.bounds = desktop_box(frame, height, k, own);
+        got*.usable = desktop_box(usable, height, k, own);
+        if objc.responds(screen, "maximumFramesPerSecond\x00"&) {
+            got*.refresh = f32.from(objc.get_i(screen, "maximumFramesPerSecond\x00"&));
+        }
+        if objc.responds(screen, "localizedName\x00"&) {
+            if objc.string_of(send(screen, "localizedName\x00"&))? => name: {
+                m := std.math.min(name.len, got*.name_bytes.len);
+                while m > 0 and m < name.len and name[m]* & 0xc0 == 0x80 { m -= 1 }
+                for j: in 0..m { got*.name_bytes[j] = name[j]* }
+                got*.name_len = m;
+            }
+        }
+        n += 1;
+    }
+    return out[0..n];
+};
+
+desktop_box := proc(r: Rect, height: f64, k: f64, own: f64) -> [4]i32 {
+    return [i32.from(r.origin.x * k), i32.from((height - r.origin.y - r.size.height) * k), i32.from(r.size.width * own), i32.from(r.size.height * own)];
+};
+
+// The main display's modes (Core Graphics'), in pixels.
+Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> *mut []types.DisplayMode {
+    _ = this;
+    load_graphics();
+    if gfx.main_display == 0 or gfx.all_modes == 0 or gfx.array_count == 0 or gfx.array_at == 0 or gfx.mode_width == 0 { return out[0..0] }
+    display := (*proc.callconv(.C)() -> u32).from(gfx.main_display)*();
+    modes := (*proc.callconv(.C)(display: u32, options: usize) -> usize).from(gfx.all_modes)*(display, 0);
+    if modes == 0 { return out[0..0] }
+    defer cf_release(modes);
+    count := (*proc.callconv(.C)(a: usize) -> isize).from(gfx.array_count)*(modes);
+    n: usize = 0;
+    for i: in 0..usize.from(std.math.max(count, 0)) {
+        mode := (*proc.callconv(.C)(a: usize, i: isize) -> usize).from(gfx.array_at)*(modes, isize.from(i));
+        m := mode_of(mode);
+        seen := false;
+        for o: in out[0..n] {
+            if o*.size[0] == m.size[0] and o*.size[1] == m.size[1] and o*.refresh == m.refresh { seen = true }
+        }
+        if seen { continue }
+        if n == out.len { break }
+        out[n]* = m;
+        n += 1;
+    }
+    return out[0..n];
+};
+
+mode_of := proc(mode: usize) -> types.DisplayMode {
+    w := (*proc.callconv(.C)(m: usize) -> usize).from(gfx.mode_width)*(mode);
+    h := (*proc.callconv(.C)(m: usize) -> usize).from(gfx.mode_height)*(mode);
+    rate := (*proc.callconv(.C)(m: usize) -> f64).from(gfx.mode_refresh)*(mode);
+    return .{ .size = [u32.truncate(w), u32.truncate(h)], .refresh = f32.from(rate) };
+};
+
+// Fullscreen at the screen's own mode (null), or at `mode`: the main
+// display changes to it until fullscreen ends.
+Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> bool {
+    if mode? => want: {
+        load_graphics();
+        if gfx.set_mode == 0 or gfx.copy_mode == 0 { return false }
+        display := (*proc.callconv(.C)() -> u32).from(gfx.main_display)*();
+        modes := (*proc.callconv(.C)(display: u32, options: usize) -> usize).from(gfx.all_modes)*(display, 0);
+        if modes == 0 { return false }
+        defer cf_release(modes);
+        count := (*proc.callconv(.C)(a: usize) -> isize).from(gfx.array_count)*(modes);
+        for i: in 0..usize.from(std.math.max(count, 0)) {
+            m := (*proc.callconv(.C)(a: usize, i: isize) -> usize).from(gfx.array_at)*(modes, isize.from(i));
+            got := mode_of(m);
+            if got.size[0] != want.size[0] or got.size[1] != want.size[1] { continue }
+            if want.refresh != 0.0 and std.math.abs(got.refresh - want.refresh) > 0.5 { continue }
+            if this*.s*.old_mode == 0 { this*.s*.old_mode = (*proc.callconv(.C)(d: u32) -> usize).from(gfx.copy_mode)*(display) }
+            set := (*proc.callconv(.C)(d: u32, m: usize, options: usize) -> i32).from(gfx.set_mode);
+            if set*(display, m, 0) != 0 { return false }
+            this.fullscreen(true);
+            return true;
+        }
+        return false;
+    }
+    this.restore_mode();
+    this.fullscreen(true);
+    return true;
+};
+
+Window.restore_mode := proc(this: *Self) {
+    s := this*.s;
+    if s*.old_mode == 0 { return }
+    display := (*proc.callconv(.C)() -> u32).from(gfx.main_display)*();
+    _ = (*proc.callconv(.C)(d: u32, m: usize, options: usize) -> i32).from(gfx.set_mode)*(display, s*.old_mode, 0);
+    f := (*proc.callconv(.C)(m: usize)).from(objc.sym("CGDisplayModeRelease\x00"&));
+    f*(s*.old_mode);
+    s*.old_mode = 0;
+};
+
+// Moves the pointer there (pixels of the drawable area).
+Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
+    s := this*.s;
+    load_graphics();
+    if gfx.warp == 0 { return false }
+    k := f64.from(s*.scale);
+    in_window := Point{ .x = f64.from(x) / k, .y = s*.points.height - f64.from(y) / k };
+    if !objc.responds(s*.window, "convertPointToScreen:\x00"&) { return false }
+    on_screen := objc.get_point_p(s*.window, "convertPointToScreen:\x00"&, in_window);
+    (height:, _:) = main_screen();
+    f := (*proc.callconv(.C)(p: Point) -> i32).from(gfx.warp);
+    ok := f*(.{ .x = on_screen.x, .y = height - on_screen.y }) == 0;
+    if !s*.captured { capture_pointer(false) }     // (warping stops the pointer a moment otherwise)
+    s*.last = [x, y];
+    return ok;
+};
+
+// macOS's own fullscreen: the window gets a space of its own.
+Window.fullscreen := proc(this: *Self, on: bool) {
+    s := this*.s;
+    now := get_u(s*.window, "styleMask\x00"&) & FULL_SCREEN != 0;
+    if now != on { _ = send_o(s*.window, "toggleFullScreen:\x00"&, null) }
+    if !on and s*.old_mode != 0 { this.restore_mode() }
+};
+
+// A CAMetalLayer in the window, for GPU programs (made on the first ask:
+// `present` draws no more then).
+Window.handle := proc(this: *Self) -> WindowHandle {
+    s := this*.s;
+    if s*.metal == null {
+        metal := send(class("CAMetalLayer\x00"&), "layer\x00"&);
+        if metal != null {
+            s*.metal = objc.retain(metal);
+            _ = send_o(s*.view, "setLayer:\x00"&, metal);
+            _ = send_u(s*.view, "setWantsLayer:\x00"&, 1);
+            _ = send_d(metal, "setContentsScale:\x00"&, f64.from(s*.scale));
+            if s*.transparent { _ = send_u(metal, "setOpaque:\x00"&, 0) }
+        }
+    }
+    layer := s*.metal if s*.metal != null else s*.layer;
+    return .{ .metal_layer = layer? orelse ([*mut]u8).from(s) };
+};
+
+// Shows `pixels` (0xAARRGGBB, rows from the top) in the window, stretched
+// to its drawable area.
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
+    s := this*.s;
+    if width == 0 or height == 0 or s*.metal != null { return }
+    image := make_image(pixels, width, height, PREMULTIPLIED_PIXELS if s*.transparent else OPAQUE_PIXELS);
+    if image == 0 { return }
+    transaction := class("CATransaction\x00"&);
+    _ = send(transaction, "begin\x00"&);
+    _ = send_u(transaction, "setDisableActions:\x00"&, 1);
+    _ = send_o(s*.layer, "setContents:\x00"&, Obj.from(image));
+    _ = send(transaction, "commit\x00"&);
+    image_release(image);
+};
+
+// ---- events
+
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, false);
+};
+
+// Waits for events: until one comes (looking at the gamepads 120 times a
+// second while there are any).
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, true);
+};
+
+Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
+    s := this*.s;
+    while true {
+        pump(0.0);
+        this.read_pads();
+        this.watch();
+        if !wait or s*.count > 0 or s*.pads.queued > 0 { break }
+        pump(0.008 if s*.pads.count > 0 else 0.5);
+        this.read_pads();
+        if s*.count > 0 or s*.pads.queued > 0 { break }
+    }
+    n: usize = 0;
+    while n < events.len {
+        e := s.pop()? orelse break;
+        events[n]* = e;
+        n += 1;
+        switch e {
+            .focus => on: do { s*.pads mut&.focus(on) }
+            else { }
+        }
+    }
+    n = s*.pads mut&.take(events, n);
+    return events[0..n];
+};
+
+// What only a look tells: the clipboard and the appearance.
+Window.watch := proc(this: *mut Self) {
+    s := this*.s;
+    board := send(class("NSPasteboard\x00"&), "generalPasteboard\x00"&);
+    count := objc.get_i(board, "changeCount\x00"&);
+    if s*.clip_count >= 0 and count != s*.clip_count { s.push(.clipboard_changed) }
+    s*.clip_count = count;
+    if s*.look_asked {
+        now := seconds();
+        if now - s*.look_at > 0.5 {
+            s*.look_at = now;
+            look := appearance_now();
+            if !look&.same(s*.look) {
+                s*.look = look;
+                s.push(.{ .appearance = look });
+            }
+        }
+    }
+};
+
+// Takes what the application's queue holds, waiting up to `seconds` for
+// the first: each event goes to its window, and on to AppKit.
+pump := proc(wait: f64) {
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    dates := class("NSDate\x00"&);
+    until := send(dates, "distantPast\x00"&) if wait <= 0.0 else send_d(dates, "dateWithTimeIntervalSinceNow:\x00"&, wait);
+    while true {
+        e := objc.send_uoou(app.app, "nextEventMatchingMask:untilDate:inMode:dequeue:\x00"&, ANY_EVENT, until, app.mode, 1);
+        if e == null { break }
+        until = send(dates, "distantPast\x00"&);
+        if take(e) { _ = send_o(app.app, "sendEvent:\x00"&, e) }
+    }
+    _ = send(app.app, "updateWindows\x00"&);
+};
+
+APPLICATION_DEFINED: usize = 15;            // NSEventTypeApplicationDefined
+WAKE_SUBTYPE: isize = 0x4e78;               // media's own: `wake` (data1: the window's slot)
+
+// Makes a waiting `wait` return with `.woken` (from any thread: an event
+// posted to the application's queue; a `poll` sees it too).
+Window.wake := proc(this: *Self) {
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    e := objc.other_event(APPLICATION_DEFINED, i16.truncate(WAKE_SUBTYPE), isize.from(this*.s*.slot), 0);
+    if e != null { _ = objc.send_ou(app.app, "postEvent:atStart:\x00"&, e, 0) }
+};
+
+// The program's own files can't join AppKit's wait here (wake from a
+// thread that waits on them instead): false.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    _ = this; _ = fd; _ = on;
+    return false;
+};
+
+// An event from the queue, for its window: false when AppKit shouldn't
+// have it too.
+take := proc(e: Obj) -> bool {
+    kind := get_u(e, "type\x00"&);
+    if kind == APPLICATION_DEFINED and (objc.get_i(e, "subtype\x00"&) & 0xffff) == WAKE_SUBTYPE {
+        at := usize.truncate(u64.bitcast(objc.get_i(e, "data1\x00"&)));
+        if at < MAX_WINDOWS {
+            if windows[at]? => w: { w.push(.woken) }
+        }
+        return false;
+    }
+    s := shared_of(send(e, "window\x00"&));
+    if s == null and (kind == 10 or kind == 11 or kind == 12) { s = shared_of(send(app.app, "keyWindow\x00"&)) }
+    w := s? orelse return true;
+    press_kind := kind == 1 or kind == 3 or kind == 25;
+    if press_kind {
+        // a press away from an open popup menu ends it
+        for o: in windows& {
+            if o*? => menu: {
+                if menu*.popup and menu != w { menu.push(.dismissed) }
+            }
+        }
+    }
+    if w*.blocker? => dialog: {
+        // a modal dialog is open over this window: its input stops here
+        if kind <= 7 or (kind >= 10 and kind <= 12) or kind == 22 or (kind >= 25 and kind <= 27) {
+            if press_kind { _ = send_o(dialog*.window, "makeKeyAndOrderFront:\x00"&, null) }
+            return kind >= 10 and kind <= 12;      // (keys go to the key window: the dialog)
+        }
+    }
+    switch kind {
+        10, 11 do { key_event(w, e, kind == 10) }
+        12 do { modifier_event(w, e) }
+        1, 3, 25 do { return press(w, e, true) }
+        2, 4, 26 do { _ = press(w, e, false) }
+        5, 6, 7, 27 do { motion(w, e) }
+        22 do { wheel(w, e) }
+        else { }
+    }
+    return true;
+};
+
+mods_of := proc(flags: usize) -> Mods {
+    return Mods{
+        .shift = flags & SHIFT != 0,
+        .ctrl = flags & CONTROL != 0,
+        .alt = flags & OPTION != 0,
+        .super = flags & COMMAND != 0,
+        .caps_lock = flags & CAPS_LOCK != 0,
+        ._5 = 0,
+    };
+};
+
+key_event := proc(s: *mut Shared, e: Obj, down: bool) {
+    code := objc.get_u16(e, "keyCode\x00"&);
+    flags := get_u(e, "modifierFlags\x00"&);
+    repeat := down and get_bool(e, "isARepeat\x00"&);
+    if mackeys.key_of(code)? => key: {
+        s.push(.{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = mods_of(flags) } });
+    }
+    if !down or flags & (COMMAND | CONTROL) != 0 { return }
+    text := objc.string_of(send(e, "characters\x00"&))? orelse return;
+    i: usize = 0;
+    while i < text.len {
+        (ch:, size:) = decode(text, i);
+        i += size;
+        if ch < 0x20 or ch == 0x7f or (ch >= 0xf700 and ch < 0xf900) { continue }     // control and function keys
+        s.push(.{ .text = ch });
+    }
+};
+
+// One UTF-8 character at `i`: it and its length.
+decode := proc(text: *[]u8, i: usize) -> (u32, usize) {
+    b := u32.from(text[i]*);
+    if b < 0x80 { return (b, 1) }
+    n: usize = 2 if b < 0xe0 else 3 if b < 0xf0 else 4;
+    if i + n > text.len { return (0xfffd, 1) }
+    ch := b & (0x1f if n == 2 else 0x0f if n == 3 else 0x07);
+    for j: in 1..n { ch = (ch << 6) | (u32.from(text[i + j]*) & 0x3f) }
+    return (ch, n);
+};
+
+// The modifier keys (and Caps Lock): flagsChanged says which key, its
+// flags whether it is down now (by the left and right keys' own bits).
+MODIFIERS: [9][2]usize = [
+    [0x38, 0x02],           // left Shift
+    [0x3c, 0x04],           // right Shift
+    [0x3b, 0x01],           // left Control
+    [0x3e, 0x2000],         // right Control
+    [0x3a, 0x20],           // left Option
+    [0x3d, 0x40],           // right Option
+    [0x37, 0x08],           // left Command
+    [0x36, 0x10],           // right Command
+    [0x39, 1 << 16],        // Caps Lock
+];
+
+modifier_event := proc(s: *mut Shared, e: Obj) {
+    code := usize.from(objc.get_u16(e, "keyCode\x00"&));
+    flags := get_u(e, "modifierFlags\x00"&);
+    s*.flags = flags;
+    for m: in MODIFIERS& {
+        if m*[0] != code { continue }
+        key := mackeys.key_of(u16.truncate(code))? orelse return;
+        mods := mods_of(flags);
+        if code == 0x39 {
+            // Caps Lock: macOS says when it turns on or off: a press each time
+            s.push(.{ .key = .{ .key = key, .down = true, .repeat = false, .mods = mods } });
+            s.push(.{ .key = .{ .key = key, .down = false, .repeat = false, .mods = mods } });
+            return;
+        }
+        s.push(.{ .key = .{ .key = key, .down = flags & m*[1] != 0, .repeat = false, .mods = mods } });
+        return;
+    }
+};
+
+// The window lost the keyboard: modifier keys held go up.
+release_mods := proc(s: *mut Shared) {
+    flags := s*.flags;
+    for m: in MODIFIERS&[0..8] {
+        if flags & m*[1] != 0 {
+            if mackeys.key_of(u16.truncate(m*[0]))? => key: {
+                s.push(.{ .key = .{ .key = key, .down = false, .repeat = false, .mods = mods_of(0) } });
+            }
+        }
+    }
+    s*.flags = 0;
+};
+
+BUTTONS: [5]types.Button = [.left, .right, .middle, .back, .forward];
+
+press := proc(s: *mut Shared, e: Obj, down: bool) -> bool {
+    number := get_u(e, "buttonNumber\x00"&);
+    at := to_pixels(s, objc.get_point(e, "locationInWindow\x00"&));
+    if !s*.captured and (at[1] < 0.0 or at[0] < 0.0 or at[0] >= f32.from(s*.area[0]) or at[1] >= f32.from(s*.area[1])) {
+        return true;                            // the title bar or the frame
+    }
+    clicks := u8.from(std.math.clamp(objc.get_i(e, "clickCount\x00"&), 1, 255));
+    if number < BUTTONS.len {
+        s.push(.{ .button = .{ .button = BUTTONS[number], .down = down, .x = at[0], .y = at[1], .clicks = clicks if down else 1 } });
+    }
+    if down and number == 0 and !s*.captured {
+        if s*.drag_areas&.at(at[0], at[1])? => edges: {
+            if edges == 0 {
+                if clicks == 2 {
+                    _ = send_o(s*.window, "zoom:\x00"&, null);
+                } else if objc.responds(s*.window, "performWindowDragWithEvent:\x00"&) {
+                    _ = send_o(s*.window, "performWindowDragWithEvent:\x00"&, e);
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+};
+
+motion := proc(s: *mut Shared, e: Obj) {
+    k := s*.scale;
+    dx := f32.from(get_d(e, "deltaX\x00"&)) * k;
+    dy := f32.from(get_d(e, "deltaY\x00"&)) * k;
+    at := s*.last;
+    if !s*.captured { at = to_pixels(s, objc.get_point(e, "locationInWindow\x00"&)) }
+    s*.last = at;
+    s.push(.{ .motion = .{ .x = at[0], .y = at[1], .dx = dx, .dy = dy } });
+};
+
+wheel := proc(s: *mut Shared, e: Obj) {
+    dx := f32.from(get_d(e, "scrollingDeltaX\x00"&));
+    dy := f32.from(get_d(e, "scrollingDeltaY\x00"&));
+    if get_bool(e, "hasPreciseScrollingDeltas\x00"&) {
+        // a trackpad's, in points: about ten to a notch
+        dx = dx * 0.1;
+        dy = dy * 0.1;
+    }
+    if dx == 0.0 and dy == 0.0 { return }
+    s.push(.{ .wheel = .{ .dx = -dx, .dy = dy } });
+};
+
+// ---- gamepads (GameController: the pads macOS knows, by their kind)
+
+Window.read_pads := proc(this: *mut Self) {
+    s := this*.s;
+    controllers := send(class("GCController\x00"&), "controllers\x00"&);
+    // gone ones
+    i: usize = 0;
+    while i < pad_count {
+        still := false;
+        for j: in 0..objc.array_count(controllers) {
+            if objc.array_at(controllers, j) == pad_objects[i] { still = true }
+        }
+        if still {
+            i += 1;
+            continue;
+        }
+        s*.pads mut&.remove(pad_ids[i]);
+        objc.release(pad_objects[i]);
+        for j: in i + 1..pad_count {
+            pad_objects[j - 1] = pad_objects[j];
+            pad_ids[j - 1] = pad_ids[j];
+        }
+        pad_count -= 1;
+    }
+    for j: in 0..objc.array_count(controllers) {
+        c := objc.array_at(controllers, j);
+        known := false;
+        for o: in pad_objects&[0..pad_count] {
+            if o* == c { known = true }
+        }
+        if known or pad_count == pad_objects.len { continue }
+        if send(c, "extendedGamepad\x00"&) == null { continue }
+        name := objc.string_of(send(c, "vendorName\x00"&))? orelse "Gamepad"&;
+        id := s*.pads mut&.add(name, 0, 0)? orelse continue;
+        pad_objects[pad_count] = objc.retain(c);
+        pad_ids[pad_count] = id;
+        pad_count += 1;
+        if s*.pads mut&.find(id)? => g: {
+            g*.can.light = objc.responds(c, "light\x00"&);
+            g*.can.player_lights = true;
+        }
+    }
+    for k: in 0..pad_count {
+        read_pad(s, pad_ids[k], send(pad_objects[k], "extendedGamepad\x00"&));
+    }
+};
+
+static pad_objects: [8]Obj = [null].repeat(8);
+static pad_ids: [8]types.PadId = [0].repeat(8);
+static pad_count: usize = 0;
+
+// The extended gamepad profile's elements, by PadButton's numbers.
+PAD_ELEMENTS: [15]*str = [
+    "buttonA\x00"&, "buttonB\x00"&, "buttonX\x00"&, "buttonY\x00"&,
+    "buttonOptions\x00"&, "buttonHome\x00"&, "buttonMenu\x00"&,
+    "leftThumbstickButton\x00"&, "rightThumbstickButton\x00"&,
+    "leftShoulder\x00"&, "rightShoulder\x00"&,
+    ""&, ""&, ""&, ""&,                 // the D-pad: below
+];
+
+read_pad := proc(s: *mut Shared, id: types.PadId, pad: Obj) {
+    if pad == null { return }
+    for name: in PAD_ELEMENTS&[0..11], b: in 0.. {
+        if !objc.responds(pad, name*) { continue }
+        s*.pads mut&.button(id, b, get_bool(send(pad, name*), "isPressed\x00"&));
+    }
+    dpad := send(pad, "dpad\x00"&);
+    directions: [4]*str = ["up\x00"&, "down\x00"&, "left\x00"&, "right\x00"&];
+    for d: in directions&, j: in 0.. {
+        s*.pads mut&.button(id, 11 + j, get_bool(send(dpad, d*), "isPressed\x00"&));
+    }
+    left := send(pad, "leftThumbstick\x00"&);
+    right := send(pad, "rightThumbstick\x00"&);
+    // (GameController's y is up: media's is down)
+    s*.pads mut&.axis(id, 0, objc.get_f(send(left, "xAxis\x00"&), "value\x00"&));
+    s*.pads mut&.axis(id, 1, -objc.get_f(send(left, "yAxis\x00"&), "value\x00"&));
+    s*.pads mut&.axis(id, 2, objc.get_f(send(right, "xAxis\x00"&), "value\x00"&));
+    s*.pads mut&.axis(id, 3, -objc.get_f(send(right, "yAxis\x00"&), "value\x00"&));
+    s*.pads mut&.axis(id, 4, objc.get_f(send(pad, "leftTrigger\x00"&), "value\x00"&));
+    s*.pads mut&.axis(id, 5, objc.get_f(send(pad, "rightTrigger\x00"&), "value\x00"&));
+};
+
+controller_of := proc(pad: types.PadId) -> Obj {
+    for id: in pad_ids&[0..pad_count], i: in 0.. {
+        if id* == pad and pad != 0 { return pad_objects[i] }
+    }
+    return null;
+};
+
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    return this*.s*.pads&.gamepads();
+};
+
+// Raw joysticks aren't read on macOS yet: none.
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    return this*.s*.pads&.joysticks();
+};
+
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    _ = this; _ = joystick; _ = force;
+    return false;
+};
+
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    _ = this; _ = joystick; _ = strength; _ = gain;
+    return false;
+};
+
+// GameController names the buttons itself: mapping lines aren't used.
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    _ = this; _ = text;
+    return 0;
+};
+
+// Rumble goes through Core Haptics on macOS: not yet.
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    _ = this; _ = pad; _ = low; _ = high; _ = duration;
+    return false;
+};
+
+Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
+    _ = this; _ = pad; _ = side; _ = bands; _ = duration;
+    return false;
+};
+
+// A DualShock 4's or DualSense's light (GCDeviceLight, macOS 11 on).
+Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
+    _ = this;
+    c := controller_of(pad);
+    if !objc.responds(c, "light\x00"&) { return false }
+    light := send(c, "light\x00"&);
+    if light == null { return false }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    colour := objc.autorelease(objc.send_fff(send(class("GCColor\x00"&), "alloc\x00"&), "initWithRed:green:blue:\x00"&, f32.from(r) / 255.0, f32.from(g) / 255.0, f32.from(b) / 255.0));
+    _ = send_o(light, "setColor:\x00"&, colour);
+    return true;
+};
+
+// The player number the pad shows (1 to 4; 0: none).
+Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
+    _ = this;
+    c := controller_of(pad);
+    if c == null { return false }
+    _ = send_u(c, "setPlayerIndex:\x00"&, usize.from(n) - 1 if n > 0 and n <= 4 else 0xffffffffffffffff);
+    return true;
+};
+
+Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
+    _ = this; _ = pad; _ = which; _ = effect;
+    return false;
+};
+
+// ---- the clipboard (NSPasteboard)
+
+// MIME types and the pasteboard's types (UTIs) for them.
+KINDS: [6][2]*str = [
+    [types.TEXT_KIND, "public.utf8-plain-text"&],
+    ["text/html"&, "public.html"&],
+    ["image/png"&, "public.png"&],
+    ["image/tiff"&, "public.tiff"&],
+    ["application/rtf"&, "public.rtf"&],
+    ["text/uri-list"&, "public.file-url"&],
+];
+
+uti_of := proc(kind: *[]u8) -> *[]u8 {
+    for k: in KINDS& {
+        if kind.eq(k*[0]) { return k*[1] }
+    }
+    if kind.eq("text/plain"&) { return "public.utf8-plain-text"& }
+    return kind;
+};
+
+mime_of := proc(uti: *[]u8) -> *[]u8 {
+    for k: in KINDS& {
+        if uti.eq(k*[1]) { return k*[0] }
+    }
+    return uti;
+};
+
+board := proc() -> Obj {
+    return send(class("NSPasteboard\x00"&), "generalPasteboard\x00"&);
+};
+
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    b := board();
+    _ = send(b, "clearContents\x00"&);
+    if !objc.get_bool_o2(b, "setString:forType:\x00"&, string(text), app.pasteboard_text) { return .{ .window = "the pasteboard took nothing"& } }
+    return .ok;
+};
+
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    b := board();
+    _ = send(b, "clearContents\x00"&);
+    for item: in items {
+        _ = objc.get_bool_o2(b, "setData:forType:\x00"&, objc.data_of(item*.bytes), string(uti_of(item*.kind)));
+    }
+    return .ok;
+};
+
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    _ = this;
+    out.clear();
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    list := send(board(), "types\x00"&);
+    for i: in 0..objc.array_count(list) {
+        if objc.string_of(objc.array_at(list, i))? => uti: {
+            kind := mime_of(uti);
+            if !out.has(kind) { out.add(kind) }
+        }
+    }
+    return out*.count;
+};
+
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    data := send_o(board(), "dataForType:\x00"&, string(uti_of(kind)));
+    if data == null { return null }
+    bytes := objc.bytes_of(data);
+    out := a.alloc(u8, bytes.len).ok orelse return .out_of_memory;
+    for b: in bytes, i: in 0.. { out[i]* = b* }
+    return out;
+};
+
+static chosen_text: types.ClipStore = .{ };
+
+// macOS has no primary selection: the text is kept, for `primary()`.
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    _ = this;
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    if !chosen_text mut&.set(items&[0..]) { return .out_of_memory }
+    return .ok;
+};
+
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    _ = this;
+    text := chosen_text&.find(types.TEXT_KIND)? orelse return null;
+    return a.dupe_str((*str).from_unchecked(text)).ok orelse return .out_of_memory;
+};
+
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    text := objc.string_of(send_o(board(), "stringForType:\x00"&, app.pasteboard_text))? orelse return null;
+    return a.dupe_str((*str).from_unchecked(text)).ok orelse return .out_of_memory;
+};
+
+// ---- drops, the file dialog, links, the look
+
+Window.files := proc(this: *mut Self) -> types.Files {
+    return this*.s*.file_list mut&.files(std.heap.allocator);
+};
+
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    files := this.files();
+    if i >= files.paths.len { return .{ .file = "no such file"& } }
+    return std.fs.read_file(std.Stream.blocking(), a, files.paths[i]*).ok orelse return .{ .file = "can't read the file"& };
+};
+
+// The open or save panel (NSOpenPanel, NSSavePanel): it waits for the
+// person; `.chosen` follows at once.
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    s := this*.s;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    panel := send(class("NSSavePanel\x00"&) if dialog.save else class("NSOpenPanel\x00"&), "savePanel\x00"& if dialog.save else "openPanel\x00"&);
+    if panel == null { return .{ .file = "no file panel"& } }
+    if dialog.title.len > 0 { _ = send_o(panel, "setMessage:\x00"&, string(dialog.title)) }
+    if dialog.save {
+        if dialog.name.len > 0 { _ = send_o(panel, "setNameFieldStringValue:\x00"&, string(dialog.name)) }
+    } else {
+        _ = send_u(panel, "setCanChooseFiles:\x00"&, 0 if dialog.folder else 1);
+        _ = send_u(panel, "setCanChooseDirectories:\x00"&, 1 if dialog.folder else 0);
+        _ = send_u(panel, "setAllowsMultipleSelection:\x00"&, 1 if dialog.multiple else 0);
+    }
+    // "*.png;*.jpg" -> ["png", "jpg"]
+    kinds := send(class("NSMutableArray\x00"&), "array\x00"&);
+    any := dialog.filters.len == 0;
+    for f: in dialog.filters {
+        start: usize = 0;
+        p := f*.patterns;
+        for i: in 0..p.len + 1 {
+            if i < p.len and p[i]* != ';' { continue }
+            pattern := p[start..i];
+            start = i + 1;
+            if pattern.starts_with("*."&) and pattern.len > 2 {
+                _ = send_o(kinds, "addObject:\x00"&, string(pattern[2..]));
+            } else if pattern.eq("*"&) or pattern.eq("*.*"&) {
+                any = true;
+            }
+        }
+    }
+    if !any and objc.array_count(kinds) > 0 { _ = send_o(panel, "setAllowedFileTypes:\x00"&, kinds) }
+    a := std.heap.allocator;
+    s*.file_list mut&.clear();
+    chosen := objc.get_i(panel, "runModal\x00"&) == 1;
+    if chosen {
+        if dialog.save {
+            if objc.string_of(send(send(panel, "URL\x00"&), "path\x00"&))? => path: { _ = s*.file_list mut&.add_path(a, path) }
+        } else {
+            urls := send(panel, "URLs\x00"&);
+            for i: in 0..objc.array_count(urls) {
+                if objc.string_of(send(objc.array_at(urls, i), "path\x00"&))? => path: { _ = s*.file_list mut&.add_path(a, path) }
+            }
+        }
+    }
+    _ = send_o(s*.window, "makeKeyAndOrderFront:\x00"&, null);
+    s.push(.{ .chosen = chosen });
+    return .ok;
+};
+
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    _ = this;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    link := send_o(class("NSURL\x00"&), "URLWithString:\x00"&, string(url));
+    if link == null { return .{ .window = "not a link"& } }
+    if !objc.get_bool_o(send(class("NSWorkspace\x00"&), "sharedWorkspace\x00"&), "openURL:\x00"&, link) { return .{ .window = "nothing opened the link"& } }
+    return .ok;
+};
+
+// Dark or light (NSApp's effective appearance), the accent colour and
+// "increase contrast". From the first call on, `.appearance` events say
+// when it changes.
+Window.appearance := proc(this: *mut Self) -> types.Appearance {
+    s := this*.s;
+    s*.look = appearance_now();
+    s*.look_asked = true;
+    s*.look_at = seconds();
+    return s*.look;
+};
+
+appearance_now := proc() -> types.Appearance {
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    out := types.Appearance{ };
+    if objc.responds(app.app, "effectiveAppearance\x00"&) {
+        out.known = true;
+        if objc.string_of(send(send(app.app, "effectiveAppearance\x00"&), "name\x00"&))? => name: {
+            out.dark = name.contains("Dark"&);
+        }
+    }
+    colours := class("NSColor\x00"&);
+    if objc.responds(colours, "controlAccentColor\x00"&) {
+        rgb := send_o(send(colours, "controlAccentColor\x00"&), "colorUsingColorSpace:\x00"&, send(class("NSColorSpace\x00"&), "sRGBColorSpace\x00"&));
+        if rgb != null {
+            r := u32.from(std.math.clamp(get_d(rgb, "redComponent\x00"&), 0.0, 1.0) * 255.0 + 0.5);
+            g := u32.from(std.math.clamp(get_d(rgb, "greenComponent\x00"&), 0.0, 1.0) * 255.0 + 0.5);
+            b := u32.from(std.math.clamp(get_d(rgb, "blueComponent\x00"&), 0.0, 1.0) * 255.0 + 0.5);
+            out.accent = r << 16 | g << 8 | b;
+        }
+    }
+    workspace := send(class("NSWorkspace\x00"&), "sharedWorkspace\x00"&);
+    if objc.responds(workspace, "accessibilityDisplayShouldIncreaseContrast\x00"&) {
+        out.high_contrast = get_bool(workspace, "accessibilityDisplayShouldIncreaseContrast\x00"&);
+    }
+    if objc.responds(workspace, "accessibilityDisplayShouldReduceMotion\x00"&) {
+        out.reduce_motion = get_bool(workspace, "accessibilityDisplayShouldReduceMotion\x00"&);
+    }
+    return out;
+};
+
+// The battery (IOKit's power sources).
+power := proc() -> types.Power {
+    out := types.Power{ };
+    if !objc.load() { return out }
+    info_of := objc.sym("IOPSCopyPowerSourcesInfo\x00"&);
+    list_of := objc.sym("IOPSCopyPowerSourcesList\x00"&);
+    describe := objc.sym("IOPSGetPowerSourceDescription\x00"&);
+    remaining := objc.sym("IOPSGetTimeRemainingEstimate\x00"&);
+    if info_of == 0 or list_of == 0 or describe == 0 { return out }
+    load_graphics();
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    info := (*proc.callconv(.C)() -> Obj).from(info_of)*();
+    if info == null { return out }
+    defer cf_release(usize.from(info?));
+    list := (*proc.callconv(.C)(info: Obj) -> Obj).from(list_of)*(info);
+    if list == null { return out }
+    defer cf_release(usize.from(list?));
+    out.state = .no_battery;
+    for i: in 0..objc.array_count(list) {
+        d := (*proc.callconv(.C)(info: Obj, source: Obj) -> Obj).from(describe)*(info, objc.array_at(list, i));
+        kind := objc.string_of(send_o(d, "objectForKey:\x00"&, string("Type"&)))? orelse continue;
+        if !kind.eq("InternalBattery"&) { continue }
+        now := objc.get_i(send_o(d, "objectForKey:\x00"&, string("Current Capacity"&)), "integerValue\x00"&);
+        max := objc.get_i(send_o(d, "objectForKey:\x00"&, string("Max Capacity"&)), "integerValue\x00"&);
+        if max > 0 { out.percent = u8.from(std.math.clamp(now * 100 / max, 0, 100)) }
+        on_ac := false;
+        if objc.string_of(send_o(d, "objectForKey:\x00"&, string("Power Source State"&)))? => state: { on_ac = state.eq("AC Power"&) }
+        charging := get_bool(send_o(d, "objectForKey:\x00"&, string("Is Charging"&)), "boolValue\x00"&);
+        charged := get_bool(send_o(d, "objectForKey:\x00"&, string("Is Charged"&)), "boolValue\x00"&);
+        out.state = .on_battery if !on_ac else .charging if charging else .charged if charged or now >= max else .charging;
+        if !on_ac and remaining != 0 {
+            left := (*proc.callconv(.C)() -> f64).from(remaining)*();
+            if left > 0.0 { out.seconds = u32.from(std.math.min(left, 4.0e9)) }
+        }
+        break;
+    }
+    return out;
+};
+
+// The languages the person reads ([NSLocale preferredLanguages]).
+languages := proc(out: *mut []types.Language) -> *mut []types.Language {
+    if !objc.load() { return out[0..0] }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    list := send(class("NSLocale\x00"&), "preferredLanguages\x00"&);
+    n: usize = 0;
+    for i: in 0..objc.array_count(list) {
+        if n == out.len { break }
+        tag := objc.string_of(objc.array_at(list, i))? orelse continue;
+        if types.parse_language(tag)? => l: {
+            out[n]* = l;
+            n += 1;
+        }
+    }
+    return out[0..n];
+};

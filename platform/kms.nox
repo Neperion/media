@@ -1,0 +1,1115 @@
+// The screen itself on Linux, with no desktop (a text console, a kiosk, a
+// board with a display): kernel mode setting. media opens the graphics
+// card (/dev/dri/card0, or the first that has a screen plugged in), sets
+// the connector's preferred mode, and shows `present`'s pixels from two
+// "dumb" buffers, flipped at the screen's refresh. Keyboards and mice are
+// read from /dev/input (evdev) and the pointer is drawn by media; pads as
+// on the desktop. Chosen by linux.nox when neither Wayland nor X11 is
+// there (or MEDIA_VIDEO=kms).
+//
+// Needs read and write access to /dev/dri/card* and /dev/input/event*
+// (the video and input groups, or a seat from logind), and no desktop
+// running on the screen. Typed text follows a US layout; switching
+// consoles (Ctrl+Alt+F2) isn't handled. Ctrl+C (SIGINT) and SIGTERM
+// are `.quit`.
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+types := import("types.nox");
+pads := import("pads.nox");
+evdev := import("evdev.nox");
+hid := import("hid.nox");
+keymap := import("keymap.nox");
+clock := import("clock.nox");
+waker := import("waker.nox");
+
+export {
+    Window,
+    available,
+    ModeInfo,
+    CardRes,
+    GetConnector,
+    Crtc,
+    CreateDumb,
+    US_PLAIN,
+    US_SHIFT,
+}
+
+Event := types.Event;
+Key := types.Key;
+Mods := types.Mods;
+MediaError := types.MediaError;
+WindowOptions := types.WindowOptions;
+WindowHandle := types.WindowHandle;
+PollFd := evdev.PollFd;
+InputEvent := evdev.InputEvent;
+
+extern open: proc(path: [*]u8, flags: c.int, ..) -> c.int;
+extern close: proc(fd: c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern ioctl: proc(fd: c.int, request: c.ulong, ..) -> c.int;
+extern poll: proc(fds: [*mut]PollFd, count: c.ulong, timeout: c.int) -> c.int;
+extern mmap: proc(address: ?[*mut]u8, length: usize, protection: c.int, flags: c.int, fd: c.int, offset: i64) -> ?[*mut]u8;
+extern munmap: proc(address: [*mut]u8, length: usize) -> c.int;
+extern isatty: proc(fd: c.int) -> c.int;
+extern tcgetattr: proc(fd: c.int, out: [*mut]u8) -> c.int;
+extern tcsetattr: proc(fd: c.int, when: c.int, termios: [*]u8) -> c.int;
+extern tcflush: proc(fd: c.int, queue: c.int) -> c.int;
+extern __errno_location: proc() -> *mut c.int;
+
+O_RDWR: c.int = 2;
+O_NONBLOCK: c.int = 2048;
+O_CLOEXEC: c.int = 524288;
+
+// The DRM ioctls (_IOWR('d', n, size), as drm.h makes them)
+GETRESOURCES: c.ulong = 0xc04064a0;
+GETCRTC: c.ulong = 0xc06864a1;
+SETCRTC: c.ulong = 0xc06864a2;
+GETENCODER: c.ulong = 0xc01464a6;
+GETCONNECTOR: c.ulong = 0xc05064a7;
+ADDFB: c.ulong = 0xc01c64ae;
+RMFB: c.ulong = 0xc00464af;
+PAGE_FLIP: c.ulong = 0xc01864b0;
+CREATE_DUMB: c.ulong = 0xc02064b2;
+MAP_DUMB: c.ulong = 0xc01064b3;
+DESTROY_DUMB: c.ulong = 0xc00464b4;
+SET_MASTER: c.ulong = 0x641e;
+DROP_MASTER: c.ulong = 0x641f;
+FLIP_EVENT: u32 = 1;
+FLIP_COMPLETE: u32 = 2;
+PREFERRED: u32 = 8;                     // DRM_MODE_TYPE_PREFERRED
+
+// The console: graphics mode while media shows the screen
+KDSETMODE: c.ulong = 0x4b3a;
+KDGETMODE: c.ulong = 0x4b3b;
+KD_GRAPHICS: c.int = 1;
+ECHO: u32 = 8;
+ICANON: u32 = 2;
+
+// drm_mode_modeinfo
+ModeInfo := struct.ordered {
+    clock: u32 = 0,
+    hdisplay: u16 = 0, hsync_start: u16 = 0, hsync_end: u16 = 0, htotal: u16 = 0, hskew: u16 = 0,
+    vdisplay: u16 = 0, vsync_start: u16 = 0, vsync_end: u16 = 0, vtotal: u16 = 0, vscan: u16 = 0,
+    vrefresh: u32 = 0,
+    flags: u32 = 0,
+    kind: u32 = 0,
+    name: [32]u8 = [0].repeat(32),
+};
+
+// drm_mode_card_res
+CardRes := struct.ordered {
+    fbs: u64 = 0, crtcs: u64 = 0, connectors: u64 = 0, encoders: u64 = 0,
+    count_fbs: u32 = 0, count_crtcs: u32 = 0, count_connectors: u32 = 0, count_encoders: u32 = 0,
+    min_width: u32 = 0, max_width: u32 = 0, min_height: u32 = 0, max_height: u32 = 0,
+};
+
+// drm_mode_get_connector
+GetConnector := struct.ordered {
+    encoders: u64 = 0, modes: u64 = 0, props: u64 = 0, prop_values: u64 = 0,
+    count_modes: u32 = 0, count_props: u32 = 0, count_encoders: u32 = 0,
+    encoder_id: u32 = 0, connector_id: u32 = 0, connector_type: u32 = 0, connector_type_id: u32 = 0,
+    connection: u32 = 0, mm_width: u32 = 0, mm_height: u32 = 0, subpixel: u32 = 0,
+    pad: u32 = 0,
+};
+
+// drm_mode_get_encoder
+GetEncoder := struct.ordered { encoder_id: u32 = 0, encoder_type: u32 = 0, crtc_id: u32 = 0, possible_crtcs: u32 = 0, possible_clones: u32 = 0 };
+
+// drm_mode_crtc
+Crtc := struct.ordered {
+    connectors: u64 = 0,
+    count_connectors: u32 = 0,
+    crtc_id: u32 = 0,
+    fb_id: u32 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    gamma_size: u32 = 0,
+    mode_valid: u32 = 0,
+    mode: ModeInfo = .{ },
+};
+
+// drm_mode_create_dumb, drm_mode_map_dumb, drm_mode_fb_cmd, drm_mode_crtc_page_flip
+CreateDumb := struct.ordered { height: u32 = 0, width: u32 = 0, bpp: u32 = 32, flags: u32 = 0, handle: u32 = 0, pitch: u32 = 0, size: u64 = 0 };
+MapDumb := struct.ordered { handle: u32 = 0, pad: u32 = 0, offset: u64 = 0 };
+FbCmd := struct.ordered { fb_id: u32 = 0, width: u32 = 0, height: u32 = 0, pitch: u32 = 0, bpp: u32 = 32, depth: u32 = 24, handle: u32 = 0 };
+PageFlip := struct.ordered { crtc_id: u32 = 0, fb_id: u32 = 0, flags: u32 = 0, reserved: u32 = 0, user_data: u64 = 0 };
+
+// A buffer the screen shows (or will).
+Buffer := struct {
+    handle: u32 = 0,
+    fb: u32 = 0,
+    pitch: u32 = 0,
+    size: usize = 0,
+    map: ?[*mut]u8 = null,
+};
+
+MAX_MODES := 32;
+MAX_INPUTS := 16;
+QUEUE := 256;
+
+// A keyboard or mouse being read.
+Input := struct {
+    fd: c.int = -1,
+    number: u32 = 0,
+    keyboard: bool = false,
+    mouse: bool = false,
+};
+
+State := struct {
+    fd: c.int = -1,
+    connector: u32 = 0,
+    crtc: u32 = 0,
+    mode: ModeInfo = .{ },
+    modes: [MAX_MODES]ModeInfo = undefined,
+    mode_count: usize = 0,
+    old: Crtc = .{ },                   // what the screen showed before
+    had_old: bool = false,
+    buffers: [2]Buffer = [Buffer{ }].repeat(2),
+    front: usize = 0,
+    flipping: bool = false,
+    width: u32 = 0,
+    height: u32 = 0,
+    queue: [QUEUE]Event = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    inputs: [MAX_INPUTS]Input = [Input{ }].repeat(MAX_INPUTS),
+    input_count: usize = 0,
+    looked: f64 = 0.0,                  // when /dev/input was last looked through
+    pointer: [2]f32 = [0.0, 0.0],
+    moved: [2]f32 = [0.0, 0.0],         // relative motion since the last report
+    wheel: [2]f32 = [0.0, 0.0],
+    shift: [2]bool = [false, false],
+    ctrl: [2]bool = [false, false],
+    alt: [2]bool = [false, false],
+    meta: [2]bool = [false, false],
+    caps: bool = false,
+    clicks: types.Clicks = .{ },
+    cursor: types.Cursor = .arrow,
+    picture: [64 * 64]u32 = undefined,  // set_cursor_picture's
+    picture_size: [2]u32 = [0, 0],
+    hot: [2]u32 = [0, 0],
+    captured: bool = false,
+    pads: pads.Pads = .{ },
+    evdev: evdev.Evdev = .{ },
+    hid: hid.Hid = .{ },
+    tty: c.int = -1,
+    termios: [64]u8 = [0].repeat(64),
+    had_termios: bool = false,
+    console_mode: c.int = 0,
+    had_console: bool = false,
+    clip: types.ClipStore = .{ },
+    chosen_text: types.ClipStore = .{ },
+    file_list: types.FileList = .{ },
+    composing: [4]u8 = [0, 0, 0, 0],
+    signals: ?std.signal.Signals = null,
+    waker: waker.Waker = .{ },          // `wake` and `watch_fd`
+};
+
+State.push := proc(this: *mut Self, e: Event) {
+    if this*.count == QUEUE { return }
+    this*.queue[(this*.head + this*.count) % QUEUE] = e;
+    this*.count += 1;
+};
+
+State.pop := proc(this: *mut Self) -> ?Event {
+    if this*.count == 0 { return null }
+    e := this*.queue[this*.head];
+    this*.head = (this*.head + 1) % QUEUE;
+    this*.count -= 1;
+    return e;
+};
+
+
+// "/dev/dri/card<n>" with its 0.
+card_path := proc(n: u32, out: *mut [24]u8) -> [*]u8 {
+    prefix := "/dev/dri/card"&;
+    for b: in prefix, i: in 0.. { out[i]* = b* }
+    out[prefix.len]* = '0' + u8.truncate(n % 10);
+    out[prefix.len + 1]* = 0;
+    return out[0..].ptr;
+};
+
+// Whether a graphics card with a screen plugged in can be opened.
+available := proc() -> bool {
+    for n: in 0..4 {
+        path: [24]u8 = undefined;
+        fd := open(card_path(u32.from(n), path mut&), O_RDWR | O_CLOEXEC);
+        if fd < 0 { continue }
+        found := find_screen(fd) != null;
+        _ = close(fd);
+        if found { return true }
+    }
+    return false;
+};
+
+// A connected connector, its modes, and a CRTC that can drive it.
+Screen := struct {
+    connector: u32,
+    crtc: u32,
+    modes: [MAX_MODES]ModeInfo,
+    mode_count: usize,
+    preferred: usize,
+};
+
+find_screen := proc(fd: c.int) -> ?Screen {
+    res := CardRes{ };
+    if ioctl(fd, GETRESOURCES, res mut&) < 0 { return null }
+    connectors: [32]u32 = [0].repeat(32);
+    crtcs: [32]u32 = [0].repeat(32);
+    encoders: [32]u32 = [0].repeat(32);
+    res.count_connectors = std.math.min(res.count_connectors, 32);
+    res.count_crtcs = std.math.min(res.count_crtcs, 32);
+    res.count_encoders = std.math.min(res.count_encoders, 32);
+    res.count_fbs = 0;
+    res.connectors = u64.from(usize.from(connectors mut&[0..].ptr));
+    res.crtcs = u64.from(usize.from(crtcs mut&[0..].ptr));
+    res.encoders = u64.from(usize.from(encoders mut&[0..].ptr));
+    if ioctl(fd, GETRESOURCES, res mut&) < 0 { return null }
+    for id: in connectors&[0..usize.from(std.math.min(res.count_connectors, 32))] {
+        out: Screen = undefined;
+        out.connector = id*;
+        out.crtc = 0;
+        out.mode_count = 0;
+        out.preferred = 0;
+        conn := GetConnector{ .connector_id = id* };
+        if ioctl(fd, GETCONNECTOR, conn mut&) < 0 { continue }
+        if conn.connection != 1 or conn.count_modes == 0 { continue }       // DRM_MODE_CONNECTED
+        their: [32]u32 = [0].repeat(32);
+        wanted := conn.count_modes;
+        conn.count_modes = std.math.min(conn.count_modes, MAX_MODES);
+        conn.count_encoders = std.math.min(conn.count_encoders, 32);
+        conn.count_props = 0;
+        conn.modes = u64.from(usize.from(out.modes mut&[0..].ptr));
+        conn.encoders = u64.from(usize.from(their mut&[0..].ptr));
+        if ioctl(fd, GETCONNECTOR, conn mut&) < 0 { continue }
+        _ = wanted;
+        out.mode_count = usize.from(std.math.min(conn.count_modes, MAX_MODES));
+        if out.mode_count == 0 { continue }
+        for m: in out.modes&[0..out.mode_count], i: in 0.. {
+            if m*.kind & PREFERRED != 0 {
+                out.preferred = i;
+                break;
+            }
+        }
+        // its encoder's CRTC, else one any of its encoders can use
+        if conn.encoder_id != 0 {
+            e := GetEncoder{ .encoder_id = conn.encoder_id };
+            if ioctl(fd, GETENCODER, e mut&) >= 0 { out.crtc = e.crtc_id }
+        }
+        if out.crtc == 0 {
+            for enc: in their&[0..usize.from(std.math.min(conn.count_encoders, 32))] {
+                e := GetEncoder{ .encoder_id = enc* };
+                if ioctl(fd, GETENCODER, e mut&) < 0 { continue }
+                for crtc: in crtcs&[0..usize.from(res.count_crtcs)], j: in 0.. {
+                    if j < 32 and e.possible_crtcs & (u32.from(1) << u5.truncate(j)) != 0 {
+                        out.crtc = crtc*;
+                        break;
+                    }
+                }
+                if out.crtc != 0 { break }
+            }
+        }
+        if out.crtc != 0 { return out }
+    }
+    return null;
+};
+
+// ---- the window: the whole screen
+
+Window := struct {
+    s: *mut State,
+    captured: bool = false,
+};
+
+fail := proc(s: *mut State, why: *str) -> MediaError {
+    if s*.fd >= 0 { _ = close(s*.fd) }
+    std.heap.allocator.destroy(s);
+    return .{ .no_display = why };
+};
+
+Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
+    _ = options;
+    a := std.heap.allocator;
+    s := a.create(State).ok orelse return .out_of_memory;
+    s* = .{ };
+    found: ?Screen = null;
+    for n: in 0..4 {
+        path: [24]u8 = undefined;
+        fd := open(card_path(u32.from(n), path mut&), O_RDWR | O_CLOEXEC);
+        if fd < 0 { continue }
+        if find_screen(fd)? => screen: {
+            s*.fd = fd;
+            found = screen;
+            break;
+        }
+        _ = close(fd);
+    }
+    screen := found? orelse return fail(s, "no graphics card with a screen (or no access to /dev/dri)"&);
+    _ = ioctl(s*.fd, SET_MASTER, 0);
+    s*.connector = screen.connector;
+    s*.crtc = screen.crtc;
+    s*.modes = screen.modes;
+    s*.mode_count = screen.mode_count;
+    s*.mode = screen.modes[screen.preferred];
+    s*.old = .{ .crtc_id = s*.crtc };
+    s*.had_old = ioctl(s*.fd, GETCRTC, s*.old mut&) >= 0;
+    if !s.make_buffers() { return fail(s, "the graphics card gave no buffers"&) }
+    if !s.show(s*.mode) {
+        s.drop_buffers();
+        return fail(s, "the screen didn't take the mode (is a desktop running on it?)"&);
+    }
+    s.take_console();
+    s*.pointer = [f32.from(s*.width) / 2.0, f32.from(s*.height) / 2.0];
+    s.look_for_inputs();
+    s*.pads.platform = "Linux"&;
+    if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: { _ = s*.pads mut&.add_mappings(lines) }
+    // Ctrl+C and a request to stop: `.quit` (so the console comes back)
+    asked: [2]std.signal.Signal = [.interrupt, .terminate];
+    switch std.signal.Signals.open(asked&[..]) {
+        .ok => sigs: do { s*.signals = sigs }
+        .err do { }
+    }
+    _ = s*.waker mut&.ready();          // (`wake` can't make it: other threads call it)
+    s.push(.{ .focus = true });
+    return Self{ .s = s };
+};
+
+// Two buffers of the mode's size, black.
+State.make_buffers := proc(this: *mut Self) -> bool {
+    w := u32.from(this*.mode.hdisplay);
+    h := u32.from(this*.mode.vdisplay);
+    for b: in this*.buffers mut& {
+        made := CreateDumb{ .width = w, .height = h };
+        if ioctl(this*.fd, CREATE_DUMB, made mut&) < 0 { return false }
+        b* = .{ .handle = made.handle, .pitch = made.pitch, .size = usize.from(made.size) };
+        cmd := FbCmd{ .width = w, .height = h, .pitch = made.pitch, .handle = made.handle };
+        if ioctl(this*.fd, ADDFB, cmd mut&) < 0 { return false }
+        b*.fb = cmd.fb_id;
+        map := MapDumb{ .handle = made.handle };
+        if ioctl(this*.fd, MAP_DUMB, map mut&) < 0 { return false }
+        at := mmap(null, b*.size, 3, 1, this*.fd, i64.from(map.offset))? orelse return false;      // read and write, shared
+        if usize.from(at) == 0xffffffffffffffff { return false }            // MAP_FAILED
+        b*.map = at;
+        std.mem.set(at[0..b*.size], 0);
+    }
+    this*.width = w;
+    this*.height = h;
+    this*.front = 0;
+    return true;
+};
+
+State.drop_buffers := proc(this: *mut Self) {
+    this.wait_flip(500);
+    for b: in this*.buffers mut& {
+        if b*.map? => at: { _ = munmap(at, b*.size) }
+        if b*.fb != 0 { _ = ioctl(this*.fd, RMFB, b*.fb mut&) }
+        if b*.handle != 0 { _ = ioctl(this*.fd, DESTROY_DUMB, b*.handle mut&) }
+        b* = .{ };
+    }
+};
+
+// Sets the screen to `mode`, showing the front buffer.
+State.show := proc(this: *mut Self, mode: ModeInfo) -> bool {
+    connector := this*.connector;
+    set := Crtc{ .crtc_id = this*.crtc, .fb_id = this*.buffers[this*.front].fb, .count_connectors = 1, .mode_valid = 1, .mode = mode };
+    set.connectors = u64.from(usize.from(connector mut&));
+    return ioctl(this*.fd, SETCRTC, set mut&) >= 0;
+};
+
+// The console stops drawing (graphics mode) and echoing what is typed.
+State.take_console := proc(this: *mut Self) {
+    if isatty(0) == 0 { return }
+    this*.tty = 0;
+    if tcgetattr(0, this*.termios mut&[0..].ptr) == 0 {
+        this*.had_termios = true;
+        quiet := this*.termios;
+        lflag := u32.from(quiet[12]) | u32.from(quiet[13]) << 8 | u32.from(quiet[14]) << 16 | u32.from(quiet[15]) << 24;
+        lflag = lflag & ~(ECHO | ICANON);
+        for i: in 0..4 { quiet[12 + i] = u8.truncate(lflag >> u5.truncate(i * 8)) }
+        _ = tcsetattr(0, 0, quiet&[0..].ptr);
+    }
+    mode: c.int = 0;
+    if ioctl(0, KDGETMODE, mode mut&) >= 0 {
+        this*.console_mode = mode;
+        this*.had_console = true;
+        _ = ioctl(0, KDSETMODE, KD_GRAPHICS);
+    }
+};
+
+State.give_console := proc(this: *mut Self) {
+    if this*.tty < 0 { return }
+    if this*.had_console { _ = ioctl(0, KDSETMODE, this*.console_mode) }
+    if this*.had_termios {
+        _ = tcflush(0, 0);                          // (what was typed meanwhile isn't the shell's)
+        _ = tcsetattr(0, 0, this*.termios&[0..].ptr);
+    }
+};
+
+Window.close := proc(this: *mut Self) {
+    s := this*.s;
+    if s*.had_old {
+        // the screen as it was (the console's own picture)
+        connector := s*.connector;
+        s*.old.connectors = u64.from(usize.from(connector mut&));
+        s*.old.count_connectors = 1;
+        _ = ioctl(s*.fd, SETCRTC, s*.old mut&);
+    }
+    s.drop_buffers();      // after: taking away the buffer on show turns the screen off
+    s.give_console();
+    _ = ioctl(s*.fd, DROP_MASTER, 0);
+    _ = close(s*.fd);
+    for i: in s*.inputs&[0..s*.input_count] { _ = close(i*.fd) }
+    s*.evdev mut&.close_all();
+    s*.hid mut&.close_all();
+    s*.waker mut&.close();
+    s*.pads.mappings mut&.drop();
+    s*.file_list mut&.drop(std.heap.allocator);
+    s*.clip mut&.clear();
+    s*.chosen_text mut&.clear();
+    if s*.signals? => sigs: {
+        quiet := sigs;
+        quiet mut&.close();
+    }
+    std.heap.allocator.destroy(s);
+    this* = undefined;
+};
+
+// The screen has one window: this.
+Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
+    _ = this; _ = options;
+    return .{ .window = "the screen without a desktop has one window"& };
+};
+
+// ---- showing pixels
+
+// Waits for the flip asked for last (up to `ms`), reading the card's events.
+State.wait_flip := proc(this: *mut Self, ms: c.int) {
+    if !this*.flipping { return }
+    one := [PollFd{ .fd = this*.fd, .events = evdev.POLLIN, .revents = 0 }];
+    if poll(one mut&[0..].ptr, 1, ms) > 0 { this.read_card() }
+    this*.flipping = false;                 // (given up on: the next flip says if it is still busy)
+};
+
+State.read_card := proc(this: *mut Self) {
+    bytes: [256]u8 = undefined;
+    n := read(this*.fd, bytes mut&[0..].ptr, bytes.len);
+    at: usize = 0;
+    while n > 0 and at + 8 <= usize.from(n) {
+        kind := u32.from(bytes[at]) | u32.from(bytes[at + 1]) << 8 | u32.from(bytes[at + 2]) << 16 | u32.from(bytes[at + 3]) << 24;
+        length := usize.from(bytes[at + 4]) | usize.from(bytes[at + 5]) << 8;
+        if kind == FLIP_COMPLETE { this*.flipping = false }
+        if length < 8 { break }
+        at += length;
+    }
+};
+
+// Shows `pixels` (0xAARRGGBB, rows from the top) on the whole screen,
+// stretched to it when it is of another size, at the next refresh.
+Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
+    s := this*.s;
+    if width == 0 or height == 0 { return }
+    s.wait_flip(100);
+    back := 1 - s*.front;
+    b := s*.buffers[back];
+    map := usize.from(b.map? orelse return);
+    copy_scaled(pixels, width, height, map, b.pitch, s*.width, s*.height);
+    s.draw_pointer(map, b.pitch);
+    flip := PageFlip{ .crtc_id = s*.crtc, .fb_id = b.fb, .flags = FLIP_EVENT };
+    if ioctl(s*.fd, PAGE_FLIP, flip mut&) >= 0 {
+        s*.flipping = true;
+        s*.front = back;
+    } else {
+        // no flips (or still busy): show it at once
+        s*.front = back;
+        _ = s.show(s*.mode);
+    }
+};
+
+// `pixels` into a buffer of `w` x `h` (rows `pitch` bytes apart), the
+// nearest pixel of `pixels` for each when the sizes differ.
+copy_scaled := proc(pixels: *[]u32, width: u32, height: u32, map: usize, pitch: u32, w: u32, h: u32) {
+    for y: in 0..usize.from(h) {
+        row := ([*mut]u32).from(map + y * usize.from(pitch));
+        from := y * usize.from(height) / usize.from(h) * usize.from(width);
+        if width == w {
+            std.mem.copy(row[0..usize.from(w)], pixels[from..from + usize.from(w)]);
+        } else {
+            for x: in 0..usize.from(w) {
+                row[x]* = pixels[from + x * usize.from(width) / usize.from(w)]*;
+            }
+        }
+    }
+};
+
+// The pointer media draws (12 x 19): X black, O white.
+BLACK: u32 = 0xff000000;
+WHITE: u32 = 0xffffffff;
+ARROW: [19]*str = [
+    "X..........."&, "XX.........."&, "XOX........."&, "XOOX........"&,
+    "XOOOX......."&, "XOOOOX......"&, "XOOOOOX....."&, "XOOOOOOX...."&,
+    "XOOOOOOOX..."&, "XOOOOOOOOX.."&, "XOOOOOOOOOX."&, "XOOOOOOXXXXX"&,
+    "XOOOXOOX...."&, "XOOXXOOX...."&, "XOX..XOOX..."&, "XX...XOOX..."&,
+    "X.....XOOX.."&, "......XOOX.."&, ".......XX..."&,
+];
+
+State.draw_pointer := proc(this: *mut Self, map: usize, pitch: u32) {
+    if this*.captured or this*.cursor == .hidden or this*.input_count == 0 { return }
+    px := i32.from(this*.pointer[0]);
+    py := i32.from(this*.pointer[1]);
+    if this*.picture_size[0] > 0 {
+        w := this*.picture_size[0];
+        for y: in 0..this*.picture_size[1] {
+            for x: in 0..w {
+                colour := this*.picture[usize.from(y * w + x)];
+                if colour >> 24 < 0x80 { continue }
+                this.put(map, pitch, px + i32.from(x) - i32.from(this*.hot[0]), py + i32.from(y) - i32.from(this*.hot[1]), colour);
+            }
+        }
+        return;
+    }
+    for line: in ARROW&, y: in 0.. {
+        for ch: in line*, x: in 0.. {
+            if ch* == '.' { continue }
+            this.put(map, pitch, px + i32.from(x), py + i32.from(y), BLACK if ch* == 'X' else WHITE);
+        }
+    }
+};
+
+State.put := proc(this: *Self, map: usize, pitch: u32, x: i32, y: i32, colour: u32) {
+    if x < 0 or y < 0 or x >= i32.from(this*.width) or y >= i32.from(this*.height) { return }
+    row := ([*mut]u32).from(map + usize.from(y) * usize.from(pitch));
+    row[usize.from(x)]* = colour;
+};
+
+// ---- keyboards and mice (evdev)
+
+// Opens the keyboards and mice in /dev/input not open yet.
+State.look_for_inputs := proc(this: *mut Self) {
+    this*.looked = clock.seconds();
+    for n: in 0..64 {
+        if this*.input_count == MAX_INPUTS { return }
+        number := u32.from(n);
+        open_already := false;
+        for i: in this*.inputs&[0..this*.input_count] {
+            if i*.number == number { open_already = true }
+        }
+        if open_already { continue }
+        path: [32]u8 = undefined;
+        fd := open(evdev.path_of(number, path mut&), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if fd < 0 { fd = open(evdev.path_of(number, path mut&), O_NONBLOCK | O_CLOEXEC) }
+        if fd < 0 { continue }
+        (keyboard:, mouse:) = kind_of(fd);
+        if !keyboard and !mouse {
+            _ = close(fd);
+            continue;
+        }
+        this*.inputs[this*.input_count] = .{ .fd = fd, .number = number, .keyboard = keyboard, .mouse = mouse };
+        this*.input_count += 1;
+    }
+};
+
+// Whether the device is a keyboard, and whether a mouse.
+kind_of := proc(fd: c.int) -> (bool, bool) {
+    caps := evdev.read_caps(fd)? orelse return (false, false);
+    keyboard := caps&.key(30) and caps&.key(28);                    // KEY_A, KEY_ENTER
+    mouse := evdev.has(caps.kinds&[..], 2) and caps&.key(0x110);    // EV_REL, BTN_LEFT
+    return (keyboard, mouse);
+};
+
+mods_of := proc(s: *State) -> Mods {
+    return Mods{
+        .shift = s*.shift[0] or s*.shift[1],
+        .ctrl = s*.ctrl[0] or s*.ctrl[1],
+        .alt = s*.alt[0] or s*.alt[1],
+        .super = s*.meta[0] or s*.meta[1],
+        .caps_lock = s*.caps,
+        ._5 = 0,
+    };
+};
+
+// Reads what each keyboard and mouse said; drops the unplugged ones.
+State.read_inputs := proc(this: *mut Self) {
+    i: usize = 0;
+    while i < this*.input_count {
+        if this.read_input(i) {
+            i += 1;
+            continue;
+        }
+        _ = close(this*.inputs[i].fd);
+        for j: in i + 1..this*.input_count { this*.inputs[j - 1] = this*.inputs[j] }
+        this*.input_count -= 1;
+    }
+};
+
+State.read_input := proc(this: *mut Self, index: usize) -> bool {
+    fd := this*.inputs[index].fd;
+    got: [64]InputEvent = undefined;
+    while true {
+        n := read(fd, ([*mut]u8).from(got mut&[0..].ptr), 64 * 24);
+        if n < 0 {
+            e := __errno_location()*;
+            return e == 11 or e == 4;               // EAGAIN, EINTR: all read
+        }
+        if n == 0 { return false }
+        for e: in got&[0..usize.from(n) / 24] { this.input(e*) }
+    }
+};
+
+State.input := proc(this: *mut Self, e: InputEvent) {
+    switch e.kind {
+        1 do { this.key_or_button(e.code, e.value) }
+        2 do {
+            switch e.code {
+                0 do { this*.moved[0] += f32.from(e.value) }
+                1 do { this*.moved[1] += f32.from(e.value) }
+                6 do { this*.wheel[0] += f32.from(e.value) }           // REL_HWHEEL
+                8 do { this*.wheel[1] += f32.from(e.value) }           // REL_WHEEL
+                else { }
+            }
+        }
+        0 do { this.report() }                                         // SYN_REPORT: one moment's changes
+        else { }
+    }
+};
+
+// What the mouse did since the last report, as one event each.
+State.report := proc(this: *mut Self) {
+    if this*.moved[0] != 0.0 or this*.moved[1] != 0.0 {
+        dx := this*.moved[0];
+        dy := this*.moved[1];
+        this*.moved = [0.0, 0.0];
+        if !this*.captured {
+            this*.pointer[0] = std.math.clamp(this*.pointer[0] + dx, 0.0, f32.from(this*.width) - 1.0);
+            this*.pointer[1] = std.math.clamp(this*.pointer[1] + dy, 0.0, f32.from(this*.height) - 1.0);
+        }
+        this.push(.{ .motion = .{ .x = this*.pointer[0], .y = this*.pointer[1], .dx = dx, .dy = dy } });
+    }
+    if this*.wheel[0] != 0.0 or this*.wheel[1] != 0.0 {
+        this.push(.{ .wheel = .{ .dx = this*.wheel[0], .dy = this*.wheel[1] } });
+        this*.wheel = [0.0, 0.0];
+    }
+};
+
+State.key_or_button := proc(this: *mut Self, code: u16, value: i32) {
+    if code >= 0x110 and code <= 0x114 {
+        buttons: [5]types.Button = [.left, .right, .middle, .back, .forward];
+        button := buttons[usize.from(code - 0x110)];
+        down := value != 0;
+        clicks: u8 = 1;
+        if down { clicks = this*.clicks mut&.press(u8.truncate(code - 0x10f), clock.seconds(), this*.pointer[0], this*.pointer[1], 0.4, [4.0, 4.0]) }
+        this.push(.{ .button = .{ .button = button, .down = down, .x = this*.pointer[0], .y = this*.pointer[1], .clicks = clicks } });
+        return;
+    }
+    if code >= 0x100 { return }
+    down := value != 0;
+    switch code {
+        42 do { this*.shift[0] = down }
+        54 do { this*.shift[1] = down }
+        29 do { this*.ctrl[0] = down }
+        97 do { this*.ctrl[1] = down }
+        56 do { this*.alt[0] = down }
+        100 do { this*.alt[1] = down }
+        125 do { this*.meta[0] = down }
+        126 do { this*.meta[1] = down }
+        58 do { if value == 1 { this*.caps = !this*.caps } }
+        else { }
+    }
+    key := keymap.from_evdev(u32.from(code));
+    mods := mods_of(this);
+    this.push(.{ .key = .{ .key = key, .down = down, .repeat = value == 2, .mods = mods } });
+    if !down or mods.ctrl or this*.alt[0] or mods.super { return }
+    if typed(code, mods.shift, mods.caps_lock)? => ch: { this.push(.{ .text = ch }) }
+};
+
+// What a key types on a US layout.
+typed := proc(code: u16, shift: bool, caps: bool) -> ?u32 {
+    if code >= 128 { return null }
+    plain := US_PLAIN[usize.from(code)];
+    if plain == 0 { return null }
+    letter := plain >= 'a' and plain <= 'z';
+    upper := shift != (caps and letter);
+    return u32.from(US_SHIFT[usize.from(code)] if upper else plain);
+};
+
+US_PLAIN: [128]u8 = [
+    0x00, 0x00, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x2d, 0x3d, 0x00, 0x00,
+    0x71, 0x77, 0x65, 0x72, 0x74, 0x79, 0x75, 0x69, 0x6f, 0x70, 0x5b, 0x5d, 0x00, 0x00, 0x61, 0x73,
+    0x64, 0x66, 0x67, 0x68, 0x6a, 0x6b, 0x6c, 0x3b, 0x27, 0x60, 0x00, 0x5c, 0x7a, 0x78, 0x63, 0x76,
+    0x62, 0x6e, 0x6d, 0x2c, 0x2e, 0x2f, 0x00, 0x2a, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x37, 0x38, 0x39, 0x2d, 0x34, 0x35, 0x36, 0x2b, 0x31,
+    0x32, 0x33, 0x30, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+US_SHIFT: [128]u8 = [
+    0x00, 0x00, 0x21, 0x40, 0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a, 0x28, 0x29, 0x5f, 0x2b, 0x00, 0x00,
+    0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4f, 0x50, 0x7b, 0x7d, 0x00, 0x00, 0x41, 0x53,
+    0x44, 0x46, 0x47, 0x48, 0x4a, 0x4b, 0x4c, 0x3a, 0x22, 0x7e, 0x00, 0x7c, 0x5a, 0x58, 0x43, 0x56,
+    0x42, 0x4e, 0x4d, 0x3c, 0x3e, 0x3f, 0x00, 0x2a, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x37, 0x38, 0x39, 0x2d, 0x34, 0x35, 0x36, 0x2b, 0x31,
+    0x32, 0x33, 0x30, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// ---- events
+
+Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, false);
+};
+
+// Waits until an event comes (looking at the pads 120 times a second
+// while there are any).
+Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
+    return this.gather(events, true);
+};
+
+Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
+    s := this*.s;
+    while true {
+        s.read_inputs();
+        if s*.flipping { s.read_card_now() }
+        if s*.signals? => sigs: {
+            reader := sigs;
+            switch reader mut&.next(std.Stream.blocking(), 0) {
+                .ok => got: do { if got != null { s.push(.quit) } }
+                .err do { }
+            }
+        }
+        if clock.seconds() - s*.looked > 2.0 { s.look_for_inputs() }      // (keyboards and mice plugged in since)
+        s*.hid mut&.update(s*.pads mut&, clock.seconds());
+        s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
+        s.take_wakes();
+        if !wait or s*.count > 0 or s*.pads.queued > 0 { break }
+        fds: [1 + MAX_INPUTS + evdev.MAX_DEVICES + 1 + 1 + waker.MAX_WATCHED]PollFd = undefined;
+        fds[0] = .{ .fd = s*.fd, .events = evdev.POLLIN, .revents = 0 };
+        count: usize = 1;
+        for i: in s*.inputs&[0..s*.input_count] {
+            fds[count] = .{ .fd = i*.fd, .events = evdev.POLLIN, .revents = 0 };
+            count += 1;
+        }
+        count = s*.evdev&.fds(fds mut&[0..fds.len - 2 - waker.MAX_WATCHED], count);
+        if s*.signals? => sigs: {
+            fds[count] = .{ .fd = c.int.from(sigs.read), .events = evdev.POLLIN, .revents = 0 };
+            count += 1;
+        }
+        count = s*.waker&.fds(fds mut&[0..], count);
+        _ = poll(fds mut&[0..].ptr, c.ulong.from(count), 8 if s*.hid&.any() else 1000);
+    }
+    this*.captured = s*.captured;
+    n: usize = 0;
+    while n < events.len {
+        e := s.pop()? orelse break;
+        events[n]* = e;
+        n += 1;
+    }
+    s*.pads mut&.focus(true);
+    n = s*.pads mut&.take(events, n);
+    return events[0..n];
+};
+
+// Makes a waiting `wait` return with `.woken` (from any thread; a
+// `poll` sees it too).
+Window.wake := proc(this: *Self) {
+    this*.s*.waker&.wake();
+};
+
+// Watches `fd` too while waiting (`on`; false: no more): a `.fd_ready`
+// when it can be read. At most 8; false when full.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    s := this*.s;
+    _ = s*.waker mut&.ready();
+    return s*.waker mut&.watch(fd, on);
+};
+
+// The wakes' and watched files' events, queued.
+State.take_wakes := proc(this: *mut Self) {
+    got: [1 + waker.MAX_WATCHED]Event = undefined;
+    n := this*.waker mut&.take(got mut&);
+    for e: in got&[0..n] { this.push(e*) }
+};
+
+// The card's events (flips done), when it has some.
+State.read_card_now := proc(this: *mut Self) {
+    one := [PollFd{ .fd = this*.fd, .events = evdev.POLLIN, .revents = 0 }];
+    if poll(one mut&[0..].ptr, 1, 0) > 0 { this.read_card() }
+};
+
+// ---- the screen as a window
+
+Window.size := proc(this: *Self) -> [2]u32 {
+    return [this*.s*.width, this*.s*.height];
+};
+
+Window.scale := proc(this: *Self) -> f32 {
+    _ = this;
+    return 1.0;
+};
+
+Window.set_title := proc(this: *Self, title: *str) { _ = this; _ = title };
+Window.position := proc(this: *Self) -> [2]i32 { _ = this; return [0, 0] };
+Window.move_to := proc(this: *mut Self, x: i32, y: i32) { _ = this; _ = x; _ = y };
+Window.resize := proc(this: *mut Self, width: u32, height: u32) { _ = this; _ = width; _ = height };
+Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) { _ = this; _ = min; _ = max };
+Window.minimize := proc(this: *mut Self) { _ = this };
+Window.maximize := proc(this: *mut Self) { _ = this };
+Window.restore := proc(this: *mut Self) { _ = this };
+Window.set_borderless := proc(this: *mut Self, on: bool) { _ = this; _ = on };
+Window.set_on_top := proc(this: *mut Self, on: bool) { _ = this; _ = on };
+Window.flash := proc(this: *mut Self) { _ = this };
+Window.fullscreen := proc(this: *Self, on: bool) { _ = this; _ = on };        // (always)
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) { _ = this; _ = areas };
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) { _ = this; _ = width; _ = height };
+Window.set_opacity := proc(this: *mut Self, opacity: f32) { _ = this; _ = opacity };
+Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) { _ = this; _ = pixels; _ = width; _ = height };
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) { _ = this; _ = progress };
+Window.keep_awake := proc(this: *mut Self, on: bool) { _ = this; _ = on };     // (a console in graphics mode doesn't blank)
+Window.text_input := proc(this: *mut Self, input: ?types.TextInput) { _ = this; _ = input };
+
+Window.composition := proc(this: *Self) -> types.Composition {
+    return .{ .text = (*str).from_unchecked(this*.s*.composing&[0..0]), .caret = 0 };
+};
+
+// The pointer stays put and `.motion` says only how the mouse moves.
+Window.capture := proc(this: *mut Self, on: bool) {
+    this*.s*.captured = on;
+    this*.captured = on;
+};
+
+// media draws an arrow for every shape (none for `.hidden`).
+Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
+    this*.s*.cursor = shape;
+    this*.s*.picture_size = [0, 0];
+};
+
+// The pointer media draws becomes this picture (up to 64 x 64; its
+// pixels half opaque or more are drawn).
+Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32, hot: [2]u32) -> bool {
+    s := this*.s;
+    if width == 0 or height == 0 or width > 64 or height > 64 or u64.from(pixels.len) < u64.from(width) * u64.from(height) { return false }
+    count := usize.from(width) * usize.from(height);
+    std.mem.copy(s*.picture mut&[0..count], pixels[0..count]);
+    s*.picture_size = [width, height];
+    s*.hot = [std.math.min(hot[0], width - 1), std.math.min(hot[1], height - 1)];
+    s*.cursor = .arrow;
+    return true;
+};
+
+Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
+    s := this*.s;
+    s*.pointer = [std.math.clamp(x, 0.0, f32.from(s*.width) - 1.0), std.math.clamp(y, 0.0, f32.from(s*.height) - 1.0)];
+    return true;
+};
+
+// The keys' names and characters as a US layout has them.
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+    _ = this;
+    code := keymap.evdev_of(key)? orelse return null;
+    return typed(u16.truncate(code), shift, false);
+};
+
+Window.key_name := proc(this: *Self, key: Key, out: *mut [32]u8) -> *str {
+    return types.key_name(key, this.key_char(key, false), out);
+};
+
+// The screen, at its mode's size and refresh.
+Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []types.Screen {
+    s := this*.s;
+    if out.len == 0 { return out[0..0] }
+    box := [0, 0, i32.from(s*.width), i32.from(s*.height)];
+    out[0]* = .{ .bounds = box, .usable = box, .primary = true, .refresh = f32.from(s*.mode.vrefresh) };
+    name := "Screen"&;
+    std.mem.copy(out[0]*.name_bytes mut&[0..name.len], name);
+    out[0]*.name_len = name.len;
+    return out[0..1];
+};
+
+// The modes the screen says it takes.
+Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> *mut []types.DisplayMode {
+    s := this*.s;
+    n: usize = 0;
+    for m: in s*.modes&[0..s*.mode_count] {
+        if n == out.len { break }
+        mode := types.DisplayMode{ .size = [u32.from(m*.hdisplay), u32.from(m*.vdisplay)], .refresh = f32.from(m*.vrefresh) };
+        seen := false;
+        for o: in out[0..n] {
+            if o*.size[0] == mode.size[0] and o*.size[1] == mode.size[1] and o*.refresh == mode.refresh { seen = true }
+        }
+        if seen { continue }
+        out[n]* = mode;
+        n += 1;
+    }
+    return out[0..n];
+};
+
+// Sets the screen to `mode` (null: the one it prefers): new buffers of
+// its size, and `.resized`.
+Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> bool {
+    s := this*.s;
+    chosen: ?ModeInfo = null;
+    for m: in s*.modes&[0..s*.mode_count] {
+        if mode? => want: {
+            if u32.from(m*.hdisplay) != want.size[0] or u32.from(m*.vdisplay) != want.size[1] { continue }
+            if want.refresh != 0.0 and std.math.abs(f32.from(m*.vrefresh) - want.refresh) > 0.5 { continue }
+            chosen = m*;
+            break;
+        } else if m*.kind & PREFERRED != 0 {
+            chosen = m*;
+            break;
+        }
+    }
+    next := chosen? orelse return false;
+    old := s*.mode;
+    s.drop_buffers();
+    s*.mode = next;
+    if !s.make_buffers() or !s.show(next) {
+        s.drop_buffers();
+        s*.mode = old;
+        _ = s.make_buffers();
+        _ = s.show(old);
+        return false;
+    }
+    s*.pointer = [std.math.min(s*.pointer[0], f32.from(s*.width) - 1.0), std.math.min(s*.pointer[1], f32.from(s*.height) - 1.0)];
+    s.push(.{ .resized = [s*.width, s*.height] });
+    return true;
+};
+
+// std's WindowHandle has no kind for a bare screen (a GPU would draw
+// through GBM or Vulkan's display): canvas 0, which no GPU library takes.
+Window.handle := proc(this: *Self) -> WindowHandle {
+    _ = this;
+    return .{ .canvas = 0 };
+};
+
+// ---- what a desktop would give: little here
+
+Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
+    _ = this; _ = box;
+    return null;
+};
+
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    _ = this;
+    return tray == null;
+};
+
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    _ = this; _ = n;
+    return null;
+};
+
+Window.withdraw := proc(this: *mut Self, id: u32) { _ = this; _ = id };
+
+Window.appearance := proc(this: *mut Self) -> types.Appearance {
+    _ = this;
+    return .{ };
+};
+
+Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
+    _ = this; _ = url;
+    return .{ .window = "no desktop to open links"& };
+};
+
+Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
+    _ = this; _ = dialog;
+    return .{ .file = "no desktop for a file dialog"& };
+};
+
+Window.files := proc(this: *mut Self) -> types.Files {
+    return this*.s*.file_list mut&.files(std.heap.allocator);
+};
+
+Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
+    _ = this; _ = i; _ = a;
+    return .{ .file = "no such file"& };
+};
+
+// The clipboard is the program's own: what it put there.
+Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    return this.set_clipboard_items(items&[0..]);
+};
+
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
+    s := this*.s;
+    if !s*.clip mut&.set(items) { return .out_of_memory }
+    s.push(.clipboard_changed);
+    return .ok;
+};
+
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    s := this*.s;
+    out.clear();
+    for i: in 0..s*.clip.count { out.add(s*.clip&.kind(i)) }
+    return out*.count;
+};
+
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    bytes := this*.s*.clip&.find(kind)? orelse return null;
+    out := a.alloc(u8, bytes.len).ok orelse return .out_of_memory;
+    std.mem.copy(out, bytes);
+    return out;
+};
+
+Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    text := this*.s*.clip&.find(types.TEXT_KIND)? orelse return null;
+    return a.dupe_str((*str).from_unchecked(text)).ok orelse return .out_of_memory;
+};
+
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    if !this*.s*.chosen_text mut&.set(items&[0..]) { return .out_of_memory }
+    return .ok;
+};
+
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    text := this*.s*.chosen_text&.find(types.TEXT_KIND)? orelse return null;
+    return a.dupe_str((*str).from_unchecked(text)).ok orelse return .out_of_memory;
+};
+
+// ---- gamepads and joysticks: as on the desktop (evdev, hidraw)
+
+Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
+    return this*.s*.pads&.gamepads();
+};
+
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    return this*.s*.pads&.joysticks();
+};
+
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    return this*.s*.evdev mut&.force(joystick, force);
+};
+
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    return this*.s*.evdev mut&.autocenter(joystick, strength, gain);
+};
+
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    return this*.s*.pads mut&.add_mappings(text);
+};
+
+Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
+    s := this*.s;
+    if s*.hid mut&.rumble(pad, low, high, duration, clock.seconds()) { return true }
+    return s*.evdev mut&.rumble(s*.pads&, pad, low, high, duration);
+};
+
+Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
+    return this*.s*.hid mut&.rumble_hd(pad, side, bands, duration, clock.seconds());
+};
+
+Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
+    return this*.s*.hid mut&.light(pad, r, g, b);
+};
+
+Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
+    return this*.s*.hid mut&.player(pad, n);
+};
+
+Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
+    return this*.s*.hid mut&.trigger_effect(pad, which, effect);
+};

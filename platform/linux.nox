@@ -1,12 +1,14 @@
 // The window on Linux and the BSDs: Wayland (wayland.nox) where a Wayland
-// compositor is there, else X11 (x11.nox), chosen when the window opens.
-// MEDIA_VIDEO=x11 or MEDIA_VIDEO=wayland chooses one (as SDL's
-// SDL_VIDEO_DRIVER does).
+// compositor is there, else X11 (x11.nox), else, with no desktop at all,
+// the screen itself (kms.nox), chosen when the window opens.
+// MEDIA_VIDEO=x11, wayland or kms chooses one (as SDL's SDL_VIDEO_DRIVER
+// does).
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
 x11 := import("x11.nox");
 wayland := import("wayland.nox");
+kms := import("kms.nox");
 system := import("system.nox");
 portal := import("portal.nox");
 
@@ -37,6 +39,7 @@ WindowHandle := types.WindowHandle;
 Backend := union {
     x11: x11.Window,
     wayland: wayland.Window,
+    kms: kms.Window,                // the screen itself, no desktop
 };
 
 Window := struct {
@@ -52,8 +55,21 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
             .err => e: do { if choice.eq("wayland"&) { return e } }
         }
     }
-    w := try x11.Window.open(options);
-    return Self{ .b = .{ .x11 = w } };
+    if choice.eq("kms"&) {
+        k := try kms.Window.open(options);
+        return Self{ .b = .{ .kms = k } };
+    }
+    switch x11.Window.open(options) {
+        .ok => w: do { return Self{ .b = .{ .x11 = w } } }
+        .err => e: do {
+            if choice.eq("x11"&) { return e }
+            // no desktop at all: the screen itself, when there is one
+            switch kms.Window.open(options) {
+                .ok => k: do { return Self{ .b = .{ .kms = k } } }
+                .err do { return e }
+            }
+        }
+    }
 };
 
 // Another window beside this one, on the same connection (`Window.open_window`).
@@ -67,6 +83,10 @@ Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(Me
             y := try w.open_window(options);
             return Self{ .b = .{ .wayland = y } };
         }
+        .kms mut& => w: do {
+            k := try w.open_window(options);
+            return Self{ .b = .{ .kms = k } };
+        }
     }
 };
 
@@ -79,6 +99,7 @@ Window.sync := proc(this: *mut Self) {
     switch this*.b {
         .x11 => w: do { this*.captured = w.captured }
         .wayland => w: do { this*.captured = w.s*.captured }
+        .kms => w: do { this*.captured = w.s*.captured }
     }
 };
 
@@ -89,6 +110,7 @@ Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
     switch this*.b {
         .x11 mut& => w: do { return w.add_mappings(text) }
         .wayland mut& => w: do { return w.add_mappings(text) }
+        .kms mut& => w: do { return w.add_mappings(text) }
     }
 };
 
@@ -98,6 +120,7 @@ Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength:
     switch this*.b {
         .x11 mut& => w: do { return w.autocenter(joystick, strength, gain) }
         .wayland mut& => w: do { return w.autocenter(joystick, strength, gain) }
+        .kms mut& => w: do { return w.autocenter(joystick, strength, gain) }
     }
 };
 
@@ -107,6 +130,7 @@ Window.capture := proc(this: *mut Self, on: bool) {
     switch this*.b {
         .x11 mut& => w: do { w.capture(on) }
         .wayland mut& => w: do { w.capture(on) }
+        .kms mut& => w: do { w.capture(on) }
     }
     this.sync();
 };
@@ -119,6 +143,7 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
     switch this*.b {
         .x11 mut& => w: do { return w.choose_file(dialog) }
         .wayland mut& => w: do { return w.choose_file(dialog) }
+        .kms mut& => w: do { return w.choose_file(dialog) }
     }
 };
 
@@ -130,6 +155,7 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
     switch this*.b {
         .x11 mut& => w: do { return w.clipboard(a) }
         .wayland mut& => w: do { return w.clipboard(a) }
+        .kms mut& => w: do { return w.clipboard(a) }
     }
 };
 
@@ -137,6 +163,7 @@ Window.close := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.close(); }
         .wayland mut& => w: do { w.close() }
+        .kms mut& => w: do { w.close() }
     }
 };
 
@@ -145,6 +172,7 @@ Window.composition := proc(this: *Self) -> types.Composition {
     switch this*.b {
         .x11 => w: do { return w&.composition() }
         .wayland => w: do { return w&.composition() }
+        .kms => w: do { return w&.composition() }
     }
 };
 
@@ -153,6 +181,7 @@ Window.files := proc(this: *mut Self) -> types.Files {
     switch this*.b {
         .x11 mut& => w: do { return w.files() }
         .wayland mut& => w: do { return w.files() }
+        .kms mut& => w: do { return w.files() }
     }
 };
 
@@ -162,6 +191,7 @@ Window.flash := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.flash(); }
         .wayland mut& => w: do { w.flash() }
+        .kms mut& => w: do { w.flash() }
     }
 };
 
@@ -172,6 +202,7 @@ Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.F
     switch this*.b {
         .x11 mut& => w: do { return w.force(joystick, force) }
         .wayland mut& => w: do { return w.force(joystick, force) }
+        .kms mut& => w: do { return w.force(joystick, force) }
     }
 };
 
@@ -180,6 +211,7 @@ Window.fullscreen := proc(this: *Self, on: bool) {
     switch this*.b {
         .x11 => w: do { w&.fullscreen(on) }
         .wayland => w: do { w&.fullscreen(on) }
+        .kms => w: do { w&.fullscreen(on) }
     }
 };
 
@@ -188,6 +220,7 @@ Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
     switch this*.b {
         .x11 => w: do { return w&.gamepads() }
         .wayland => w: do { return w&.gamepads() }
+        .kms => w: do { return w&.gamepads() }
     }
 };
 
@@ -196,6 +229,7 @@ Window.handle := proc(this: *Self) -> WindowHandle {
     switch this*.b {
         .x11 => w: do { return w&.handle() }
         .wayland => w: do { return w&.handle() }
+        .kms => w: do { return w&.handle() }
     }
 };
 
@@ -205,6 +239,7 @@ Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
     switch this*.b {
         .x11 => w: do { return w&.joysticks() }
         .wayland => w: do { return w&.joysticks() }
+        .kms => w: do { return w&.joysticks() }
     }
 };
 
@@ -215,6 +250,7 @@ Window.keep_awake := proc(this: *mut Self, on: bool) {
     switch this*.b {
         .x11 mut& => w: do { w.keep_awake(on); }
         .wayland mut& => w: do { w.keep_awake(on) }
+        .kms mut& => w: do { w.keep_awake(on) }
     }
 };
 
@@ -222,6 +258,7 @@ Window.maximize := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.maximize(); }
         .wayland mut& => w: do { w.maximize() }
+        .kms mut& => w: do { w.maximize() }
     }
 };
 
@@ -230,6 +267,7 @@ Window.minimize := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.minimize(); }
         .wayland mut& => w: do { w.minimize() }
+        .kms mut& => w: do { w.minimize() }
     }
 };
 
@@ -238,6 +276,7 @@ Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
     switch this*.b {
         .x11 mut& => w: do { w.move_to(x, y); }
         .wayland mut& => w: do { w.move_to(x, y) }
+        .kms mut& => w: do { w.move_to(x, y) }
     }
 };
 
@@ -248,6 +287,7 @@ Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
     switch this*.b {
         .x11 mut& => w: do { return w.open_link(url) }
         .wayland mut& => w: do { return w.open_link(url) }
+        .kms mut& => w: do { return w.open_link(url) }
     }
 };
 
@@ -256,6 +296,7 @@ Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8)
     switch this*.b {
         .x11 mut& => w: do { return w.pad_light(pad, r, g, b) }
         .wayland mut& => w: do { return w.pad_light(pad, r, g, b) }
+        .kms mut& => w: do { return w.pad_light(pad, r, g, b) }
     }
 };
 
@@ -264,6 +305,7 @@ Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
     switch this*.b {
         .x11 mut& => w: do { return w.pad_player(pad, n) }
         .wayland mut& => w: do { return w.pad_player(pad, n) }
+        .kms mut& => w: do { return w.pad_player(pad, n) }
     }
 };
 
@@ -274,6 +316,7 @@ Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     switch this*.b {
         .x11 mut& => w: do { got = w.poll(events) }
         .wayland mut& => w: do { got = w.poll(events) }
+        .kms mut& => w: do { got = w.poll(events) }
     }
     this.sync();
     return got;
@@ -284,6 +327,7 @@ Window.position := proc(this: *Self) -> [2]i32 {
     switch this*.b {
         .x11 => w: do { return w&.position() }
         .wayland => w: do { return w&.position() }
+        .kms => w: do { return w&.position() }
     }
 };
 
@@ -295,6 +339,7 @@ Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32)
     switch this*.b {
         .x11 mut& => w: do { w.present(pixels, width, height); }
         .wayland mut& => w: do { w.present(pixels, width, height) }
+        .kms mut& => w: do { w.present(pixels, width, height) }
     }
 };
 
@@ -303,6 +348,7 @@ Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Res
     switch this*.b {
         .x11 mut& => w: do { return w.read_file(i, a) }
         .wayland mut& => w: do { return w.read_file(i, a) }
+        .kms mut& => w: do { return w.read_file(i, a) }
     }
 };
 
@@ -312,6 +358,7 @@ Window.resize := proc(this: *mut Self, width: u32, height: u32) {
     switch this*.b {
         .x11 mut& => w: do { w.resize(width, height); }
         .wayland mut& => w: do { w.resize(width, height) }
+        .kms mut& => w: do { w.resize(width, height) }
     }
 };
 
@@ -320,6 +367,7 @@ Window.restore := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.restore(); }
         .wayland mut& => w: do { w.restore() }
+        .kms mut& => w: do { w.restore() }
     }
 };
 
@@ -329,6 +377,7 @@ Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, du
     switch this*.b {
         .x11 mut& => w: do { return w.rumble(pad, low, high, duration) }
         .wayland mut& => w: do { return w.rumble(pad, low, high, duration) }
+        .kms mut& => w: do { return w.rumble(pad, low, high, duration) }
     }
 };
 
@@ -340,6 +389,7 @@ Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4
     switch this*.b {
         .x11 mut& => w: do { return w.rumble_hd(pad, side, bands, duration) }
         .wayland mut& => w: do { return w.rumble_hd(pad, side, bands, duration) }
+        .kms mut& => w: do { return w.rumble_hd(pad, side, bands, duration) }
     }
 };
 
@@ -350,6 +400,7 @@ Window.scale := proc(this: *Self) -> f32 {
     switch this*.b {
         .x11 => w: do { return w&.scale() }
         .wayland => w: do { return w&.scale() }
+        .kms => w: do { return w&.scale() }
     }
 };
 
@@ -360,6 +411,7 @@ Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []type
     switch this*.b {
         .x11 mut& => w: do { return w.screens(out) }
         .wayland mut& => w: do { return w.screens(out) }
+        .kms mut& => w: do { return w.screens(out) }
     }
 };
 
@@ -369,6 +421,7 @@ Window.set_borderless := proc(this: *mut Self, on: bool) {
     switch this*.b {
         .x11 mut& => w: do { w.set_borderless(on); }
         .wayland mut& => w: do { w.set_borderless(on) }
+        .kms mut& => w: do { w.set_borderless(on) }
     }
 };
 
@@ -378,6 +431,7 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
     switch this*.b {
         .x11 mut& => w: do { return w.set_clipboard(text) }
         .wayland mut& => w: do { return w.set_clipboard(text) }
+        .kms mut& => w: do { return w.set_clipboard(text) }
     }
 };
 
@@ -386,6 +440,7 @@ Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
     switch this*.b {
         .x11 mut& => w: do { w.set_cursor(shape); }
         .wayland mut& => w: do { w.set_cursor(shape) }
+        .kms mut& => w: do { w.set_cursor(shape) }
     }
 };
 
@@ -396,6 +451,7 @@ Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32
     switch this*.b {
         .x11 mut& => w: do { w.set_icon(pixels, width, height); }
         .wayland mut& => w: do { w.set_icon(pixels, width, height) }
+        .kms mut& => w: do { w.set_icon(pixels, width, height) }
     }
 };
 
@@ -404,6 +460,7 @@ Window.set_on_top := proc(this: *mut Self, on: bool) {
     switch this*.b {
         .x11 mut& => w: do { w.set_on_top(on); }
         .wayland mut& => w: do { w.set_on_top(on) }
+        .kms mut& => w: do { w.set_on_top(on) }
     }
 };
 
@@ -413,6 +470,7 @@ Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
     switch this*.b {
         .x11 mut& => w: do { w.set_size_limits(min, max); }
         .wayland mut& => w: do { w.set_size_limits(min, max) }
+        .kms mut& => w: do { w.set_size_limits(min, max) }
     }
 };
 
@@ -420,6 +478,7 @@ Window.set_title := proc(this: *Self, title: *str) {
     switch this*.b {
         .x11 => w: do { w&.set_title(title) }
         .wayland => w: do { w&.set_title(title) }
+        .kms => w: do { w&.set_title(title) }
     }
 };
 
@@ -428,6 +487,7 @@ Window.size := proc(this: *Self) -> [2]u32 {
     switch this*.b {
         .x11 => w: do { return w&.size() }
         .wayland => w: do { return w&.size() }
+        .kms => w: do { return w&.size() }
     }
 };
 
@@ -439,6 +499,7 @@ Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
     switch this*.b {
         .x11 mut& => w: do { w.text_input(input); }
         .wayland mut& => w: do { w.text_input(input) }
+        .kms mut& => w: do { w.text_input(input) }
     }
 };
 
@@ -447,6 +508,7 @@ Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, e
     switch this*.b {
         .x11 mut& => w: do { return w.trigger_effect(pad, which, effect) }
         .wayland mut& => w: do { return w.trigger_effect(pad, which, effect) }
+        .kms mut& => w: do { return w.trigger_effect(pad, which, effect) }
     }
 };
 
@@ -456,6 +518,7 @@ Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     switch this*.b {
         .x11 mut& => w: do { got = w.wait(events) }
         .wayland mut& => w: do { got = w.wait(events) }
+        .kms mut& => w: do { got = w.wait(events) }
     }
     this.sync();
     return got;
@@ -467,6 +530,7 @@ Window.wake := proc(this: *Self) {
     switch this*.b {
         .x11 => w: do { w&.wake() }
         .wayland => w: do { w&.wake() }
+        .kms => w: do { w&.wake() }
     }
 };
 
@@ -478,6 +542,7 @@ Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
     switch this*.b {
         .x11 mut& => w: do { return w.watch_fd(fd, on) }
         .wayland mut& => w: do { return w.watch_fd(fd, on) }
+        .kms mut& => w: do { return w.watch_fd(fd, on) }
     }
 };
 
@@ -487,6 +552,7 @@ Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
     switch this*.b {
         .x11 mut& => w: do { return w.warp(x, y) }
         .wayland mut& => w: do { return w.warp(x, y) }
+        .kms mut& => w: do { return w.warp(x, y) }
     }
 };
 
@@ -497,6 +563,7 @@ Window.appearance := proc(this: *mut Self) -> types.Appearance {
     switch this*.b {
         .x11 mut& => w: do { return w.appearance() }
         .wayland mut& => w: do { return w.appearance() }
+        .kms mut& => w: do { return w.appearance() }
     }
 };
 
@@ -507,6 +574,7 @@ Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
     switch this*.b {
         .x11 mut& => w: do { w.set_drag_areas(areas) }
         .wayland mut& => w: do { w.set_drag_areas(areas) }
+        .kms mut& => w: do { w.set_drag_areas(areas) }
     }
 };
 
@@ -516,6 +584,7 @@ Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
     switch this*.b {
         .x11 mut& => w: do { w.set_aspect(width, height) }
         .wayland mut& => w: do { w.set_aspect(width, height) }
+        .kms mut& => w: do { w.set_aspect(width, height) }
     }
 };
 
@@ -524,6 +593,7 @@ Window.set_opacity := proc(this: *mut Self, opacity: f32) {
     switch this*.b {
         .x11 mut& => w: do { w.set_opacity(opacity) }
         .wayland mut& => w: do { w.set_opacity(opacity) }
+        .kms mut& => w: do { w.set_opacity(opacity) }
     }
 };
 
@@ -533,6 +603,7 @@ Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
     switch this*.b {
         .x11 mut& => w: do { w.set_progress(progress) }
         .wayland mut& => w: do { w.set_progress(progress) }
+        .kms mut& => w: do { w.set_progress(progress) }
     }
 };
 
@@ -543,6 +614,7 @@ Window.key_char := proc(this: *Self, key: types.Key, shift: bool) -> ?u32 {
     switch this*.b {
         .x11 => w: do { return w&.key_char(key, shift) }
         .wayland => w: do { return w&.key_char(key, shift) }
+        .kms => w: do { return w&.key_char(key, shift) }
     }
 };
 
@@ -552,6 +624,7 @@ Window.key_name := proc(this: *Self, key: types.Key, out: *mut [32]u8) -> *str {
     switch this*.b {
         .x11 => w: do { return w&.key_name(key, out) }
         .wayland => w: do { return w&.key_name(key, out) }
+        .kms => w: do { return w&.key_name(key, out) }
     }
 };
 
@@ -563,6 +636,7 @@ Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, h
     switch this*.b {
         .x11 mut& => w: do { return w.set_cursor_picture(pixels, width, height, hot) }
         .wayland mut& => w: do { return w.set_cursor_picture(pixels, width, height, hot) }
+        .kms mut& => w: do { return w.set_cursor_picture(pixels, width, height, hot) }
     }
 };
 
@@ -572,6 +646,7 @@ Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> 
     switch this*.b {
         .x11 mut& => w: do { return w.display_modes(out) }
         .wayland mut& => w: do { return w.display_modes(out) }
+        .kms mut& => w: do { return w.display_modes(out) }
     }
 };
 
@@ -583,6 +658,7 @@ Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> boo
     switch this*.b {
         .x11 mut& => w: do { return w.fullscreen_mode(mode) }
         .wayland mut& => w: do { return w.fullscreen_mode(mode) }
+        .kms mut& => w: do { return w.fullscreen_mode(mode) }
     }
 };
 
@@ -593,6 +669,7 @@ Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
     switch this*.b {
         .x11 mut& => w: do { return w.notify(n) }
         .wayland mut& => w: do { return w.notify(n) }
+        .kms mut& => w: do { return w.notify(n) }
     }
 };
 
@@ -601,6 +678,7 @@ Window.withdraw := proc(this: *mut Self, id: u32) {
     switch this*.b {
         .x11 mut& => w: do { w.withdraw(id) }
         .wayland mut& => w: do { w.withdraw(id) }
+        .kms mut& => w: do { w.withdraw(id) }
     }
 };
 
@@ -611,6 +689,7 @@ Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
     switch this*.b {
         .x11 mut& => w: do { return w.set_tray(tray) }
         .wayland mut& => w: do { return w.set_tray(tray) }
+        .kms mut& => w: do { return w.set_tray(tray) }
     }
 };
 
@@ -621,6 +700,7 @@ Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) ->
     switch this*.b {
         .x11 mut& => w: do { return w.set_clipboard_items(items) }
         .wayland mut& => w: do { return w.set_clipboard_items(items) }
+        .kms mut& => w: do { return w.set_clipboard_items(items) }
     }
 };
 
@@ -629,6 +709,7 @@ Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> us
     switch this*.b {
         .x11 mut& => w: do { return w.clipboard_kinds(out) }
         .wayland mut& => w: do { return w.clipboard_kinds(out) }
+        .kms mut& => w: do { return w.clipboard_kinds(out) }
     }
 };
 
@@ -638,6 +719,7 @@ Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str)
     switch this*.b {
         .x11 mut& => w: do { return w.clipboard_data(a, kind) }
         .wayland mut& => w: do { return w.clipboard_data(a, kind) }
+        .kms mut& => w: do { return w.clipboard_data(a, kind) }
     }
 };
 
@@ -647,6 +729,7 @@ Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
     switch this*.b {
         .x11 mut& => w: do { return w.set_primary(text) }
         .wayland mut& => w: do { return w.set_primary(text) }
+        .kms mut& => w: do { return w.set_primary(text) }
     }
 };
 
@@ -655,5 +738,6 @@ Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaErr
     switch this*.b {
         .x11 mut& => w: do { return w.primary(a) }
         .wayland mut& => w: do { return w.primary(a) }
+        .kms mut& => w: do { return w.primary(a) }
     }
 };

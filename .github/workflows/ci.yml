@@ -58,11 +58,18 @@ jobs:
           nox run tests/shell_test.nox
           nox run tests/camera_test.nox
           nox run tests/wake_test.nox
+          nox run tests/kms_test.nox
+          nox run tests/mackeys_test.nox
       - name: Cameras (a pretend /dev/video0)
         working-directory: media
         run: |
           cc -shared -fPIC -O2 tests/fake_camera.c -o /tmp/fake_camera.so -ldl
           LD_PRELOAD=/tmp/fake_camera.so nox run tests/camera_test.nox -- live
+      - name: The screen with no desktop (a pretend graphics card)
+        working-directory: media
+        run: |
+          cc -shared -fPIC -O2 tests/fake_drm.c -o /tmp/fake_drm.so -ldl
+          FAKE_DRM_DUMP=/tmp/drm.txt MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- live
       - name: Wayland (a headless Weston)
         working-directory: media
         run: |
