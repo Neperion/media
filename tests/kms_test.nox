@@ -1,0 +1,168 @@
+// The screen without a desktop (platform/kms.nox): the kernel's structs'
+// sizes, a US layout's characters. With `-- live`, a graphics card that is
+// there (tests/fake_drm.c in CI: LD_PRELOAD makes a pretend
+// /dev/dri/card0 and a keyboard-mouse at /dev/input/event5) is opened
+// through media.Window with MEDIA_VIDEO=kms: its mode, what it shows,
+// the keys and the mouse, another mode.
+//
+//     nox run tests/kms_test.nox      (from the library's folder)
+//     cc -shared -fPIC -O2 tests/fake_drm.c -o /tmp/fake_drm.so -ldl
+//     FAKE_DRM_DUMP=/tmp/drm.txt MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- live
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+types := import("../platform/types.nox");
+kms := import("../platform/kms.nox");
+media := import("../media.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+// The kernel's layouts (drm.h, drm_mode.h on 64-bit Linux).
+sizes := proc() {
+    check(kms.ModeInfo.size == 68, f"drm_mode_modeinfo: {kms.ModeInfo.size}");
+    check(kms.CardRes.size == 64, f"drm_mode_card_res: {kms.CardRes.size}");
+    check(kms.GetConnector.size == 80, f"drm_mode_get_connector: {kms.GetConnector.size}");
+    check(kms.Crtc.size == 104, f"drm_mode_crtc: {kms.Crtc.size}");
+    check(kms.CreateDumb.size == 32, f"drm_mode_create_dumb: {kms.CreateDumb.size}");
+};
+
+layout := proc() {
+    check(kms.US_PLAIN[30] == 'a' and kms.US_SHIFT[30] == 'A', "KEY_A");
+    check(kms.US_PLAIN[2] == '1' and kms.US_SHIFT[2] == '!', "KEY_1");
+    check(kms.US_PLAIN[57] == ' ', "the space bar");
+    check(kms.US_PLAIN[40] == '\'' and kms.US_SHIFT[40] == '"', "the quote");
+    check(kms.US_PLAIN[28] == 0, "Enter types nothing (its key says it)");
+};
+
+// "w h first second last" as fake_drm.c writes it.
+shown := proc(path: *[]u8) -> ?[5]u32 {
+    bytes := std.fs.read_file(std.Stream.blocking(), std.heap.allocator, path).ok orelse return null;
+    defer std.heap.allocator.free(bytes);
+    out: [5]u32 = [0, 0, 0, 0, 0];
+    n: usize = 0;
+    i: usize = 0;
+    while i < bytes.len and n < 5 {
+        while i < bytes.len and (bytes[i]* == ' ' or bytes[i]* == '\n') { i += 1 }
+        start := i;
+        while i < bytes.len and bytes[i]* != ' ' and bytes[i]* != '\n' { i += 1 }
+        if i == start { break }
+        base: u32 = 10 if n < 2 else 16;
+        v: u32 = 0;
+        for b: in bytes[start..i] {
+            d := u32.from(b* - '0') if b* <= '9' else u32.from(b* - 'a') + 10;
+            v = v * base + d;
+        }
+        out[n] = v;
+        n += 1;
+    }
+    return out if n == 5 else null;
+};
+
+live := proc() {
+    dump := std.os.getenv("FAKE_DRM_DUMP"&)? orelse "/tmp/drm.txt"&;
+    win: media.Window = undefined;
+    switch media.Window.open(.{ .title = "kms"&, .size = [320, 200] }) {
+        .ok => w: do { win = w }
+        .err => why: do {
+            check(false, f"opened: {why.describe()}");
+            return;
+        }
+    }
+    size := win&.size();
+    check(size[0] == 640 and size[1] == 480, f"the preferred mode: {size[0]} x {size[1]}");
+    a := std.heap.allocator;
+    pixels := a.alloc(u32, 800 * 600).ok orelse return;
+    defer a.free(pixels);
+    for p: in pixels { p* = 0xff123456 }
+    win mut&.present(pixels[0..640 * 480], 640, 480);
+    if shown(dump)? => s: {
+        check(s[0] == 640 and s[1] == 480 and s[2] == 0xff123456 and s[4] == 0xff123456, f"shown: {s[0]} {s[1]} {s[2]} {s[4]}");
+    } else { check(false, "nothing shown") }
+
+    // a smaller picture is stretched over the screen
+    for p: in pixels[0..320 * 240], i: in 0.. { p* = 0xff00ff00 if i % 2 == 0 else 0xff0000ff }
+    win mut&.present(pixels[0..320 * 240], 320, 240);
+    if shown(dump)? => s: {
+        check(s[2] == 0xff00ff00 and s[3] == 0xff00ff00, f"each pixel twice: {s[2]} {s[3]}");
+        check(s[4] == 0xff0000ff, f"the last: {s[4]}");
+    } else { check(false, "nothing shown") }
+
+    // what the pretend keyboard and mouse said
+    events: [32]types.Event = undefined;
+    got := win mut&.poll(events mut&[..]);
+    kinds: [8]u8 = [0].repeat(8);
+    n: usize = 0;
+    for e: in got {
+        switch e* {
+            .focus do { continue }
+            else { }
+        }
+        if n < 8 {
+            switch e* {
+                .key => k: do { kinds[n] = 'K' if k.down else 'k'; check(k.key == .a, f"the key: {k.key}") }
+                .text => ch: do { kinds[n] = 'T'; check(ch == 'a', f"typed {ch}") }
+                .motion => m: do {
+                    kinds[n] = 'M';
+                    check(m.dx == 10.0 and m.dy == 5.0 and m.x == 330.0 and m.y == 245.0, f"moved: {m.x} {m.y} {m.dx} {m.dy}");
+                }
+                .button => b: do { kinds[n] = 'B' if b.down else 'b'; check(b.button == .left and b.x == 330.0, f"the button: {b.button} {b.x}") }
+                .wheel => w: do { kinds[n] = 'W'; check(w.dy == -1.0, f"the wheel: {w.dy}") }
+                else { kinds[n] = '?' }
+            }
+        }
+        n += 1;
+    }
+    check((*str).from_unchecked(kinds&[0..std.math.min(n, 8)]).eq("KTkMBbW"&), f"the events: {(*str).from_unchecked(kinds&[0..std.math.min(n, 8)])}");
+
+    // the pointer is drawn over the picture where the mouse is
+    for p: in pixels[0..640 * 480] { p* = 0xff123456 }
+    win mut&.present(pixels[0..640 * 480], 640, 480);
+
+    modes: [8]types.DisplayMode = undefined;
+    list := win mut&.display_modes(modes mut&[..]);
+    check(list.len == 2, f"modes: {list.len}");
+    check(win mut&.fullscreen_mode(.{ .size = [800, 600] }), "800 x 600");
+    size = win&.size();
+    check(size[0] == 800 and size[1] == 600, f"its size: {size[0]} x {size[1]}");
+    resized := false;
+    for e: in win mut&.poll(events mut&[..]) {
+        switch e* {
+            .resized => r: do { resized = r[0] == 800 and r[1] == 600 }
+            else { }
+        }
+    }
+    check(resized, "a .resized event");
+    for p: in pixels { p* = 0xffabcdef }
+    win mut&.present(pixels[0..800 * 600], 800, 600);
+    if shown(dump)? => s: {
+        check(s[0] == 800 and s[1] == 600 and s[2] == 0xffabcdef and s[4] == 0xffabcdef, f"at 800 x 600: {s[0]} {s[1]} {s[2]} {s[4]}");
+    } else { check(false, "nothing shown") }
+    check(!win mut&.fullscreen_mode(.{ .size = [1024, 768] }), "a mode it hasn't");
+    // a wake ends a wait
+    win&.wake();
+    woken := false;
+    for e: in win mut&.wait(events mut&[..]) {
+        if e* == .woken { woken = true }
+    }
+    check(woken, "wake: .woken");
+    win mut&.close();
+    if shown(dump)? => s: { check(s[0] == 640, "the console's own picture back") }
+};
+
+main := proc() {
+    sizes();
+    layout();
+    args := std.process.args();
+    if args.len > 1 and args[1]*.eq("live"&) {
+        live();
+    }
+    println(f"{failed} failed");
+    if failed > 0 { std.exit(1) }
+};

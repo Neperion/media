@@ -1,0 +1,536 @@
+// macOS's frameworks from Nox: the Objective-C runtime and the C
+// procedures of AppKit, Core Graphics, Core Audio and the rest, found at
+// run time (dlopen and dlsym, which libSystem has), so a program needs no
+// framework flags to link. A message to an object is objc_msgSend cast to
+// the procedure type that message has, as C code does: the `send*`
+// procedures below are the shapes media uses. Nothing here allocates.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+c := import("c");
+
+export {
+    Obj,
+    Sel,
+    Point,
+    Size,
+    Rect,
+    Imp,
+    Imp2,
+    Imp3,
+    add_method2,
+    add_method3,
+    load,
+    loaded,
+    sym,
+    sel,
+    class,
+    send,
+    send_o,
+    send_oo,
+    send_ooo,
+    send_u,
+    send_uu,
+    send_d,
+    send_f,
+    send_ffff,
+    send_p,
+    send_size,
+    send_point,
+    send_rect,
+    send_rect_u,
+    send_rect_o,
+    send_rect_uuu,
+    send_rect_uoo,
+    send_uoou,
+    send_o_point,
+    send_ou,
+    other_event,
+    send_o_size,
+    send_fff,
+    get_u16,
+    get_point_p,
+    responds,
+    get_u,
+    get_i,
+    get_bool,
+    get_d,
+    get_f,
+    get_point,
+    get_size,
+    get_rect,
+    get_u_u,
+    get_o_u,
+    get_bool_o,
+    get_bool_o2,
+    get_o_i,
+    send_ppu,
+    send_op,
+    string,
+    string_of,
+    text_of,
+    release,
+    retain,
+    autorelease,
+    pool_push,
+    pool_pop,
+    make_class,
+    add_method,
+    register_class,
+    url_of,
+    data_of,
+    bytes_of,
+    array_count,
+    array_at,
+    YES,
+    NO,
+}
+
+// An object (an `id`, null for nil) and a selector.
+Obj := ?[*mut]u8;
+Sel := ?[*mut]u8;
+
+// Foundation's NSPoint, NSSize and NSRect (CGFloat is a double).
+Point := struct.ordered { x: f64 = 0.0, y: f64 = 0.0 };
+Size := struct.ordered { width: f64 = 0.0, height: f64 = 0.0 };
+Rect := struct.ordered { origin: Point = .{ }, size: Size = .{ } };
+
+// What media's methods are, to the runtime: `this`, the selector, one
+// object argument (ignored when the message has none). Each returns a
+// machine word: void, BOOL and NSUInteger results all fit it.
+Imp := *proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize;
+
+// The same with two object arguments (delegate methods: the sender, then
+// what happened).
+Imp2 := *proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize;
+
+Imp3 := *proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj, d: Obj) -> usize;
+
+YES: u8 = 1;
+NO: u8 = 0;
+
+RTLD_LAZY: c.int = 1;
+RTLD_GLOBAL: c.int = 8;
+
+extern dlopen: proc(path: ?[*]u8, mode: c.int) -> ?[*mut]u8;
+extern dlsym: proc(handle: ?[*mut]u8, name: [*]u8) -> usize;
+
+// The runtime's procedures, once `load` found them.
+Runtime := struct {
+    ok: bool = false,
+    tried: bool = false,
+    msg: usize = 0,             // objc_msgSend
+    msg_stret: usize = 0,       // objc_msgSend_stret (x86-64: structs returned in memory)
+    get_class: usize = 0,
+    register_name: usize = 0,
+    allocate_pair: usize = 0,
+    register_pair: usize = 0,
+    add: usize = 0,
+    push: usize = 0,
+    pop: usize = 0,
+};
+
+static rt: Runtime = .{ };
+static everything: ?[*mut]u8 = null;   // dlopen(NULL): the program and every library opened global
+
+// The frameworks media uses: loaded once, global, so `sym` finds their
+// procedures and the runtime their classes. False when the runtime isn't
+// there (not macOS, or something very wrong).
+FRAMEWORKS: [12]*str = [
+    "/usr/lib/libobjc.A.dylib\x00"&,
+    "/System/Library/Frameworks/Foundation.framework/Foundation\x00"&,
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\x00"&,
+    "/System/Library/Frameworks/AppKit.framework/AppKit\x00"&,
+    "/System/Library/Frameworks/QuartzCore.framework/QuartzCore\x00"&,
+    "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\x00"&,
+    "/System/Library/Frameworks/Metal.framework/Metal\x00"&,
+    "/System/Library/Frameworks/GameController.framework/GameController\x00"&,
+    "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox\x00"&,
+    "/System/Library/Frameworks/CoreAudio.framework/CoreAudio\x00"&,
+    "/System/Library/Frameworks/IOKit.framework/IOKit\x00"&,
+    "/System/Library/Frameworks/Carbon.framework/Frameworks/HIToolbox.framework/HIToolbox\x00"&,
+];
+
+load := proc() -> bool {
+    if rt.tried { return rt.ok }
+    rt.tried = true;
+    for path: in FRAMEWORKS& {
+        _ = dlopen(path*.ptr, RTLD_LAZY | RTLD_GLOBAL);
+    }
+    everything = dlopen(null, RTLD_LAZY);
+    rt.msg = sym("objc_msgSend\x00"&);
+    rt.msg_stret = sym("objc_msgSend_stret\x00"&);
+    rt.get_class = sym("objc_getClass\x00"&);
+    rt.register_name = sym("sel_registerName\x00"&);
+    rt.allocate_pair = sym("objc_allocateClassPair\x00"&);
+    rt.register_pair = sym("objc_registerClassPair\x00"&);
+    rt.add = sym("class_addMethod\x00"&);
+    rt.push = sym("objc_autoreleasePoolPush\x00"&);
+    rt.pop = sym("objc_autoreleasePoolPop\x00"&);
+    rt.ok = rt.msg != 0 and rt.get_class != 0 and rt.register_name != 0 and rt.allocate_pair != 0 and rt.register_pair != 0 and rt.add != 0 and rt.push != 0 and rt.pop != 0;
+    return rt.ok;
+};
+
+loaded := proc() -> bool {
+    return rt.ok;
+};
+
+// A C procedure (or data) of a loaded framework, by its name ending in a
+// zero byte: its address, 0 when there is none.
+sym := proc(name: *str) -> usize {
+    return dlsym(everything, name.ptr);
+};
+
+// A selector, from its name ending in a zero byte ("setTitle:\x00").
+sel := proc(name: *str) -> Sel {
+    f := (*proc.callconv(.C)(name: [*]u8) -> Sel).from(rt.register_name);
+    return f*(name.ptr);
+};
+
+// A class by its name ending in a zero byte, null when there is none.
+class := proc(name: *str) -> Obj {
+    f := (*proc.callconv(.C)(name: [*]u8) -> Obj).from(rt.get_class);
+    return f*(name.ptr);
+};
+
+// ---- messages, by their shapes
+
+send := proc(o: Obj, name: *str) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> Obj).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+send_o := proc(o: Obj, name: *str, a: Obj) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+send_oo := proc(o: Obj, name: *str, a: Obj, b: Obj) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: Obj) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+send_ooo := proc(o: Obj, name: *str, a: Obj, b: Obj, d: Obj) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: Obj, d: Obj) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d);
+};
+
+// An integer argument: NSInteger, NSUInteger, or a BOOL (YES, NO).
+send_u := proc(o: Obj, name: *str, a: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+send_uu := proc(o: Obj, name: *str, a: usize, b: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: usize, b: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+// A CGFloat (double) argument.
+send_d := proc(o: Obj, name: *str, a: f64) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: f64) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+// A float argument.
+send_f := proc(o: Obj, name: *str, a: f32) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: f32) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+send_ffff := proc(o: Obj, name: *str, a: f64, b: f64, d: f64, e: f64) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: f64, b: f64, d: f64, e: f64) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d, e);
+};
+
+// A C pointer argument.
+send_p := proc(o: Obj, name: *str, a: usize) -> Obj {
+    return send_u(o, name, a);
+};
+
+send_size := proc(o: Obj, name: *str, a: Size) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Size) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+send_point := proc(o: Obj, name: *str, a: Point) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Point) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+send_rect := proc(o: Obj, name: *str, a: Rect) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Rect) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+// setFrame:display: and the like.
+send_rect_u := proc(o: Obj, name: *str, a: Rect, b: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Rect, b: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+send_rect_o := proc(o: Obj, name: *str, a: Rect, b: Obj) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Rect, b: Obj) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+// initWithContentRect:styleMask:backing:defer: and the like.
+send_rect_uuu := proc(o: Obj, name: *str, a: Rect, b: usize, d: usize, e: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Rect, b: usize, d: usize, e: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d, e);
+};
+
+// initWithRect:options:owner:userInfo:
+send_rect_uoo := proc(o: Obj, name: *str, a: Rect, b: usize, d: Obj, e: Obj) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Rect, b: usize, d: Obj, e: Obj) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d, e);
+};
+
+// nextEventMatchingMask:untilDate:inMode:dequeue:
+send_uoou := proc(o: Obj, name: *str, a: usize, b: Obj, d: Obj, e: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: usize, b: Obj, d: Obj, e: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d, e);
+};
+
+send_ou := proc(o: Obj, name: *str, a: Obj, b: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+// An NSEvent of no window (NSEventTypeApplicationDefined and the like), to
+// post: `subtype`, `data1` and `data2` are the poster's.
+other_event := proc(kind: usize, subtype: i16, data1: isize, data2: isize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, kind: usize, at: Point, flags: usize, time: f64, number: isize, context: Obj, subtype: i16, data1: isize, data2: isize) -> Obj).from(rt.msg);
+    name := sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:\x00"&);
+    return f*(class("NSEvent\x00"&), name, kind, Point{ }, 0, 0.0, 0, null, subtype, data1, data2);
+};
+
+send_o_point := proc(o: Obj, name: *str, a: Obj, b: Point) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: Point) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+send_o_size := proc(o: Obj, name: *str, a: Obj, b: Size) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: Size) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b);
+};
+
+// Three float arguments.
+send_fff := proc(o: Obj, name: *str, a: f32, b: f32, d: f32) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: f32, b: f32, d: f32) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d);
+};
+
+// Two C pointers and a count (dictionaryWithObjects:forKeys:count:).
+send_ppu := proc(o: Obj, name: *str, a: usize, b: usize, n: usize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: usize, b: usize, n: usize) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, n);
+};
+
+// An object and a C pointer (setSampleBufferDelegate:queue:).
+send_op := proc(o: Obj, name: *str, a: Obj, b: usize) {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: usize)).from(rt.msg);
+    f*(o, sel(name), a, b);
+};
+
+// ---- results other than objects
+
+// An unsigned short result (keyCode).
+get_u16 := proc(o: Obj, name: *str) -> u16 {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> u16).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+get_point_p := proc(o: Obj, name: *str, a: Point) -> Point {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Point) -> Point).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+// Whether `o` answers the message `name` (newer systems' methods).
+responds := proc(o: Obj, name: *str) -> bool {
+    if o == null { return false }
+    return get_bool_o(o, "respondsToSelector:\x00"&, sel(name));
+};
+
+get_u := proc(o: Obj, name: *str) -> usize {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> usize).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+get_i := proc(o: Obj, name: *str) -> isize {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> isize).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+// A BOOL result (a byte: only its low bits are set).
+get_bool := proc(o: Obj, name: *str) -> bool {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> u8).from(rt.msg);
+    return f*(o, sel(name)) != 0;
+};
+
+get_bool_o := proc(o: Obj, name: *str, a: Obj) -> bool {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj) -> u8).from(rt.msg);
+    return f*(o, sel(name), a) != 0;
+};
+
+get_bool_o2 := proc(o: Obj, name: *str, a: Obj, b: Obj) -> bool {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj, b: Obj) -> u8).from(rt.msg);
+    return f*(o, sel(name), a, b) != 0;
+};
+
+get_o_i := proc(o: Obj, name: *str, a: Obj) -> isize {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj) -> isize).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+get_d := proc(o: Obj, name: *str) -> f64 {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> f64).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+get_f := proc(o: Obj, name: *str) -> f32 {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> f32).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+get_u_u := proc(o: Obj, name: *str, a: usize) -> usize {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: usize) -> usize).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+get_o_u := proc(o: Obj, name: *str, a: Obj) -> usize {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Obj) -> usize).from(rt.msg);
+    return f*(o, sel(name), a);
+};
+
+// Two doubles come back in registers on both machines.
+get_point := proc(o: Obj, name: *str) -> Point {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> Point).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+get_size := proc(o: Obj, name: *str) -> Size {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> Size).from(rt.msg);
+    return f*(o, sel(name));
+};
+
+// Four doubles: in memory on x86-64 (objc_msgSend_stret), in registers on
+// arm64 (objc_msgSend).
+get_rect := proc(o: Obj, name: *str) -> Rect {
+    stret := builtin.target.arch == .x86_64;
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> Rect).from(rt.msg_stret if stret else rt.msg);
+    if o == null { return .{ } }       // (a message to nil returns zeros, but not through _stret on every system)
+    return f*(o, sel(name));
+};
+
+// ---- strings, arrays, memory
+
+// An NSString of `text` (UTF-8), autoreleased.
+string := proc(text: *[]u8) -> Obj {
+    s := send(class("NSString\x00"&), "alloc\x00"&);
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, bytes: [*]u8, len: usize, encoding: usize) -> Obj).from(rt.msg);
+    made := f*(s, sel("initWithBytes:length:encoding:\x00"&), text.ptr, text.len, 4);
+    return autorelease(made);
+};
+
+// The UTF-8 bytes of an NSString, null for nil: they live as long as the
+// autorelease pool around the call.
+string_of := proc(s: Obj) -> ?*[]u8 {
+    if s == null { return null }
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> ?[*]u8).from(rt.msg);
+    p := f*(s, sel("UTF8String\x00"&))? orelse return null;
+    n: usize = 0;
+    while p[n]* != 0 { n += 1 }
+    return p[0..n];
+};
+
+// The same as text (`*str`): NSStrings hold Unicode, so their UTF-8 is good.
+text_of := proc(s: Obj) -> ?*str {
+    bytes := string_of(s)? orelse return null;
+    return (*str).from_unchecked(bytes);
+};
+
+release := proc(o: Obj) {
+    if o != null { _ = send(o, "release\x00"&) }
+};
+
+retain := proc(o: Obj) -> Obj {
+    return send(o, "retain\x00"&);
+};
+
+autorelease := proc(o: Obj) -> Obj {
+    if o == null { return null }
+    return send(o, "autorelease\x00"&);
+};
+
+pool_push := proc() -> usize {
+    f := (*proc.callconv(.C)() -> usize).from(rt.push);
+    return f*();
+};
+
+pool_pop := proc(pool: usize) {
+    f := (*proc.callconv(.C)(pool: usize)).from(rt.pop);
+    f*(pool);
+};
+
+// An NSURL for a file path, autoreleased.
+url_of := proc(path: *[]u8) -> Obj {
+    return send_o(class("NSURL\x00"&), "fileURLWithPath:\x00"&, string(path));
+};
+
+// An NSData copy of `bytes`, autoreleased.
+data_of := proc(bytes: *[]u8) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, bytes: [*]u8, len: usize) -> Obj).from(rt.msg);
+    return f*(class("NSData\x00"&), sel("dataWithBytes:length:\x00"&), bytes.ptr, bytes.len);
+};
+
+// What an NSData holds (as long as it lives), empty for nil.
+bytes_of := proc(data: Obj) -> *[]u8 {
+    if data == null { return []& }
+    n := get_u(data, "length\x00"&);
+    if n == 0 { return []& }
+    f := (*proc.callconv(.C)(o: Obj, s: Sel) -> ?[*]u8).from(rt.msg);
+    p := f*(data, sel("bytes\x00"&))? orelse return []&;
+    return p[0..n];
+};
+
+array_count := proc(a: Obj) -> usize {
+    if a == null { return 0 }
+    return get_u(a, "count\x00"&);
+};
+
+array_at := proc(a: Obj, i: usize) -> Obj {
+    return send_u(a, "objectAtIndex:\x00"&, i);
+};
+
+// ---- classes of media's own
+
+// A new class `name` (ending in a zero byte) under `parent`, to add
+// methods to and then register; null when there is one of that name
+// already (`class` finds it then).
+make_class := proc(parent: *str, name: *str) -> Obj {
+    f := (*proc.callconv(.C)(parent: Obj, name: [*]u8, extra: usize) -> Obj).from(rt.allocate_pair);
+    return f*(class(parent), name.ptr, 0);
+};
+
+// `types`: the method's Objective-C type string ("v@:@": void, self,
+// _cmd, an object), ending in a zero byte.
+add_method := proc(cls: Obj, name: *str, imp: Imp, types: *str) {
+    f := (*proc.callconv(.C)(cls: Obj, s: Sel, imp: Imp, types: [*]u8) -> u8).from(rt.add);
+    _ = f*(cls, sel(name), imp, types.ptr);
+};
+
+add_method2 := proc(cls: Obj, name: *str, imp: Imp2, types: *str) {
+    f := (*proc.callconv(.C)(cls: Obj, s: Sel, imp: Imp2, types: [*]u8) -> u8).from(rt.add);
+    _ = f*(cls, sel(name), imp, types.ptr);
+};
+
+add_method3 := proc(cls: Obj, name: *str, imp: Imp3, types: *str) {
+    f := (*proc.callconv(.C)(cls: Obj, s: Sel, imp: Imp3, types: [*]u8) -> u8).from(rt.add);
+    _ = f*(cls, sel(name), imp, types.ptr);
+};
+
+register_class := proc(cls: Obj) {
+    f := (*proc.callconv(.C)(cls: Obj)).from(rt.register_pair);
+    f*(cls);
+};

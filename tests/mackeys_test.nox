@@ -1,0 +1,46 @@
+// macOS's key codes (platform/mackeys.nox): a few places on the keyboard,
+// and that each key code and each key go both ways. Runs anywhere.
+//
+//     nox run tests/mackeys_test.nox      (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+mackeys := import("../platform/mackeys.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+usage := proc(code: u16) -> u16 {
+    if mackeys.key_of(code)? => k: { return types.Key.tag_of(k) }
+    return 0;
+};
+
+main := proc() {
+    check(usage(0x00) == 4, "kVK_ANSI_A is A");
+    check(usage(0x24) == 40, "kVK_Return is Enter");
+    check(usage(0x35) == 41, "kVK_Escape is Escape");
+    check(usage(0x33) == 42, "kVK_Delete is Backspace");
+    check(usage(0x75) == 0x4c, "kVK_ForwardDelete is Delete");
+    check(usage(0x37) == 0xe3 and usage(0x36) == 0xe7, "the Command keys");
+    check(usage(0x7b) == 0x50 and usage(0x7e) == 0x52, "the arrows");
+    check(usage(0x3f) == 0, "Fn has no key");
+    check(mackeys.key_of(200) == null, "past the table");
+    seen: [256]bool = undefined;
+    std.mem.set(seen mut&[0..256], false);
+    for u: in mackeys.USAGES&, i: in 0.. {
+        if u* == 0 { continue }
+        check(!seen[usize.from(u*)], f"usage {u*} twice");
+        seen[usize.from(u*)] = true;
+        code := mackeys.code_of(types.Key.from(u16.from(u*)))? orelse 999;
+        check(usize.from(code) == i, f"code {i} back: {code}");
+    }
+    check(mackeys.code_of(.a)? orelse 999 == 0, "A back to 0");
+    println(f"{failed} failed");
+    if failed > 0 { std.exit(1) }
+};

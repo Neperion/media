@@ -1,0 +1,314 @@
+// Cameras on macOS: AVFoundation's capture session, its pictures as
+// 32-bit BGRA at the size chosen, handed to a delegate class of media's own
+// on a dispatch queue; the delegate keeps the newest and `frame` copies it
+// out. The privacy setting refusing the program shows as `.denied`.
+std := import("std.nox");
+using std.prelude;
+thread := std.thread;
+atomic := std.atomic;
+types := import("types.nox");
+frames := import("frames.nox");
+objc := import("objc.nox");
+
+export {
+    Camera,
+    cameras,
+}
+
+MediaError := types.MediaError;
+CameraInfo := types.CameraInfo;
+CameraOptions := types.CameraOptions;
+CameraState := types.CameraState;
+Obj := objc.Obj;
+Sel := objc.Sel;
+send := objc.send;
+send_o := objc.send_o;
+class := objc.class;
+string := objc.string;
+
+VIDEO := "vide"&;                       // AVMediaTypeVideo
+BGRA: usize = 0x42475241;               // kCVPixelFormatType_32BGRA
+
+// The session presets and their sizes.
+PRESETS: [5]*str = [
+    "AVCaptureSessionPreset352x288"&,
+    "AVCaptureSessionPreset640x480"&,
+    "AVCaptureSessionPreset1280x720"&,
+    "AVCaptureSessionPreset1920x1080"&,
+    "AVCaptureSessionPreset3840x2160"&,
+];
+SIZES: [5][2]u32 = [[352, 288], [640, 480], [1280, 720], [1920, 1080], [3840, 2160]];
+
+// The video devices, in the system's order (an NSArray).
+devices := proc() -> Obj {
+    return send_o(class("AVCaptureDevice\x00"&), "devicesWithMediaType:\x00"&, string(VIDEO));
+};
+
+info_of := proc(device: Obj, id: usize) -> CameraInfo {
+    info := CameraInfo{ .id = u32.truncate(id) };
+    info mut&.set_name(objc.string_of(send(device, "localizedName\x00"&))? orelse "Camera"&);
+    if objc.responds(device, "position\x00"&) {
+        switch objc.get_i(device, "position\x00"&) {
+            1 do { info.facing = .back }
+            2 do { info.facing = .front }
+            else { }
+        }
+    }
+    return info;
+};
+
+// The cameras there are, into `out`: the filled part (ids are places in
+// the system's list).
+cameras := proc(out: *mut []CameraInfo) -> *mut []CameraInfo {
+    if !objc.load() { return out[0..0] }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    list := devices();
+    n: usize = 0;
+    for i: in 0..objc.array_count(list) {
+        if n == out.len { break }
+        out[n]* = info_of(objc.array_at(list, i), i);
+        n += 1;
+    }
+    return out[0..n];
+};
+
+// What the capture queue shares with the program.
+Shared := struct {
+    width: u32,
+    height: u32,
+    lock: thread.Mutex,
+    pixels: *mut []u32,         // the newest picture
+    fresh: bool = false,
+    status: atomic.Value(u8),   // 0 starting, 1 on
+    delegate: Obj = null,
+};
+
+static open_cameras: [4]?*mut Shared = [null].repeat(4);
+
+// An opened camera.
+Camera := struct {
+    shared: ?*mut Shared = null,
+    session: Obj = null,
+    device: Obj = null,
+    queue: usize = 0,           // the dispatch queue pictures come on
+    about: CameraInfo = .{ },
+    width: u32 = 0,
+    height: u32 = 0,
+};
+
+fail := proc(why: *str) -> Result(MediaError, Camera) {
+    return .{ .err = .{ .camera = why } };
+};
+
+// AVFoundation calls this on the capture queue with each picture.
+picture := proc.callconv(.C)(this: Obj, cmd: Sel, output: Obj, sample: Obj, connection: Obj) -> usize {
+    _ = cmd; _ = output; _ = connection;
+    s: ?*mut Shared = null;
+    for c: in open_cameras& {
+        if c*? => o: {
+            if o*.delegate == this { s = o }
+        }
+    }
+    shared := s? orelse return 0;
+    image_of := objc.sym("CMSampleBufferGetImageBuffer\x00"&);
+    lock_of := objc.sym("CVPixelBufferLockBaseAddress\x00"&);
+    unlock_of := objc.sym("CVPixelBufferUnlockBaseAddress\x00"&);
+    base_of := objc.sym("CVPixelBufferGetBaseAddress\x00"&);
+    row_of := objc.sym("CVPixelBufferGetBytesPerRow\x00"&);
+    width_of := objc.sym("CVPixelBufferGetWidth\x00"&);
+    height_of := objc.sym("CVPixelBufferGetHeight\x00"&);
+    if image_of == 0 or lock_of == 0 or unlock_of == 0 or base_of == 0 or row_of == 0 or width_of == 0 or height_of == 0 { return 0 }
+    image := (*proc.callconv(.C)(b: Obj) -> Obj).from(image_of)*(sample);
+    if image == null { return 0 }
+    if (*proc.callconv(.C)(b: Obj, flags: u64) -> i32).from(lock_of)*(image, 1) != 0 { return 0 }
+    w := (*proc.callconv(.C)(b: Obj) -> usize).from(width_of)*(image);
+    h := (*proc.callconv(.C)(b: Obj) -> usize).from(height_of)*(image);
+    row := (*proc.callconv(.C)(b: Obj) -> usize).from(row_of)*(image);
+    base := (*proc.callconv(.C)(b: Obj) -> ?[*]u8).from(base_of)*(image);
+    ok := false;
+    if base? => at: {
+        if w == usize.from(shared*.width) and h == usize.from(shared*.height) and h > 0 {
+            shared*.lock mut&.lock();
+            ok = frames.bgrx(at[0..row * h], shared*.width, shared*.height, i64.from(row), shared*.pixels);
+            if ok { shared*.fresh = true }
+            shared*.lock mut&.unlock();
+        }
+    }
+    _ = (*proc.callconv(.C)(b: Obj, flags: u64) -> i32).from(unlock_of)*(image, 1);
+    if ok { shared*.status mut&.store(1, .release) }
+    return 0;
+};
+
+make_delegate_class := proc() -> Obj {
+    found := class("NoxMediaCamera\x00"&);
+    if found != null { return found }
+    made := objc.make_class("NSObject\x00"&, "NoxMediaCamera\x00"&);
+    objc.add_method3(made, "captureOutput:didOutputSampleBuffer:fromConnection:\x00"&, picture&, "v@:@@@\x00"&);
+    objc.register_class(made);
+    return made;
+};
+
+// Opens a camera (`options.camera`: an id from `cameras`, null for the
+// first) at the preset size nearest the one asked for.
+Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
+    if !objc.load() { return fail("no AVFoundation"&) }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    devices_class := class("AVCaptureDevice\x00"&);
+    if devices_class == null { return fail("no AVFoundation"&) }
+    list := devices();
+    index := usize.from(options.camera? orelse 0);
+    if index >= objc.array_count(list) { return fail("no such camera"&) }
+    device := objc.array_at(list, index);
+    this := Self{ .about = info_of(device, index) };
+    // the privacy setting: 1 restricted, 2 denied
+    status := objc.get_o_i(devices_class, "authorizationStatusForMediaType:\x00"&, string(VIDEO));
+
+    session := objc.retain(objc.autorelease(send(class("AVCaptureSession\x00"&), "new\x00"&)));
+    if session == null { return fail("no capture session"&) }
+    best: usize = 1;
+    best_far: u64 = 0xffffffffffffffff;
+    for preset: in PRESETS&, i: in 0.. {
+        if !objc.get_bool_o(device, "supportsAVCaptureSessionPreset:\x00"&, string(preset*)) { continue }
+        dw := i64.from(SIZES[i][0]) - i64.from(options.size[0]);
+        dh := i64.from(SIZES[i][1]) - i64.from(options.size[1]);
+        far := u64.from(dw * dw + dh * dh);
+        if far < best_far {
+            best_far = far;
+            best = i;
+        }
+    }
+    this.width = SIZES[best][0];
+    this.height = SIZES[best][1];
+    _ = send_o(session, "setSessionPreset:\x00"&, string(PRESETS[best]));
+
+    input := send_oo(class("AVCaptureDeviceInput\x00"&), "deviceInputWithDevice:error:\x00"&, device, null);
+    if input == null or !objc.get_bool_o(session, "canAddInput:\x00"&, input) {
+        objc.release(session);
+        if status == 1 or status == 2 {
+            // refused: a camera that says so
+            return this.denied();
+        }
+        return fail("the camera is busy or can't be opened"&);
+    }
+    _ = send_o(session, "addInput:\x00"&, input);
+    output := objc.autorelease(send(class("AVCaptureVideoDataOutput\x00"&), "new\x00"&));
+    keys: [3]Obj = [key_named("kCVPixelBufferPixelFormatTypeKey\x00"&, "PixelFormatType"&), key_named("kCVPixelBufferWidthKey\x00"&, "Width"&), key_named("kCVPixelBufferHeightKey\x00"&, "Height"&)];
+    numbers := class("NSNumber\x00"&);
+    values: [3]Obj = [
+        objc.send_u(numbers, "numberWithUnsignedInt:\x00"&, BGRA),
+        objc.send_u(numbers, "numberWithUnsignedInt:\x00"&, usize.from(this.width)),
+        objc.send_u(numbers, "numberWithUnsignedInt:\x00"&, usize.from(this.height)),
+    ];
+    settings := objc.send_ppu(class("NSDictionary\x00"&), "dictionaryWithObjects:forKeys:count:\x00"&, usize.from(values&[0..].ptr), usize.from(keys&[0..].ptr), 3);
+    _ = send_o(output, "setVideoSettings:\x00"&, settings);
+    _ = objc.send_u(output, "setAlwaysDiscardsLateVideoFrames:\x00"&, 1);
+    if !objc.get_bool_o(session, "canAddOutput:\x00"&, output) {
+        objc.release(session);
+        return fail("the camera gives no pictures media can read"&);
+    }
+    _ = send_o(session, "addOutput:\x00"&, output);
+
+    slot := open_cameras.len;
+    for c: in open_cameras&, i: in 0.. {
+        if c* == null and slot == open_cameras.len { slot = i }
+    }
+    a := std.heap.allocator;
+    if slot == open_cameras.len {
+        objc.release(session);
+        return fail("too many cameras open"&);
+    }
+    count := usize.from(this.width) * usize.from(this.height);
+    pixels := a.alloc(u32, count).ok orelse return .out_of_memory;
+    shared := a.create(Shared).ok orelse return .out_of_memory;
+    shared* = .{ .width = this.width, .height = this.height, .lock = thread.Mutex.new(), .pixels = pixels, .status = .{ .raw = 0 } };
+    shared*.delegate = send(make_delegate_class(), "new\x00"&);
+    open_cameras[slot] = shared;
+    queue_create := objc.sym("dispatch_queue_create\x00"&);
+    if queue_create != 0 {
+        this.queue = (*proc.callconv(.C)(label: [*]u8, attributes: usize) -> usize).from(queue_create)*("media.camera\x00"&.ptr, 0);
+    }
+    objc.send_op(output, "setSampleBufferDelegate:queue:\x00"&, shared*.delegate, this.queue);
+    this.shared = shared;
+    this.session = session;
+    this.device = objc.retain(device);
+    _ = send(session, "startRunning\x00"&);
+    return this;
+};
+
+send_oo := objc.send_oo;
+
+// A camera the privacy settings refused: `.denied`, no pictures.
+Camera.denied := proc(this: Self) -> Result(MediaError, Self) {
+    out := this;
+    out.shared = null;
+    out.session = null;
+    out.width = 0;
+    out.height = 0;
+    return out;
+};
+
+// A dictionary key Core Video names, or its value as text.
+key_named := proc(symbol: *str, value: *str) -> Obj {
+    at := objc.sym(symbol);
+    if at != 0 { return (*Obj).from(at)* }
+    return string(value);
+};
+
+Camera.size := proc(this: *Self) -> [2]u32 {
+    return [this*.width, this*.height];
+};
+
+// Where the camera is: `.starting` until the first picture, `.on`,
+// `.denied` (the privacy settings) or `.gone` (unplugged).
+Camera.state := proc(this: *Self) -> CameraState {
+    s := this*.shared? orelse return .denied if this*.session == null else .gone;
+    if this*.device != null and objc.responds(this*.device, "isConnected\x00"&) and !objc.get_bool(this*.device, "isConnected\x00"&) { return .gone }
+    return .on if s*.status&.load(.acquire) == 1 else .starting;
+};
+
+Camera.info := proc(this: *Self) -> CameraInfo {
+    return this*.about;
+};
+
+// The newest picture since the last call, into `pixels` (`size()`'s
+// width x height, 0xFFRRGGBB, rows from the top); false when none came.
+Camera.frame := proc(this: *mut Self, pixels: *mut []u32) -> bool {
+    s := this*.shared? orelse return false;
+    count := usize.from(this*.width) * usize.from(this*.height);
+    if pixels.len < count { return false }
+    s*.lock mut&.lock();
+    defer s*.lock mut&.unlock();
+    if !s*.fresh { return false }
+    std.mem.copy(pixels[0..count], s*.pixels[0..count]);
+    s*.fresh = false;
+    return true;
+};
+
+// Stops the camera and lets it go.
+Camera.close := proc(this: *mut Self) {
+    pool := objc.pool_push();
+    if this*.session != null {
+        _ = send(this*.session, "stopRunning\x00"&);        // (returns once no picture is being handed over)
+        objc.release(this*.session);
+    }
+    objc.release(this*.device);
+    if this*.queue != 0 {
+        release := objc.sym("dispatch_release\x00"&);
+        if release != 0 { (*proc.callconv(.C)(q: usize)).from(release)*(this*.queue) }
+    }
+    if this*.shared? => s: {
+        for c: in open_cameras mut& {
+            if c*? => o: {
+                if o == s { c* = null }
+            }
+        }
+        objc.release(s*.delegate);
+        s*.lock mut&.drop();
+        std.heap.allocator.free(s*.pixels);
+        std.heap.allocator.destroy(s);
+    }
+    objc.pool_pop(pool);
+    this* = .{ };
+};

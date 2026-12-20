@@ -1,0 +1,337 @@
+// Sound out and in on macOS, through Audio Toolbox's audio queues: the
+// queue calls media on a thread of its own for each buffer, and media asks
+// the program's render procedure to fill it (or gives the program's
+// capture procedure what a microphone buffer holds). Devices by name come
+// from Core Audio's objects. Everything is found at run time (objc.sym).
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+objc := import("objc.nox");
+
+export {
+    Speakers,
+    Microphone,
+    sound_devices,
+}
+
+MediaError := types.MediaError;
+SoundOptions := types.SoundOptions;
+Obj := objc.Obj;
+
+// AudioStreamBasicDescription: floats, interleaved
+Format := struct.ordered {
+    rate: f64,
+    id: u32 = 0x6c70636d,                   // 'lpcm'
+    flags: u32 = 1 | 8,                     // float, packed
+    bytes_per_packet: u32,
+    frames_per_packet: u32 = 1,
+    bytes_per_frame: u32,
+    channels: u32,
+    bits: u32 = 32,
+    reserved: u32 = 0,
+};
+
+// AudioQueueBuffer
+Buffer := struct.ordered {
+    capacity: u32,
+    data: [*mut]u8,
+    size: u32,
+    user: usize,
+    descriptions_capacity: u32,
+    descriptions: usize,
+    descriptions_count: u32,
+};
+
+// AudioObjectPropertyAddress
+Address := struct.ordered { selector: u32, scope: u32, element: u32 = 0 };
+
+GLOBAL: u32 = 0x676c6f62;                   // 'glob'
+OUTPUT: u32 = 0x6f757470;                   // 'outp'
+INPUT: u32 = 0x696e7074;                    // 'inpt'
+DEVICES: u32 = 0x64657623;                  // 'dev#'
+DEFAULT_OUTPUT: u32 = 0x644f7574;           // 'dOut'
+DEFAULT_INPUT: u32 = 0x64496e20;            // 'dIn '
+NAME: u32 = 0x6c6e616d;                     // 'lnam'
+UID: u32 = 0x75696420;                      // 'uid '
+STREAMS: u32 = 0x73746d23;                  // 'stm#'
+CURRENT_DEVICE: u32 = 0x61716364;           // 'aqcd' (an audio queue's device, by UID)
+SYSTEM: u32 = 1;
+
+BUFFERS := 3;
+
+Queue := struct {
+    new_output: usize = 0,
+    new_input: usize = 0,
+    allocate: usize = 0,
+    enqueue: usize = 0,
+    start: usize = 0,
+    stop: usize = 0,
+    dispose: usize = 0,
+    set_property: usize = 0,
+    size_of: usize = 0,                     // AudioObjectGetPropertyDataSize
+    data_of: usize = 0,                     // AudioObjectGetPropertyData
+    cf_release: usize = 0,
+};
+
+static q: Queue = .{ };
+
+found := proc() -> bool {
+    if q.new_output != 0 { return true }
+    if !objc.load() { return false }
+    q.new_input = objc.sym("AudioQueueNewInput\x00"&);
+    q.allocate = objc.sym("AudioQueueAllocateBuffer\x00"&);
+    q.enqueue = objc.sym("AudioQueueEnqueueBuffer\x00"&);
+    q.start = objc.sym("AudioQueueStart\x00"&);
+    q.stop = objc.sym("AudioQueueStop\x00"&);
+    q.dispose = objc.sym("AudioQueueDispose\x00"&);
+    q.set_property = objc.sym("AudioQueueSetProperty\x00"&);
+    q.size_of = objc.sym("AudioObjectGetPropertyDataSize\x00"&);
+    q.data_of = objc.sym("AudioObjectGetPropertyData\x00"&);
+    q.cf_release = objc.sym("CFRelease\x00"&);
+    if q.new_input == 0 or q.allocate == 0 or q.enqueue == 0 or q.start == 0 or q.stop == 0 or q.dispose == 0 { return false }
+    q.new_output = objc.sym("AudioQueueNewOutput\x00"&);
+    return q.new_output != 0;
+};
+
+format_of := proc(options: SoundOptions) -> Format {
+    frame := 4 * options.channels;
+    return .{ .rate = f64.from(options.rate), .bytes_per_packet = frame, .bytes_per_frame = frame, .channels = options.channels };
+};
+
+// ---- Core Audio's devices
+
+// A property of an audio object: its size in bytes, 0 when it has none.
+size_of := proc(object: u32, address: Address) -> u32 {
+    if q.size_of == 0 { return 0 }
+    n: u32 = 0;
+    f := (*proc.callconv(.C)(o: u32, a: *Address, qs: u32, qd: usize, size: *mut u32) -> i32).from(q.size_of);
+    if f*(object, address&, 0, 0, n mut&) != 0 { return 0 }
+    return n;
+};
+
+read := proc(object: u32, address: Address, out: [*mut]u8, size: u32) -> bool {
+    if q.data_of == 0 { return false }
+    n := size;
+    f := (*proc.callconv(.C)(o: u32, a: *Address, qs: u32, qd: usize, size: *mut u32, out: [*mut]u8) -> i32).from(q.data_of);
+    return f*(object, address&, 0, 0, n mut&, out) == 0;
+};
+
+// A CFString property (a device's name or UID): its object, to release.
+string_property := proc(object: u32, selector: u32) -> Obj {
+    s: Obj = null;
+    if !read(object, .{ .selector = selector, .scope = GLOBAL }, ([*mut]u8).from(s mut&), 8) { return null }
+    return s;
+};
+
+cf_release := proc(o: Obj) {
+    if o == null or q.cf_release == 0 { return }
+    (*proc.callconv(.C)(o: Obj)).from(q.cf_release)*(o);
+};
+
+// The devices (their object ids) with streams that way.
+devices := proc(out: *mut [64]u32, input: bool) -> usize {
+    all := Address{ .selector = DEVICES, .scope = GLOBAL };
+    bytes := size_of(SYSTEM, all);
+    ids: [64]u32 = undefined;
+    count := std.math.min(usize.from(bytes) / 4, 64);
+    if count == 0 or !read(SYSTEM, all, ([*mut]u8).from(ids mut&[0..].ptr), u32.truncate(count * 4)) { return 0 }
+    n: usize = 0;
+    for id: in ids&[0..count] {
+        if size_of(id*, .{ .selector = STREAMS, .scope = INPUT if input else OUTPUT }) == 0 { continue }
+        out[n]* = id*;
+        n += 1;
+    }
+    return n;
+};
+
+default_device := proc(input: bool) -> u32 {
+    id: u32 = 0;
+    _ = read(SYSTEM, .{ .selector = DEFAULT_INPUT if input else DEFAULT_OUTPUT, .scope = GLOBAL }, ([*mut]u8).from(id mut&), 4);
+    return id;
+};
+
+// The speakers (or microphones) there are, by Core Audio's names.
+sound_devices := proc(out: *mut []types.SoundDevice, input: bool) -> *mut []types.SoundDevice {
+    if out.len == 0 or !found() { return out[0..0] }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    ids: [64]u32 = undefined;
+    count := devices(ids mut&, input);
+    chosen := default_device(input);
+    n: usize = 0;
+    for id: in ids&[0..count] {
+        if n == out.len { break }
+        name := string_property(id*, NAME);
+        out[n]* = .{ .input = input, .default = id* == chosen };
+        out[n].set_name(objc.string_of(name)? orelse "Sound device"&);
+        cf_release(name);
+        n += 1;
+    }
+    return out[0..n];
+};
+
+// The UID of the device whose name holds `words` (that way): a CFString
+// to release, null when none has.
+device_uid := proc(words: *str, input: bool) -> Obj {
+    ids: [64]u32 = undefined;
+    count := devices(ids mut&, input);
+    for id: in ids&[0..count] {
+        name := string_property(id*, NAME);
+        named := false;
+        if objc.string_of(name)? => text: { named = types.names_device(text, words) }
+        cf_release(name);
+        if named { return string_property(id*, UID) }
+    }
+    return null;
+};
+
+// ---- the queues
+
+// What the queue's thread shares with the program.
+Shared := struct {
+    queue: usize = 0,
+    user: usize,
+    channels: usize,
+    frames: usize,
+    running: bool = true,
+};
+
+// The queue to the device `options` names (null: the default one).
+choose_device := proc(queue: usize, options: SoundOptions, input: bool) -> Result(MediaError) {
+    words := options.device? orelse return .ok;
+    uid := device_uid(words, input);
+    if uid == null { return .{ .sound = "no sound device of that name"& } }
+    defer cf_release(uid);
+    if q.set_property == 0 { return .{ .sound = "can't choose a sound device"& } }
+    f := (*proc.callconv(.C)(queue: usize, id: u32, data: *Obj, size: u32) -> i32).from(q.set_property);
+    if f*(queue, CURRENT_DEVICE, uid&, 8) != 0 { return .{ .sound = "the sound device didn't take the queue"& } }
+    return .ok;
+};
+
+// Gives the queue its buffers (filled by `fill` first, for output) and
+// starts it; disposes of it on failure.
+start_queue := proc(shared: *mut Shared, bytes: u32, fill: ?*proc.callconv(.C)(user: usize, queue: usize, buffer: *mut Buffer)) -> Result(MediaError) {
+    allocate := (*proc.callconv(.C)(queue: usize, bytes: u32, out: *mut ?*mut Buffer) -> i32).from(q.allocate);
+    enqueue := (*proc.callconv(.C)(queue: usize, buffer: *mut Buffer, n: u32, d: usize) -> i32).from(q.enqueue);
+    for _ in 0..BUFFERS {
+        buffer: ?*mut Buffer = null;
+        if allocate*(shared*.queue, bytes, buffer mut&) != 0 { return fail(shared, "can't get sound buffers"&) }
+        b := buffer? orelse return fail(shared, "can't get sound buffers"&);
+        if fill? => f: {
+            f*(usize.from(shared), shared*.queue, b);
+        } else {
+            _ = enqueue*(shared*.queue, b, 0, 0);
+        }
+    }
+    start := (*proc.callconv(.C)(queue: usize, at: usize) -> i32).from(q.start);
+    if start*(shared*.queue, 0) != 0 { return fail(shared, "the sound queue didn't start"&) }
+    return .ok;
+};
+
+fail := proc(shared: *mut Shared, why: *str) -> MediaError {
+    _ = (*proc.callconv(.C)(queue: usize, now: u8) -> i32).from(q.dispose)*(shared*.queue, 1);
+    std.heap.allocator.destroy(shared);
+    return .{ .sound = why };
+};
+
+drop_with := proc(shared: *mut Shared, e: MediaError) -> MediaError {
+    _ = fail(shared, ""&);
+    return e;
+};
+
+stop := proc(shared: *mut Shared) {
+    shared*.running = false;
+    _ = (*proc.callconv(.C)(queue: usize, now: u8) -> i32).from(q.stop)*(shared*.queue, 1);
+    _ = (*proc.callconv(.C)(queue: usize, now: u8) -> i32).from(q.dispose)*(shared*.queue, 1);
+    std.heap.allocator.destroy(shared);
+};
+
+// Frames a buffer: the latency asked for, split over the buffers.
+frames_of := proc(options: SoundOptions) -> usize {
+    total := f32.from(options.rate) * std.math.max(options.latency, 0.005);
+    return std.math.clamp(usize.from(total) / BUFFERS, 64, 8192);
+};
+
+// Sound going to the speakers. `render(state, block)` is called on the
+// audio queue's thread for each block of interleaved samples, from -1 to
+// 1, which it must fill: whatever it reads from `state` it must share
+// with the program's own threads safely.
+Speakers := struct {
+    shared: *mut Shared,
+    rate: u32,
+    channels: u32,
+};
+
+with T: type {
+    Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
+        if !found() { return .{ .sound = "no Audio Toolbox"& } }
+        feed := proc.callconv(.C)(user: usize, queue: usize, buffer: *mut Buffer) {
+            s := (*mut Shared).from(user);
+            if !s*.running { return }
+            samples := ([*mut]f32).from(buffer*.data)[0..s*.frames * s*.channels];
+            render((*mut T).from(s*.user), samples);
+            buffer*.size = u32.truncate(samples.len * 4);
+            _ = (*proc.callconv(.C)(queue: usize, buffer: *mut Buffer, n: u32, d: usize) -> i32).from(q.enqueue)*(queue, buffer, 0, 0);
+        };
+        a := std.heap.allocator;
+        shared := a.create(Shared).ok orelse return .out_of_memory;
+        frames := frames_of(options);
+        shared* = .{ .user = usize.from(state), .channels = usize.from(options.channels), .frames = frames };
+        format := format_of(options);
+        new := (*proc.callconv(.C)(format: *Format, call: *proc.callconv(.C)(user: usize, queue: usize, buffer: *mut Buffer), user: usize, run_loop: usize, mode: usize, flags: u32, out: *mut usize) -> i32).from(q.new_output);
+        if new*(format&, feed&, usize.from(shared), 0, 0, 0, shared*.queue mut&) != 0 {
+            a.destroy(shared);
+            return .{ .sound = "the speakers took no sound queue"& };
+        }
+        if choose_device(shared*.queue, options, false).err => e: { return drop_with(shared, e) }
+        try start_queue(shared, u32.truncate(frames * usize.from(options.channels) * 4), feed&);
+        return Self{ .shared = shared, .rate = options.rate, .channels = options.channels };
+    };
+}
+
+// Stops the sound (at once: what is queued is dropped).
+Speakers.close := proc(this: *mut Self) {
+    stop(this*.shared);
+    this* = undefined;
+};
+
+// Sound coming in from a microphone. `capture(state, block)` is called on
+// the audio queue's thread with each block of interleaved samples, from
+// -1 to 1, as they come.
+Microphone := struct {
+    shared: *mut Shared,
+    rate: u32,
+    channels: u32,
+};
+
+with T: type {
+    Microphone.open := proc(options: SoundOptions, state: *mut T, capture: proc(*mut T, *[]f32)) -> Result(MediaError, Self) {
+        if !found() { return .{ .sound = "no Audio Toolbox"& } }
+        heard := proc.callconv(.C)(user: usize, queue: usize, buffer: *mut Buffer, start: usize, packets: u32, descriptions: usize) {
+            _ = start; _ = packets; _ = descriptions;
+            s := (*mut Shared).from(user);
+            if !s*.running { return }
+            n := usize.from(buffer*.size) / 4;
+            capture((*mut T).from(s*.user), ([*]f32).from(buffer*.data)[0..n]);
+            _ = (*proc.callconv(.C)(queue: usize, buffer: *mut Buffer, n: u32, d: usize) -> i32).from(q.enqueue)*(queue, buffer, 0, 0);
+        };
+        a := std.heap.allocator;
+        shared := a.create(Shared).ok orelse return .out_of_memory;
+        frames := frames_of(options);
+        shared* = .{ .user = usize.from(state), .channels = usize.from(options.channels), .frames = frames };
+        format := format_of(options);
+        new := (*proc.callconv(.C)(format: *Format, call: *proc.callconv(.C)(user: usize, queue: usize, buffer: *mut Buffer, start: usize, packets: u32, descriptions: usize), user: usize, run_loop: usize, mode: usize, flags: u32, out: *mut usize) -> i32).from(q.new_input);
+        if new*(format&, heard&, usize.from(shared), 0, 0, 0, shared*.queue mut&) != 0 {
+            a.destroy(shared);
+            return .{ .sound = "no microphone (or no permission to use it)"& };
+        }
+        if choose_device(shared*.queue, options, true).err => e: { return drop_with(shared, e) }
+        try start_queue(shared, u32.truncate(frames * usize.from(options.channels) * 4), null);
+        return Self{ .shared = shared, .rate = options.rate, .channels = options.channels };
+    };
+}
+
+Microphone.close := proc(this: *mut Self) {
+    stop(this*.shared);
+    this* = undefined;
+};

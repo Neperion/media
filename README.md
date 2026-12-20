@@ -1,7 +1,7 @@
 # media
 
 A window, its keyboard, mouse and gamepads, and sound, for Nox programs: on Linux
-(Wayland and X11), Windows and macOS, and in a page. Written in Nox down to each
+(Wayland, X11 or the bare screen), Windows and macOS, and in a page. Written in Nox down to each
 system's own interfaces, with no SDL or other C library in between.
 
 | Where | Window, input | Sound | State |
@@ -10,7 +10,12 @@ system's own interfaces, with no SDL or other C library in between.
 | Linux, BSD (X11) | xcb; gamepads and joysticks through evdev (Linux) | ALSA (to PipeWire or PulseAudio) | works |
 | Page (`--target wasm32-freestanding`) | a canvas, DOM events (`js/media.js`), the Gamepad API | AudioWorklet (`js/media-sound.js`) | works |
 | Windows | Win32 (raw input for captured mice), XInput, HID | WASAPI | works (cross-built with MinGW, tried on Windows) |
-| macOS | AppKit (Objective-C runtime) | Core Audio | later |
+| Linux, no desktop (a console, a kiosk) | the screen through KMS (DRM dumb buffers), keyboards and mice through evdev | ALSA | works on a pretend card (`tests/fake_drm.c`), not tried on a real one |
+| macOS | AppKit, GameController and AVFoundation through the Objective-C runtime | Core Audio (AudioQueue) | compiles and links for Apple silicon and Intel Macs, not run on a Mac yet |
+
+On macOS nothing is linked but the system's libc: the frameworks are
+opened while the program starts (`dlopen`) and their Objective-C classes
+reached through `objc_msgSend` (`platform/objc.nox`).
 
 The system libraries it calls (libwayland-client, libxcb, libasound) are declared in Nox
 (`extern "xcb"`), so building reads no C headers and needs no `--cflag`
@@ -349,6 +354,46 @@ don't change: the same calls and events, with these differences.
   surface they are on; the clipboard is the first window's for all.
 - `present` waits for the compositor's frame callback (what a GPU's
   swap interval of 1 does), a twentieth of a second at most.
+
+### No desktop: the screen itself
+
+On Linux with no X server and no Wayland compositor (a text console, a
+kiosk, a small board), the window is the whole screen: media takes the
+graphics card (`/dev/dri/card0`, KMS) in the mode the screen prefers,
+draws what `present` gives (stretched to the mode when the sizes differ)
+and its own pointer, and gives the console back when the window closes.
+`MEDIA_VIDEO=kms` chooses it even with a desktop there (from another
+console). The user needs to be in the `video` and `input` groups (or
+root), and no other program can hold the card.
+
+- Keys and mice: every keyboard and mouse under `/dev/input` (looked for
+  again every two seconds), `.text` from a US layout; Ctrl+C and SIGTERM
+  come as `.quit`. Gamepads and joysticks as on X11 and Wayland.
+- `display_modes` are the screen's modes; `fullscreen_mode` switches
+  (`.resized` follows). Moving, titles, icons, other windows
+  (`open_window` fails), the tray and dialogs have no meaning here.
+- `handle()` has no surface for a GPU (`gpu` draws on a desktop only).
+- Not yet: other layouts than US, switching consoles (Ctrl+Alt+F2),
+  several screens (the first connected one is used).
+
+### macOS
+
+The same calls on a Mac, through AppKit: windows (dialogs as child
+windows, menus and tooltips above the rest), keys by place (the key codes
+in `platform/mackeys.nox`), the trackpad's precise scrolling, pointer
+shapes, capture, screens and their modes, the pasteboard, open and save
+panels, links, light and dark, power, languages, message boxes, the
+status bar's icon, notifications, the dock's progress, keeping awake;
+gamepads through GameController (lights and player numbers too), sound
+through AudioQueue (devices by name), cameras through AVFoundation;
+`handle()` gives a CAMetalLayer for `gpu`.
+
+- Not yet: input methods (typed characters come as `.text`, dead keys
+  too, nothing is composed), rumble, raw joysticks and force feedback.
+- Not yet run on a Mac: every example and tester is built for
+  `aarch64-macos` and `x86_64-macos` against Apple's headers (as Zig ships
+  them) and linked with `ld64.lld` against libSystem, which is how it was
+  checked.
 
 ### Files: drops, dialogs, links
 
@@ -1022,6 +1067,8 @@ headless Chrome and keeps a picture of it.
 - `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `tools/wayland_protocols.nox`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `tools/keysym_names.nox` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
 - `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`, `platform/waker.nox` (`wake`, `watch_fd`), `platform/v4l2.nox` (cameras; `platform/frames.nox` turns their pictures into pixels): Linux.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
+- `platform/kms.nox`: the screen with no desktop (Linux).
+- `platform/objc.nox` (the Objective-C runtime and the frameworks), `platform/cocoa.nox`, `platform/mackeys.nox`, `platform/coreaudio.nox`, `platform/avcamera.nox` (cameras): macOS.
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/mfcamera.nox` (cameras): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
@@ -1114,6 +1161,12 @@ headless Chrome and keeps a picture of it.
   `-- live` and `tests/fake_camera.c` (an `LD_PRELOAD` pretend
   `/dev/video0`, in CI): opening at three sizes, pictures coming, an
   unplugged camera.
+- `tests/kms_test.nox`: the kernel's structs' sizes, the US layout; with
+  `-- live` and `tests/fake_drm.c` (an `LD_PRELOAD` pretend graphics card
+  and keyboard-mouse, in CI): the mode, what the screen shows (stretched
+  too), keys, text, the mouse and its wheel, another mode, the console's
+  picture back on close.
+- `tests/mackeys_test.nox`: macOS's key codes both ways.
 - `tests/page-camera.mjs`: `examples/camera.nox` in headless Chrome with
   its pretend camera: pictures, the name, a refused camera.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
