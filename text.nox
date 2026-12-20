@@ -18,6 +18,8 @@ raster := import("text/raster.nox");
 atlas := import("text/atlas.nox");
 layout := import("text/layout.nox");
 color := import("text/color.nox");
+shaping := import("text/shape.nox");
+bidi := import("text/bidi.nox");
 system := import("text/system.nox");
 
 export {
@@ -35,6 +37,14 @@ export {
     font_count,
     has_color,
     color_glyph,
+    Shaped,
+    ShapeOptions,
+    shape,
+    script_of,
+    is_rtl_script,
+    BidiRun,
+    bidi_runs,
+    starts_rtl,
     FontKind,
     SystemFont,
     SystemFonts,
@@ -61,6 +71,14 @@ font_count := truetype.font_count;
 ColorBitmap := color.ColorBitmap;
 has_color := color.has_color;
 color_glyph := color.color_glyph;
+Shaped := shaping.Shaped;
+ShapeOptions := shaping.ShapeOptions;
+shape := shaping.shape;
+script_of := shaping.script_of;
+is_rtl_script := shaping.is_rtl_script;
+BidiRun := bidi.BidiRun;
+bidi_runs := bidi.bidi_runs;
+starts_rtl := bidi.starts_rtl;
 FontKind := system.FontKind;
 SystemFont := system.SystemFont;
 SystemFonts := system.SystemFonts;

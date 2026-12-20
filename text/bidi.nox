@@ -1,0 +1,338 @@
+// The order text is drawn in when it mixes right-to-left scripts (Arabic,
+// Hebrew) with left-to-right ones: Unicode's bidirectional algorithm
+// (UAX #9) for one line, as runs of one direction in the order they go on
+// screen, left to right. Each run is shaped on its own (`shape`, `.rtl`
+// when its level is odd), and the runs drawn one after another.
+//
+// Done: the paragraph's direction from its first strong letter, weak types
+// (numbers in Arabic text, separators, marks), neutrals (spaces, signs)
+// from their neighbours, paired brackets, trailing spaces, reordering.
+// Explicit embeddings and isolates (U+202A..202E, U+2066..2069) are taken
+// as neutrals.
+//
+//     runs: List(text.BidiRun) = .{ };
+//     try text.bidi_runs(a, "abc אבג 123"&, null, runs mut&);
+//     // each: .start, .end (bytes), .level (odd: right to left)
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+tables := import("tables.nox");
+
+TextError := types.TextError;
+Bidi := tables.Bidi;
+
+export {
+    BidiRun,
+    bidi_runs,
+    bidi_class,
+    starts_rtl,
+}
+
+BidiRun := struct {
+    start: u32,
+    end: u32,
+    level: u8,
+};
+
+bidi_class := proc(code: u32) -> Bidi {
+    lo: usize = 0;
+    hi := tables.BIDI.len;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        r := tables.BIDI[mid]&;
+        if code < r*.lo { hi = mid } else if code > r*.hi { lo = mid + 1 } else { return r*.kind }
+    }
+    return .l;
+};
+
+// Whether text's first strong letter is right to left (its paragraph direction).
+starts_rtl := proc(text: *[]u8) -> bool {
+    i: usize = 0;
+    while i < text.len {
+        (c:, n:) = next_char(text, i);
+        i += n;
+        k := bidi_class(c);
+        if k == .l { return false }
+        if k == .r or k == .al { return true }
+    }
+    return false;
+};
+
+next_char := proc(text: *[]u8, i: usize) -> (u32, usize) {
+    if std.unicode.utf8_decode(text[i..]).ok => d: {
+        return (d.code_point, d.len);
+    }
+    return (0xfffd, 1);
+};
+
+// One character while its level is worked out.
+C := struct { at: u32, len: u32, code: u32, kind: Bidi, first: Bidi, level: u8 };
+
+// The runs of one line of `text` in the order they are drawn. `rtl`: the
+// paragraph's direction (null: from its first strong letter).
+bidi_runs := proc(a: Allocator, text: *[]u8, rtl: ?bool, out: *mut List(BidiRun)) -> Result(TextError) {
+    cs: List(C) = .{ };
+    defer cs mut&.drop(a);
+    i: usize = 0;
+    while i < text.len {
+        (c:, n:) = next_char(text, i);
+        k := bidi_class(c);
+        // explicit embeddings and isolates: neutrals here
+        if k == .lre or k == .lro or k == .rle or k == .rlo or k == .pdf { k = .bn }
+        if k == .lri or k == .rli or k == .fsi or k == .pdi { k = .on }
+        if cs mut&.append(a, .{ .at = u32.truncate(u64.from(i)), .len = u32.truncate(u64.from(n)), .code = c, .kind = k, .first = k, .level = 0 }) == .err { return .out_of_memory }
+        i += n;
+    }
+    para: u8 = 0;
+    if rtl? => r: { para = 1 if r else 0 } else if starts_rtl(text) { para = 1 }
+    all := cs.elems;
+    n := all.len;
+    if n == 0 { return .ok }
+    sos: Bidi = .r if para == 1 else .l;
+    // W1: marks take the type before them
+    prev := sos;
+    for c: in all {
+        if c*.kind == .nsm { c*.kind = .on if prev == .lri or prev == .rli or prev == .fsi or prev == .pdi else prev }
+        if c*.kind != .bn { prev = c*.kind }
+    }
+    // W2: numbers after Arabic letters are Arabic numbers; W3: AL is R
+    strong := sos;
+    for c: in all {
+        if c*.kind == .en and strong == .al { c*.kind = .an }
+        if c*.kind == .l or c*.kind == .r or c*.kind == .al { strong = c*.kind }
+    }
+    for c: in all { if c*.kind == .al { c*.kind = .r } }
+    // W4: one separator between two numbers of a kind
+    for k: in 1..n {
+        if k + 1 >= n { break }
+        c := all[k];
+        before := kind_before(all, k);
+        after := kind_after(all, k);
+        if c*.kind == .es and before == .en and after == .en { c*.kind = .en }
+        if c*.kind == .cs and before == .en and after == .en { c*.kind = .en }
+        if c*.kind == .cs and before == .an and after == .an { c*.kind = .an }
+    }
+    // W5: terminators (%, $) next to European numbers are numbers
+    k: usize = 0;
+    while k < n {
+        if all[k]*.kind != .et and all[k]*.kind != .bn { k += 1; continue }
+        end := k;
+        while end < n and (all[end]*.kind == .et or all[end]*.kind == .bn) { end += 1 }
+        near := k > 0 and all[k - 1]*.kind == .en or end < n and all[end]*.kind == .en;
+        if near { for m: in k..end { if all[m]*.kind == .et { all[m]*.kind = .en } } }
+        k = end;
+    }
+    // W6: other separators are neutral; W7: numbers after L are L
+    for c: in all { if c*.kind == .es or c*.kind == .et or c*.kind == .cs { c*.kind = .on } }
+    strong = sos;
+    for c: in all {
+        if c*.kind == .en and strong == .l { c*.kind = .l }
+        if c*.kind == .l or c*.kind == .r { strong = c*.kind }
+    }
+    // N0: paired brackets take the direction inside them
+    try brackets(a, all, para, sos);
+    // N1, N2: neutrals between letters of one direction take it; else the paragraph's
+    k = 0;
+    while k < n {
+        if !neutral(all[k]*.kind) { k += 1; continue }
+        end := k;
+        while end < n and neutral(all[end]*.kind) { end += 1 }
+        before := sos if k == 0 else strength(all[k - 1]*.kind);
+        after := sos if end == n else strength(all[end]*.kind);   // (eos is the paragraph's)
+        dir: Bidi = before;
+        if before != after { dir = .r if para == 1 else .l }
+        for m: in k..end { all[m]*.kind = dir }
+        k = end;
+    }
+    // I1, I2: levels
+    for c: in all {
+        level := para;
+        if para == 0 {
+            if c*.kind == .r { level = 1 } else if c*.kind == .an or c*.kind == .en { level = 2 }
+        } else {
+            if c*.kind == .l or c*.kind == .en or c*.kind == .an { level = 2 }
+        }
+        c*.level = level;
+    }
+    // L1: separators and the spaces before them and at the end: the paragraph's
+    trailing := true;
+    k = n;
+    while k > 0 {
+        k -= 1;
+        f := all[k]*.first;
+        if f == .s or f == .b {
+            all[k]*.level = para;
+            trailing = true;
+        } else if f == .ws or f == .bn or f == .lri or f == .rli or f == .fsi or f == .pdi or f == .lre or f == .rle or f == .lro or f == .rlo or f == .pdf {
+            if trailing { all[k]*.level = para }
+        } else {
+            trailing = false;
+        }
+    }
+    // runs, then L2: each run of levels at or above a level reversed, from the highest down
+    start := out*.elems.len;
+    k = 0;
+    while k < n {
+        end := k;
+        while end < n and all[end]*.level == all[k]*.level { end += 1 }
+        last := all[end - 1];
+        if out.append(a, .{ .start = all[k]*.at, .end = last*.at + last*.len, .level = all[k]*.level }) == .err { return .out_of_memory }
+        k = end;
+    }
+    runs := out*.elems[start..];
+    highest: u8 = 0;
+    lowest_odd: u8 = 255;
+    for r: in runs {
+        highest = std.math.max(highest, r*.level);
+        if r*.level & 1 == 1 { lowest_odd = std.math.min(lowest_odd, r*.level) }
+    }
+    level := highest;
+    while level >= lowest_odd and lowest_odd != 255 {
+        m: usize = 0;
+        while m < runs.len {
+            if runs[m]*.level < level { m += 1; continue }
+            end := m;
+            while end < runs.len and runs[end]*.level >= level { end += 1 }
+            lo := m;
+            hi := end;
+            while lo + 1 < hi {
+                hi -= 1;
+                t := runs[lo]*;
+                runs[lo]* = runs[hi]*;
+                runs[hi]* = t;
+                lo += 1;
+            }
+            m = end;
+        }
+        if level == 0 { break }
+        level -= 1;
+    }
+    return .ok;
+};
+
+neutral := proc(k: Bidi) -> bool {
+    return k == .on or k == .ws or k == .s or k == .b or k == .bn or k == .lri or k == .rli or k == .fsi or k == .pdi;
+};
+
+// A resolved type as N1 sees it: numbers count as R.
+strength := proc(k: Bidi) -> Bidi {
+    if k == .en or k == .an { return .r }
+    return k;
+};
+
+kind_before := proc(all: *mut []C, k: usize) -> Bidi {
+    j := k;
+    while j > 0 {
+        j -= 1;
+        if all[j]*.kind != .bn { return all[j]*.kind }
+    }
+    return .on;
+};
+
+kind_after := proc(all: *mut []C, k: usize) -> Bidi {
+    j := k + 1;
+    while j < all.len {
+        if all[j]*.kind != .bn { return all[j]*.kind }
+        j += 1;
+    }
+    return .on;
+};
+
+// The bracket pairs Unicode lists (the common ones): opening, closing.
+PAIRS: [37][2]u32 = [
+    [0x0028, 0x0029], [0x005b, 0x005d], [0x007b, 0x007d], [0x0f3a, 0x0f3b], [0x0f3c, 0x0f3d],
+    [0x2045, 0x2046], [0x207d, 0x207e], [0x208d, 0x208e], [0x2308, 0x2309], [0x230a, 0x230b],
+    [0x2329, 0x232a], [0x2768, 0x2769], [0x276a, 0x276b], [0x276c, 0x276d], [0x276e, 0x276f],
+    [0x2770, 0x2771], [0x2772, 0x2773], [0x2774, 0x2775], [0x27e6, 0x27e7], [0x27e8, 0x27e9],
+    [0x27ea, 0x27eb], [0x2983, 0x2984], [0x2985, 0x2986], [0x3008, 0x3009], [0x300a, 0x300b],
+    [0x300c, 0x300d], [0x300e, 0x300f], [0x3010, 0x3011], [0x3014, 0x3015], [0x3016, 0x3017],
+    [0x3018, 0x3019], [0x301a, 0x301b], [0xff08, 0xff09], [0xff3b, 0xff3d], [0xff5b, 0xff5d],
+    [0xff5f, 0xff60], [0xff62, 0xff63],
+];
+
+// 0: not a bracket; else its pair's number + 1, negative for a closing one.
+bracket := proc(code: u32) -> i32 {
+    for p: in PAIRS[..]&, k: usize in 0.. {
+        if p[0]* == code { return i32.from(k) + 1 }
+        if p[1]* == code { return -(i32.from(k) + 1) }
+    }
+    return 0;
+};
+
+// N0: each pair of brackets (on the same line, original type ON) takes the
+// direction of the paragraph when that is inside it, else the other one
+// when that is inside and before it, else what is before.
+brackets := proc(a: Allocator, all: *mut []C, para: u8, sos: Bidi) -> Result(TextError) {
+    Open := struct { pair: i32, at: usize };
+    stack: List(Open) = .{ };
+    defer stack mut&.drop(a);
+    Pair := struct { open: usize, close: usize };
+    pairs: List(Pair) = .{ };
+    defer pairs mut&.drop(a);
+    for c: in all, k: usize in 0.. {
+        if c*.kind != .on { continue }
+        b := bracket(c*.code);
+        if b > 0 {
+            if stack.elems.len >= 63 { break }
+            if stack mut&.append(a, .{ .pair = b, .at = k }) == .err { return .out_of_memory }
+        } else if b < 0 {
+            // the nearest opening one of its kind; those above it are dropped
+            j := stack.elems.len;
+            while j > 0 {
+                j -= 1;
+                if stack.elems[j]*.pair == -b {
+                    if pairs mut&.append(a, .{ .open = stack.elems[j]*.at, .close = k }) == .err { return .out_of_memory }
+                    stack mut&.truncate(j);
+                    break;
+                }
+            }
+        }
+    }
+    // in the order of their opening brackets
+    for k: in 1..pairs.elems.len {
+        j := k;
+        while j > 0 and pairs.elems[j - 1]*.open > pairs.elems[j]*.open {
+            t := pairs.elems[j]*;
+            pairs.elems[j]* = pairs.elems[j - 1]*;
+            pairs.elems[j - 1]* = t;
+            j -= 1;
+        }
+    }
+    embedding: Bidi = .r if para == 1 else .l;
+    opposite: Bidi = .l if para == 1 else .r;
+    for p: in pairs.elems {
+        found_same := false;
+        found_other := false;
+        for m: in p*.open + 1..p*.close {
+            s := strength(all[m]*.kind);
+            if s == embedding { found_same = true }
+            if s == opposite { found_other = true }
+        }
+        dir: ?Bidi = null;
+        if found_same {
+            dir = embedding;
+        } else if found_other {
+            before := sos;
+            j := p*.open;
+            while j > 0 {
+                j -= 1;
+                s := strength(all[j]*.kind);
+                if s == .l or s == .r { before = s; break }
+            }
+            dir = opposite if before == opposite else embedding;
+        }
+        if dir? => d: {
+            all[p*.open]*.kind = d;
+            all[p*.close]*.kind = d;
+            // marks after a bracket go with it
+            for m: in [p*.open, p*.close] {
+                j := m + 1;
+                while j < all.len and all[j]*.first == .nsm {
+                    all[j]*.kind = d;
+                    j += 1;
+                }
+            }
+        }
+    }
+    return .ok;
+};
