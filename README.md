@@ -22,7 +22,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 |---|---|---|
 | `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF (with its animation), QOI, BMP: read; PNG (stored, not compressed yet), QOI, BMP: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it): read; WAV (16-bit or float): write | works |
-| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking | works |
+| `text.nox` (media.text) | TrueType and OpenType fonts (TrueType or CFF outlines, collections): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
 `media.text`; a program that wants only one of them imports its file
@@ -644,10 +644,37 @@ if atlas.changed { upload(atlas.pixels); atlas.changed = false }
 ```
 
 Fonts with TrueType outlines (.ttf) and with CFF outlines (.otf, Type 2
-charstrings: subroutines, CID-keyed fonts) are read; CFF2 (variable fonts)
-and font collections (.ttc) aren't yet. Kerning comes from the kern table
+charstrings: subroutines, CID-keyed fonts) are read, alone or in a
+collection (.ttc: `text.font_count(bytes)`, `Font.parse_index(bytes, i)`);
+CFF2 (variable fonts) isn't yet. Kerning comes from the kern table
 or from GPOS pair adjustments (its 'kern' feature). A damaged font gives an
 error or draws wrong, never reads outside its bytes (fuzzed in `-O safe`).
+
+Colour glyphs (emoji) come as pictures: PNG bitmaps (CBDT, as Noto Color
+Emoji has them; sbix, as Apple Color Emoji) scaled to the size asked, and
+COLR layers (version 0, as Segoe UI Emoji) drawn in their palette's
+colours. A `ColorAtlas` keeps them as an `Atlas` keeps coverage:
+
+```nox
+if text.has_color(font&) {
+    got := try text.color_glyph(a, font&, g, 32.0, [0, 0, 0, 255]);   // the text's colour, for COLR layers that take it
+    if got? => bm: { /* bm.pixels: red, green, blue, opacity, not premultiplied */ bm mut&.drop(a) }
+}
+colors := try text.ColorAtlas.new(a, 1024, 1024);
+e := try colors mut&.glyph(a, font&, 1, g, 32.0, [0, 0, 0, 255]);  // null: no colour form, draw the outline
+```
+
+The system's fallback fonts, for what a program's font lacks (Chinese,
+Japanese, Korean, emoji, Arabic, Hebrew, Indic, Thai, symbols), are found
+by file name from lists of what Windows, macOS and the usual Linux
+packages ship, best first; nothing but folders is read:
+
+```nox
+fonts := try text.system_fonts(s, a);          // none in a page
+defer fonts mut&.drop(a);
+for f: in fonts.list.elems { /* f.path, f.index (in a .ttc), f.kind */ }
+want := text.font_for(0x4E2D);                 // .cjk: which kind of font a character wants
+```
 
 Drawing is exact-area anti-aliasing (font-rs's method), with no hinting.
 Layout is one glyph per character: no shaping yet (ligatures, Arabic,
@@ -736,7 +763,10 @@ headless Chrome and keeps a picture of it.
   licences beside them) against what fontTools reads (`tests/make_text_refs.py`):
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,
   GPOS kerning; the kern table and composite glyphs with DejaVu Sans, and the
-  whole of Inter, when the system has them.
+  whole of Inter, when the system has them. Collections, CBDT, COLR and sbix
+  glyphs with small fonts `tests/make_color_fonts.py` wrote (two emoji of
+  Noto Color Emoji among them), the colour atlas, `font_for`, and the
+  system's fallback fonts (a big collection when WenQuanYi Zen Hei is there).
 - `tests/pads_test.nox`: gamepad state and evdev's codes, from made-up input;
   joysticks as SDL numbers them (an Xbox 360 pad, a wheel), SDL's guess
   for unmapped pads, a joystick turned into a gamepad.

@@ -1,7 +1,8 @@
 // media.text: fonts read and drawn, in Nox: TrueType and OpenType fonts
-// (TrueType or CFF outlines), glyphs drawn anti-aliased, a glyph atlas,
-// simple line layout. Usable without the rest of the media
-// library.
+// (TrueType or CFF outlines; collections), glyphs drawn anti-aliased,
+// colour glyphs (emoji: CBDT, sbix, COLR), a glyph atlas, simple line
+// layout, the system's fallback fonts found by name. Usable without the
+// rest of the media library.
 //
 //     text := import("media/text.nox");
 //     font := try text.Font.parse(bytes);         // bytes kept as long as the font
@@ -16,6 +17,8 @@ truetype := import("text/truetype.nox");
 raster := import("text/raster.nox");
 atlas := import("text/atlas.nox");
 layout := import("text/layout.nox");
+color := import("text/color.nox");
+system := import("text/system.nox");
 
 export {
     Font,
@@ -25,8 +28,18 @@ export {
     Bitmap,
     Atlas,
     AtlasGlyph,
+    ColorAtlas,
     Metrics,
+    ColorBitmap,
     is_font,
+    font_count,
+    has_color,
+    color_glyph,
+    FontKind,
+    SystemFont,
+    SystemFonts,
+    system_fonts,
+    font_for,
     rasterize,
     metrics,
     width,
@@ -41,8 +54,18 @@ Outline := types.Outline;
 Bitmap := types.Bitmap;
 Atlas := atlas.Atlas;
 AtlasGlyph := atlas.AtlasGlyph;
+ColorAtlas := atlas.ColorAtlas;
 Metrics := layout.Metrics;
 is_font := truetype.is_font;
+font_count := truetype.font_count;
+ColorBitmap := color.ColorBitmap;
+has_color := color.has_color;
+color_glyph := color.color_glyph;
+FontKind := system.FontKind;
+SystemFont := system.SystemFont;
+SystemFonts := system.SystemFonts;
+system_fonts := system.system_fonts;
+font_for := system.font_for;
 rasterize := raster.rasterize;
 metrics := layout.metrics;
 width := layout.width;

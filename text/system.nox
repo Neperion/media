@@ -1,0 +1,230 @@
+// The fonts a system keeps for what a program's own font lacks: Chinese,
+// Japanese and Korean characters, emoji, Arabic, Hebrew, Indic and Thai
+// letters, symbols. They are found by file name, from a list of the fonts
+// each system ships (Windows, macOS, the usual Linux packages), best first,
+// so nothing is read but the folders: a program reads a font when it first
+// needs it. `font_for` says which kind of font a character wants.
+//
+//     fonts := try text.system_fonts(s, a);
+//     defer fonts mut&.drop(a);
+//     for f: in fonts.list.elems { ... f*.path, f*.index, f*.kind ... }
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+fs := std.fs;
+Allocator := std.mem.Allocator;
+
+export {
+    FontKind,
+    SystemFont,
+    SystemFonts,
+    system_fonts,
+    font_for,
+}
+
+// What a fallback font is for.
+FontKind := union {
+    any:,           // many scripts: Latin, Greek, Cyrillic, often Arabic and Hebrew
+    cjk:,           // Chinese characters (and kana, hangul)
+    japanese:,
+    korean:,
+    emoji:,
+    symbols:,
+    arabic:,
+    hebrew:,
+    indic:,
+    thai:,
+};
+
+// A font file found: `index` is the font's in a collection (.ttc).
+SystemFont := struct {
+    path: *mut []u8,
+    index: u32,
+    kind: FontKind,
+};
+
+SystemFonts := struct {
+    list: List(SystemFont) = .{ },
+};
+
+SystemFonts.drop := proc(this: *mut Self, a: Allocator) {
+    for f: in this*.list.elems { a.free(f*.path) }
+    this*.list mut&.drop(a);
+    this* = undefined;
+};
+
+Known := struct { name: *str, index: u32 = 0, kind: FontKind };
+
+// Windows: %WINDIR%\Fonts and the user's own fonts.
+WINDOWS := [
+    Known{ .name = "seguiemj.ttf"&, .kind = .emoji },
+    Known{ .name = "msyh.ttc"&, .kind = .cjk },
+    Known{ .name = "YuGothR.ttc"&, .kind = .japanese },
+    Known{ .name = "meiryo.ttc"&, .kind = .japanese },
+    Known{ .name = "msgothic.ttc"&, .kind = .japanese },
+    Known{ .name = "malgun.ttf"&, .kind = .korean },
+    Known{ .name = "simsun.ttc"&, .kind = .cjk },
+    Known{ .name = "Nirmala.ttc"&, .kind = .indic },
+    Known{ .name = "Nirmala.ttf"&, .kind = .indic },
+    Known{ .name = "LeelawUI.ttf"&, .kind = .thai },
+    Known{ .name = "tahoma.ttf"&, .kind = .thai },
+    Known{ .name = "segoeui.ttf"&, .kind = .any },
+    Known{ .name = "arial.ttf"&, .kind = .any },
+    Known{ .name = "seguisym.ttf"&, .kind = .symbols },
+    Known{ .name = "ebrima.ttf"&, .kind = .any },
+];
+
+// macOS: the system's folders, then the user's.
+MACOS := [
+    Known{ .name = "Apple Color Emoji.ttc"&, .kind = .emoji },
+    Known{ .name = "PingFang.ttc"&, .kind = .cjk },
+    Known{ .name = "Hiragino Sans GB.ttc"&, .kind = .cjk },
+    Known{ .name = "ヒラギノ角ゴシック W3.ttc"&, .kind = .japanese },
+    Known{ .name = "AppleSDGothicNeo.ttc"&, .kind = .korean },
+    Known{ .name = "Kohinoor.ttc"&, .kind = .indic },
+    Known{ .name = "Thonburi.ttc"&, .kind = .thai },
+    Known{ .name = "GeezaPro.ttc"&, .kind = .arabic },
+    Known{ .name = "ArialHB.ttc"&, .kind = .hebrew },
+    Known{ .name = "Helvetica.ttc"&, .kind = .any },
+    Known{ .name = "Arial Unicode.ttf"&, .kind = .any },
+    Known{ .name = "Apple Symbols.ttf"&, .kind = .symbols },
+];
+
+// Linux and other Unix systems: anywhere under the font folders (packages
+// put them in folders of their own).
+UNIX := [
+    Known{ .name = "NotoColorEmoji.ttf"&, .kind = .emoji },
+    Known{ .name = "NotoSansCJK-Regular.ttc"&, .kind = .cjk },
+    Known{ .name = "NotoSansCJKsc-Regular.otf"&, .kind = .cjk },
+    Known{ .name = "NotoSansCJKjp-Regular.otf"&, .kind = .japanese },
+    Known{ .name = "NotoSansCJKkr-Regular.otf"&, .kind = .korean },
+    Known{ .name = "wqy-microhei.ttc"&, .kind = .cjk },
+    Known{ .name = "wqy-zenhei.ttc"&, .kind = .cjk },
+    Known{ .name = "DroidSansFallbackFull.ttf"&, .kind = .cjk },
+    Known{ .name = "ipag.ttf"&, .kind = .japanese },
+    Known{ .name = "ipagp.ttf"&, .kind = .japanese },
+    Known{ .name = "NanumGothic.ttf"&, .kind = .korean },
+    Known{ .name = "UnDotum.ttf"&, .kind = .korean },
+    Known{ .name = "NotoSansArabic-Regular.ttf"&, .kind = .arabic },
+    Known{ .name = "NotoNaskhArabic-Regular.ttf"&, .kind = .arabic },
+    Known{ .name = "NotoSansHebrew-Regular.ttf"&, .kind = .hebrew },
+    Known{ .name = "NotoSansDevanagari-Regular.ttf"&, .kind = .indic },
+    Known{ .name = "NotoSansThai-Regular.ttf"&, .kind = .thai },
+    Known{ .name = "NotoSans-Regular.ttf"&, .kind = .any },
+    Known{ .name = "DejaVuSans.ttf"&, .kind = .any },
+    Known{ .name = "FreeSans.ttf"&, .kind = .any },
+    Known{ .name = "FreeSerif.ttf"&, .kind = .any },
+    Known{ .name = "LiberationSans-Regular.ttf"&, .kind = .any },
+    Known{ .name = "NotoSansSymbols2-Regular.ttf"&, .kind = .symbols },
+    Known{ .name = "NotoSansSymbols-Regular.ttf"&, .kind = .symbols },
+    Known{ .name = "NotoSansMath-Regular.ttf"&, .kind = .symbols },
+];
+
+// The fallback fonts this system has, best first (none in a page: a page
+// gives its own). A folder that can't be read is passed over.
+system_fonts := proc(s: std.Stream, a: Allocator) -> Result(std.Error, SystemFonts) {
+    out := SystemFonts{ };
+    if builtin.target.arch != .wasm32 {     // (the branch isn't compiled for a page)
+        found: List(*mut []u8) = .{ };      // a path per known name, empty when not found
+        defer {
+            for p: in found.elems { if p*.len > 0 { a.free(p*) } }
+            found mut&.drop(a);
+        }
+        known := UNIX[..]&;
+        if builtin.target.os == .windows {
+            known = WINDOWS[..]&;
+        } else if builtin.target.os == .macos {
+            known = MACOS[..]&;
+        }
+        for _ in known { try found mut&.append(a, std.mem.empty(u8)) }
+        if builtin.target.os == .windows {
+            windir := std.os.getenv("WINDIR"&)? orelse "C:\\Windows"&;
+            try look_in(s, a, windir, "\\Fonts"&, known, found mut&, false);
+            if std.os.getenv("LOCALAPPDATA"&)? => local: {
+                try look_in(s, a, local, "\\Microsoft\\Windows\\Fonts"&, known, found mut&, false);
+            }
+        } else if builtin.target.os == .macos {
+            try look_in(s, a, "/System/Library/Fonts"&, ""&, known, found mut&, false);
+            try look_in(s, a, "/System/Library/Fonts/Supplemental"&, ""&, known, found mut&, false);
+            try look_in(s, a, "/Library/Fonts"&, ""&, known, found mut&, false);
+            if std.os.getenv("HOME"&)? => home: {
+                try look_in(s, a, home, "/Library/Fonts"&, known, found mut&, false);
+            }
+        } else {
+            if std.os.getenv("XDG_DATA_HOME"&)? => data: {
+                try look_in(s, a, data, "/fonts"&, known, found mut&, true);
+            } else if std.os.getenv("HOME"&)? => home: {
+                try look_in(s, a, home, "/.local/share/fonts"&, known, found mut&, true);
+            }
+            if std.os.getenv("HOME"&)? => home: {
+                try look_in(s, a, home, "/.fonts"&, known, found mut&, true);
+            }
+            try look_in(s, a, "/usr/local/share/fonts"&, ""&, known, found mut&, true);
+            try look_in(s, a, "/usr/share/fonts"&, ""&, known, found mut&, true);
+        }
+        for p: in found.elems, i: usize in 0.. {
+            if p*.len == 0 { continue }
+            try out.list mut&.append(a, .{ .path = p*, .index = known[i]*.index, .kind = known[i]*.kind });
+            p* = std.mem.empty(u8);     // the list has it now
+        }
+    }
+    return out;
+};
+
+// Notes where the known fonts are in folder `root` + `sub` (and the folders
+// under it, when `deep`); a name found before is kept where it was found.
+look_in := proc(s: std.Stream, a: Allocator, root: *[]u8, sub: *[]u8, known: *[]Known, found: *mut List(*mut []u8), deep: bool) -> Result(std.Error) {
+    dir: List(u8) = .{ };
+    defer dir mut&.drop(a);
+    try dir mut&.extend(a, root);
+    try dir mut&.extend(a, sub);
+    if !deep {
+        for k: in known, i: usize in 0.. {
+            if found*.elems[i]*.len > 0 { continue }
+            path: List(u8) = .{ };
+            try path mut&.extend(a, dir.elems);
+            try path mut&.append(a, std.path.separator);
+            try path mut&.extend(a, k*.name);
+            if fs.exists(s, path.elems) {
+                found*.elems[i]* = try a.dupe(path.elems);
+            }
+            path mut&.drop(a);
+        }
+        return .ok;
+    }
+    info := fs.stat(s, dir.elems);
+    if info == .err or info.ok.kind != .directory { return .ok }
+    w := fs.walk(s, a, dir.elems).ok orelse return .ok;
+    defer w mut&.drop(s);
+    while true {
+        next := w mut&.next(s);
+        if next == .err { return .ok }   // a folder that can't be read ends the walk
+        e := next.ok? orelse break;
+        if e.kind == .directory or e.depth > 6 { continue }
+        for k: in known, i: usize in 0.. {
+            if found*.elems[i]*.len == 0 and e.name.eq(k*.name) {
+                found*.elems[i]* = try a.dupe(e.path);
+            }
+        }
+    }
+    return .ok;
+};
+
+// The kind of font character `code` wants (`any` for most).
+font_for := proc(code: u32) -> FontKind {
+    if code < 0x0590 { return .any }
+    if code <= 0x05ff or code >= 0xfb1d and code <= 0xfb4f { return .hebrew }
+    if code <= 0x06ff or code >= 0x0750 and code <= 0x077f or code >= 0x08a0 and code <= 0x08ff
+        or code >= 0xfb50 and code <= 0xfdff or code >= 0xfe70 and code <= 0xfeff { return .arabic }
+    if code >= 0x0900 and code <= 0x0dff { return .indic }
+    if code >= 0x0e00 and code <= 0x0e7f { return .thai }
+    if code >= 0x1100 and code <= 0x11ff or code >= 0x3130 and code <= 0x318f or code >= 0xac00 and code <= 0xd7af { return .korean }
+    if code >= 0x3040 and code <= 0x30ff or code >= 0x31f0 and code <= 0x31ff { return .japanese }
+    if code >= 0x2e80 and code <= 0x2fdf or code >= 0x3000 and code <= 0x303f or code >= 0x3400 and code <= 0x4dbf
+        or code >= 0x4e00 and code <= 0x9fff or code >= 0xf900 and code <= 0xfaff or code >= 0xff00 and code <= 0xffef
+        or code >= 0x20000 and code <= 0x3ffff { return .cjk }
+    if code >= 0x1f000 and code <= 0x1faff or code >= 0x2600 and code <= 0x27bf or code == 0x200d or code == 0xfe0f
+        or code >= 0x1f1e6 and code <= 0x1f1ff { return .emoji }
+    if code >= 0x2190 and code <= 0x2bff or code >= 0x1d400 and code <= 0x1d7ff { return .symbols }
+    return .any;
+};

@@ -114,12 +114,147 @@ check_kerning := proc(a: Allocator, s: std.Stream, name: *str, path: *str, refs_
     return .ok;
 };
 
+// Font collections and colour glyphs (tests/make_color_fonts.py wrote the fonts).
+check_color := proc(a: Allocator, s: std.Stream) -> Result(Error) {
+    // a collection: two fonts in one file
+    pair := try std.fs.read_file(s, a, "tests/fonts/Go-pair.ttc"&);
+    defer a.free(pair);
+    check(text.font_count(pair) == 2, f"Go-pair.ttc holds {text.font_count(pair)} fonts");
+    regular := text.Font.parse_index(pair, 0).ok orelse panic("collection font 0");
+    bold := text.Font.parse_index(pair, 1).ok orelse panic("collection font 1");
+    third := text.Font.parse_index(pair, 2);
+    check(third != .ok, "a third font in a pair");
+    ra := regular&.glyph_index('A');
+    ba := bold&.glyph_index('A');
+    check(ra == 1 and ba == 1, f"'A' is glyph {ra} and {ba}");
+    check(regular&.advance(ra) == 1366.0 and bold&.advance(ba) == 1479.0, f"'A' advances {regular&.advance(ra)} and {bold&.advance(ba)}");
+    check(!text.has_color(regular&), "Go has no colour glyphs");
+    single := try std.fs.read_file(s, a, "tests/fonts/Go-Regular.ttf"&);
+    defer a.free(single);
+    check(text.font_count(single) == 1, "a single font counts 1");
+
+    // CBDT: PNG bitmaps (Noto Color Emoji's, 136 x 128 at 109 pixels to the em)
+    emoji_bytes := try std.fs.read_file(s, a, "tests/fonts/emoji-cbdt.ttf"&);
+    defer a.free(emoji_bytes);
+    emoji := text.Font.parse(emoji_bytes).ok orelse panic("emoji font");
+    check(text.has_color(emoji&), "the emoji font has colour glyphs");
+    grin := emoji&.glyph_index(0x1F600);
+    check(grin == 2, f"U+1F600 is glyph {grin}");
+    {
+        got := text.color_glyph(a, emoji&, grin, 109.0, [0, 0, 0, 255]).ok orelse panic("colour glyph");
+        if got? => bm: {
+            check(bm.width == 136 and bm.height == 128 and bm.left == 0 and bm.top == -101, f"emoji at 109 px: {bm.width} x {bm.height} at {bm.left}, {bm.top}");
+            yellow: u32 = 0;
+            for i: in 0..usize.from(bm.width * bm.height) {
+                p := bm.pixels[i * 4..i * 4 + 4];
+                if p[0]* > 200 and p[1]* > 150 and p[2]* < 100 and p[3]* > 200 { yellow += 1 }
+            }
+            check(yellow > 136 * 128 / 4, f"emoji at 109 px: {yellow} yellow pixels");
+            bm mut&.drop(a);
+        } else { check(false, "no colour form of U+1F600") }
+        small := text.color_glyph(a, emoji&, grin, 32.0, [0, 0, 0, 255]).ok orelse panic("colour glyph");
+        if small? => bm: {
+            check(bm.width == 40 and bm.height == 38, f"emoji at 32 px: {bm.width} x {bm.height}");
+            bm mut&.drop(a);
+        } else { check(false, "no colour form of U+1F600 at 32 px") }
+    }
+
+    // COLR: "O" in red (palette 0), then "A" over it in the text's colour
+    colr_bytes := try std.fs.read_file(s, a, "tests/fonts/colr-test.ttf"&);
+    defer a.free(colr_bytes);
+    colr := text.Font.parse(colr_bytes).ok orelse panic("COLR font");
+    check(text.has_color(colr&), "the COLR font has colour glyphs");
+    {
+        got := text.color_glyph(a, colr&, colr&.glyph_index('O'), 64.0, [0, 0, 255, 255]).ok orelse panic("colour glyph");
+        if got? => bm: {
+            red: u32 = 0;
+            blue: u32 = 0;
+            for i: in 0..usize.from(bm.width * bm.height) {
+                p := bm.pixels[i * 4..i * 4 + 4];
+                if p[3]* > 250 and p[0]* > 250 and p[2]* < 5 { red += 1 }
+                if p[3]* > 250 and p[2]* > 250 and p[0]* < 5 { blue += 1 }
+            }
+            check(red > 200 and blue > 200, f"COLR glyph: {red} red pixels, {blue} in the text's colour");
+            bm mut&.drop(a);
+        } else { check(false, "no colour form of COLR \"O\"") }
+        plain := text.color_glyph(a, colr&, colr&.glyph_index('B'), 64.0, [0, 0, 255, 255]).ok orelse panic("colour glyph");
+        check(plain == null, "a glyph without layers has no colour form");
+    }
+
+    // sbix: an 8 x 8 PNG at 16 pixels to the em, left half blue, right half green
+    sbix_bytes := try std.fs.read_file(s, a, "tests/fonts/sbix-test.ttf"&);
+    defer a.free(sbix_bytes);
+    sbix := text.Font.parse(sbix_bytes).ok orelse panic("sbix font");
+    {
+        got := text.color_glyph(a, sbix&, sbix&.glyph_index('A'), 32.0, [0, 0, 0, 255]).ok orelse panic("colour glyph");
+        if got? => bm: {
+            check(bm.width == 16 and bm.height == 16, f"sbix glyph at 32 px: {bm.width} x {bm.height}");
+            left := bm.pixels[(5 * 16 + 2) * 4..(5 * 16 + 2) * 4 + 4];
+            right := bm.pixels[(5 * 16 + 13) * 4..(5 * 16 + 13) * 4 + 4];
+            check(left[2]* == 255 and left[1]* == 0 and right[1]* == 255 and right[2]* == 0, f"sbix colours {left[2]*} {right[1]*}");
+            bm mut&.drop(a);
+        } else { check(false, "no colour form of sbix \"A\"") }
+        none := text.color_glyph(a, sbix&, sbix&.glyph_index('B'), 32.0, [0, 0, 0, 255]).ok orelse panic("colour glyph");
+        check(none == null, "an sbix glyph without a picture has no colour form");
+    }
+
+    // a big collection, when this system has it: CJK in both fonts
+    wqy := "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"&;
+    if std.fs.exists(s, wqy) {
+        cjk := try std.fs.read_file(s, a, wqy);
+        defer a.free(cjk);
+        n := text.font_count(cjk);
+        check(n >= 2, f"wqy-zenhei.ttc holds {n} fonts");
+        for i: in 0..n {
+            f := text.Font.parse_index(cjk, i).ok orelse panic("wqy font");
+            g := f&.glyph_index(0x4E2D);
+            check(g != 0 and f&.advance(g) > 0.0, f"wqy font {i}: U+4E2D is glyph {g}");
+        }
+    } else {
+        println("(no WenQuanYi Zen Hei here: a big collection not checked)");
+    }
+
+    // the colour atlas: drawn once, found again; none for a plain glyph
+    {
+        ca := text.ColorAtlas.new(a, 256, 256).ok orelse panic("colour atlas");
+        defer ca mut&.drop(a);
+        first := ca mut&.glyph(a, emoji&, 1, grin, 20.0, [0, 0, 0, 255]).ok orelse panic("colour atlas glyph");
+        again := ca mut&.glyph(a, emoji&, 1, grin, 20.0, [0, 0, 0, 255]).ok orelse panic("colour atlas glyph");
+        check(first != null and again != null and ca.glyphs.count == 1 and ca.changed, "colour atlas holds the emoji once");
+        if first? => e: {
+            mid := (usize.from(u32.from(e.y) + u32.from(e.h) / 2) * 256 + usize.from(u32.from(e.x) + u32.from(e.w) / 2)) * 4;
+            check(e.w == 25 and ca.pixels[mid + 3]* > 200, f"colour atlas emoji {e.w} x {e.h}, opacity {ca.pixels[mid + 3]*}");
+        }
+        plain := ca mut&.glyph(a, colr&, 2, colr&.glyph_index('B'), 20.0, [0, 0, 0, 255]).ok orelse panic("colour atlas glyph");
+        check(plain == null and ca.glyphs.count == 2, "colour atlas: a glyph without a colour form");
+    }
+
+    // which font a character wants, and the system's fallback fonts
+    check(text.font_for('A') == .any and text.font_for(0x4E2D) == .cjk and text.font_for(0x3042) == .japanese
+        and text.font_for(0xD55C) == .korean and text.font_for(0x1F600) == .emoji and text.font_for(0x0627) == .arabic
+        and text.font_for(0x05D0) == .hebrew and text.font_for(0x0915) == .indic and text.font_for(0x0E01) == .thai
+        and text.font_for(0x2192) == .symbols, "font_for");
+    system := try text.system_fonts(s, a);
+    defer system mut&.drop(a);
+    for f: in system.list.elems {
+        check(std.fs.exists(s, f*.path), f"system font {f*.path#s} is there");
+    }
+    if std.fs.exists(s, wqy) {
+        has := false;
+        for f: in system.list.elems { if f*.path.eq(wqy) and f*.kind == .cjk { has = true } }
+        check(has, "wqy-zenhei.ttc is among the system fonts");
+    }
+    println(f"({system.list.elems.len} fallback fonts on this system)");
+    return .ok;
+};
+
 main := proc() -> Result(Error) {
     a := std.heap.allocator;
     s := std.Stream.blocking();
     try check_font(a, s, "Go-Regular"&, "ttf"&);
     try check_font(a, s, "Go-Bold"&, "ttf"&);
     try check_font(a, s, "Inter-Regular-latin"&, "otf"&);
+    try check_color(a, s);
     try check_kerning(a, s, "Inter (Latin)"&, "tests/fonts/Inter-Regular-latin.otf"&, "tests/fonts/Inter-Regular-latin-kern.txt"&);
 
     // kerning from the kern table, composite glyphs

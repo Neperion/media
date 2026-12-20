@@ -7,6 +7,7 @@ using std.prelude;
 types := import("types.nox");
 truetype := import("truetype.nox");
 raster := import("raster.nox");
+color := import("color.nox");
 
 TextError := types.TextError;
 Font := truetype.Font;
@@ -14,6 +15,7 @@ Font := truetype.Font;
 export {
     Atlas,
     AtlasGlyph,
+    ColorAtlas,
 }
 
 // Where a glyph is in the atlas, and where it goes against the pen: its
@@ -93,6 +95,90 @@ Atlas.glyph := proc(this: *mut Self, a: Allocator, font: *Font, font_id: u32, gl
             src := usize.from(row) * usize.from(w);
             dst := usize.from(this*.shelf_y + row) * usize.from(this*.width) + usize.from(this*.shelf_x);
             std.mem.copy(this*.pixels[dst..dst + usize.from(w)], bitmap.pixels[src..src + usize.from(w)]);
+        }
+        this*.shelf_x += w + 1;
+        if h > this*.shelf_h { this*.shelf_h = h }
+        this*.changed = true;
+    }
+    if this*.glyphs mut&.put(a, key, g) == .err { return .out_of_memory }
+    return g;
+};
+
+// An atlas of colour glyphs (emoji): red, green, blue and opacity a pixel,
+// not premultiplied, packed as Atlas packs coverage. A glyph without a
+// colour form is remembered as such, so its outline is drawn instead.
+ColorAtlas := struct {
+    width: u32,
+    height: u32,
+    pixels: *mut []u8,          // 4 bytes a pixel, rows from the top
+    shelf_x: u32 = 1,
+    shelf_y: u32 = 1,
+    shelf_h: u32 = 0,
+    glyphs: HashMap(u64, AtlasGlyph) = .{ },
+    changed: bool = false,
+};
+
+NO_COLOR: u16 = 0xffff;         // AtlasGlyph.x of a glyph without a colour form
+
+ColorAtlas.new := proc(a: Allocator, width: u32, height: u32) -> Result(TextError, Self) {
+    pixels := a.alloc(u8, usize.from(width) * usize.from(height) * 4).ok orelse return .out_of_memory;
+    for p: in pixels { p* = 0 }
+    return Self{ .width = width, .height = height, .pixels = pixels };
+};
+
+ColorAtlas.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.pixels);
+    this*.glyphs mut&.drop(a);
+    this* = undefined;
+};
+
+ColorAtlas.clear := proc(this: *mut Self) {
+    for p: in this*.pixels { p* = 0 }
+    this*.glyphs mut&.clear();
+    this*.shelf_x = 1;
+    this*.shelf_y = 1;
+    this*.shelf_h = 0;
+    this*.changed = true;
+};
+
+// The colour form of glyph `glyph` of `font` at `px` pixels to the em,
+// drawn into the atlas the first time; null when it has none. Its pixels
+// start at byte (y * width + x) * 4. `foreground` is the text's colour,
+// for COLR layers that ask for it.
+ColorAtlas.glyph := proc(this: *mut Self, a: Allocator, font: *Font, font_id: u32, glyph: u32, px: f32, foreground: [4]u8) -> Result(TextError, ?AtlasGlyph) {
+    using u32.wrapping;
+    tint := (u32.from(foreground[0]) * 31 + u32.from(foreground[1])) * 31 + u32.from(foreground[2]) * 7 + u32.from(foreground[3]);
+    key := key_of(font_id, glyph & 0xffff, px) | u64.from(tint & 0xffff) << 16;
+    if this*.glyphs&.get(key)? => g: {
+        if g.x == NO_COLOR { return null }
+        return g;
+    }
+    got := try color.color_glyph(a, font, glyph, px, foreground);
+    if got == null {
+        if this*.glyphs mut&.put(a, key, .{ .x = NO_COLOR, .y = 0, .w = 0, .h = 0, .left = 0, .top = 0 }) == .err { return .out_of_memory }
+        return null;
+    }
+    bm := got?;
+    defer bm mut&.drop(a);
+    g := AtlasGlyph{ .x = 0, .y = 0, .w = 0, .h = 0, .left = i16.from(bm.left), .top = i16.from(bm.top) };
+    if bm.width > 0 and bm.height > 0 {
+        w := bm.width;
+        h := bm.height;
+        if this*.shelf_x + w + 1 > this*.width {
+            this*.shelf_y += this*.shelf_h + 1;
+            this*.shelf_x = 1;
+            this*.shelf_h = 0;
+        }
+        if w + 2 > this*.width or this*.shelf_y + h + 1 > this*.height { return .atlas_full }
+        g.x = u16.from(this*.shelf_x);
+        g.y = u16.from(this*.shelf_y);
+        g.w = u16.from(w);
+        g.h = u16.from(h);
+        row_bytes := usize.from(w) * 4;
+        for row: in 0..h {
+            src := usize.from(row) * row_bytes;
+            dst := (usize.from(this*.shelf_y + row) * usize.from(this*.width) + usize.from(this*.shelf_x)) * 4;
+            std.mem.copy(this*.pixels[dst..dst + row_bytes], bm.pixels[src..src + row_bytes]);
         }
         this*.shelf_x += w + 1;
         if h > this*.shelf_h { this*.shelf_h = h }
