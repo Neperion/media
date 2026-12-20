@@ -4,9 +4,13 @@
 // D-Bus wire format (little-endian), only the types media's users need:
 // integers, booleans, strings, object paths, signatures, arrays, structs,
 // dictionaries and variants. Linux input methods (ibus.nox) speak it.
+// File descriptors ('h') travel with the messages when the bus agrees
+// to pass them (NEGOTIATE_UNIX_FD): a message read keeps the ones it
+// came with until `take_fd`; `call_fds` and `reply_fds` send some.
 std := import("std.nox");
 using std.prelude;
 c := import("c");
+sock := import("sys/socket.h");
 evdev := import("evdev.nox");
 clock := import("clock.nox");
 
@@ -21,6 +25,7 @@ export {
     SIGNAL,
     encode_call,
     encode,
+    encode_fds,
     begin_array,
     end_array,
     entry,
@@ -135,6 +140,12 @@ encode_call := proc(out: *mut Writer, serial: u32, destination: *[]u8, path: *[]
 
 // A whole message of any kind (`reply_to`: 0 for calls and signals).
 encode := proc(out: *mut Writer, kind: u8, serial: u32, reply_to: u32, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8) {
+    encode_fds(out, kind, serial, reply_to, destination, path, interface, member, signature, body, 0);
+};
+
+// The same, for a message sent with `fds` file descriptors (its 'h'
+// values number them from 0).
+encode_fds := proc(out: *mut Writer, kind: u8, serial: u32, reply_to: u32, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8, fds: u32) {
     out.byte('l');
     out.byte(kind);
     out.byte(0);                // flags
@@ -163,6 +174,12 @@ encode := proc(out: *mut Writer, kind: u8, serial: u32, reply_to: u32, destinati
     }
     if destination.len > 0 { field(fields mut&, 6, 's', destination) }
     if signature.len > 0 { field(fields mut&, 8, 'g', signature) }
+    if fds > 0 {
+        fields mut&.align(8);
+        fields mut&.byte(9);
+        fields mut&.signature("u"&);
+        fields mut&.u32(fds);
+    }
     // the fields start at 16 (already 8-aligned): their offsets match
     out.u32(u32.from(fields.bytes.elems.len));
     _ = out*.bytes mut&.extend(std.heap.allocator, fields.bytes.elems);
@@ -327,10 +344,29 @@ Message := struct {
     sender: *[]u8 = ""&,
     signature: *[]u8 = ""&,
     body: *[]u8 = ""&,
+    unix_fds: u32 = 0,                      // how many fds it says came with it
+    fds: [MESSAGE_FDS]c.int = [-1].repeat(MESSAGE_FDS), // those that did (-1: none, or taken)
 };
 
+MESSAGE_FDS: usize = 8;
+
+// Frees the message, closing the fds nobody took.
 Message.free := proc(this: *mut Self) {
+    for f: in this*.fds mut& {
+        if f* >= 0 { _ = close(f*) }
+        f* = -1;
+    }
     std.heap.allocator.free(this*.bytes);
+};
+
+// The fd an 'h' value names (`index`), now the caller's to close; null
+// when it didn't come (or was taken already).
+Message.take_fd := proc(this: *mut Self, index: u32) -> ?c.int {
+    if usize.from(index) >= MESSAGE_FDS { return null }
+    f := this*.fds[usize.from(index)];
+    if f < 0 { return null }
+    this*.fds[usize.from(index)] = -1;
+    return f;
 };
 
 // The body's reader.
@@ -379,6 +415,7 @@ parse := proc(bytes: *mut []u8, out: *mut Message) -> bool {
             5 do { out*.reply_to = r mut&.u32() }
             7 do { out*.sender = r mut&.text() }
             8 do { out*.signature = r mut&.signature() }
+            9 do { out*.unix_fds = r mut&.u32() }
             else { r mut&.skip(kind) }
         }
     }
@@ -399,7 +436,12 @@ Bus := struct {
     kept_count: usize = 0,
     name: [64]u8 = undefined,               // the unique name the bus gave (":1.42")
     name_len: usize = 0,
+    unix_fds: bool = false,                 // the bus passes fds (NEGOTIATE_UNIX_FD)
+    fds: [BUS_FDS]c.int = [-1].repeat(BUS_FDS), // read, not yet a message's
+    fd_count: usize = 0,
 };
+
+BUS_FDS: usize = 32;
 
 // Connects to the bus at `address` ("unix:path=/run/user/1000/bus" or
 // "unix:abstract=...", ';' between ones to try) and says hello.
@@ -436,6 +478,8 @@ Bus.close := proc(this: *mut Self) {
     this*.fd = -1;
     this*.inbox mut&.drop(std.heap.allocator);
     this*.inbox = .{ };
+    for f: in this*.fds&[0..this*.fd_count] { _ = close(f*) }
+    this*.fd_count = 0;
     for k: in this*.kept mut& {
         if k*? => m: {
             copy := m;
@@ -527,7 +571,25 @@ Bus.authenticate := proc(this: *mut Self) -> bool {
         if got >= 2 and answer[got - 2] == '\r' and answer[got - 1] == '\n' { break }
     }
     if got < 2 or !answer&[0..2].eq("OK"&) { return false }
+    // fds with the messages, where the bus can
+    if !this.send("NEGOTIATE_UNIX_FD\r\n"&) { return false }
+    line_end := this.read_line(answer mut&)? orelse return false;
+    this*.unix_fds = answer&[0..line_end].starts_with("AGREE_UNIX_FD"&);
     return this.send("BEGIN\r\n"&);
+};
+
+// One line of the authentication talk into `into` (byte by byte: what
+// follows BEGIN is the bus's); its length before "\r\n".
+Bus.read_line := proc(this: *mut Self, into: *mut [128]u8) -> ?usize {
+    got: usize = 0;
+    while got < into*.len {
+        if !this.wait_readable(1000) { return null }
+        k := read(this*.fd, into[got..].ptr, 1);
+        if k <= 0 { return null }
+        got += 1;
+        if got >= 2 and into[got - 2]* == '\r' and into[got - 1]* == '\n' { return got - 2 }
+    }
+    return null;
 };
 
 Bus.send := proc(this: *mut Self, bytes: *[]u8) -> bool {
@@ -553,6 +615,22 @@ Bus.call := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interface: *[
     defer out mut&.drop();
     encode_call(out mut&, this*.serial, destination, path, interface, member, signature, body);
     if !this.send(out.bytes.elems) {
+        this.close();
+        return 0;
+    }
+    return this*.serial;
+};
+
+// Sends a method call with `fds` going along (its 'h' values number them
+// from 0; they stay the caller's to close); its serial, 0 when the bus is
+// gone or doesn't pass fds.
+Bus.call_fds := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8, fds: *[]c.int) -> u32 {
+    if this*.fd < 0 or !this*.unix_fds or fds.len > MESSAGE_FDS { return 0 }
+    this*.serial += 1;
+    out := Writer{ };
+    defer out mut&.drop();
+    encode_fds(out mut&, CALL, this*.serial, 0, destination, path, interface, member, signature, body, u32.truncate(fds.len));
+    if !this.send_with(out.bytes.elems, fds) {
         this.close();
         return 0;
     }
@@ -590,6 +668,53 @@ Bus.reply := proc(this: *mut Self, to: *Message, signature: *[]u8, body: *[]u8) 
         return false;
     }
     return true;
+};
+
+// Answers the method call `to` with `fds` going along (its 'h' values
+// number them from 0; they stay the caller's to close). False when the
+// bus is gone or doesn't pass fds.
+Bus.reply_fds := proc(this: *mut Self, to: *Message, signature: *[]u8, body: *[]u8, fds: *[]c.int) -> bool {
+    if this*.fd < 0 or !this*.unix_fds or fds.len > MESSAGE_FDS { return false }
+    this*.serial += 1;
+    out := Writer{ };
+    defer out mut&.drop();
+    encode_fds(out mut&, REPLY, this*.serial, to*.serial, to*.sender, ""&, ""&, ""&, signature, body, u32.truncate(fds.len));
+    if !this.send_with(out.bytes.elems, fds) {
+        this.close();
+        return false;
+    }
+    return true;
+};
+
+// Sends `bytes` with `fds` along with the first of them.
+Bus.send_with := proc(this: *mut Self, bytes: *[]u8, fds: *[]c.int) -> bool {
+    if fds.len == 0 { return this.send(bytes) }
+    iov := sock.struct_iovec{ .iov_base = c.void((*mut []u8).unconst(bytes).ptr), .iov_len = bytes.len };
+    control: align(8) [CONTROL_SIZE]u8 = [0].repeat(CONTROL_SIZE);
+    len := CMSG_HEADER + fds.len * 4;
+    put_word(control mut&[0..], 0, u32.truncate(len));
+    put_word(control mut&[0..], 8, u32.from(sock.SOL_SOCKET));
+    put_word(control mut&[0..], 12, u32.from(sock.SCM_RIGHTS));
+    for f: in fds, i: in 0.. { put_word(control mut&[0..], CMSG_HEADER + i * 4, u32.bitcast(f*)) }
+    msg := std.mem.zeroes(sock.struct_msghdr);
+    msg.msg_iov = iov mut&;
+    msg.msg_iovlen = 1;
+    msg.msg_control = c.void(control mut&[0..].ptr);
+    msg.msg_controllen = (len + 7) & ~usize.from(7);
+    k := sock.sendmsg(this*.fd, msg&, sock.MSG_NOSIGNAL);
+    if k <= 0 { return false }
+    return this.send(bytes[usize.from(k)..]);
+};
+
+CMSG_HEADER: usize = 16;                    // struct cmsghdr on 64-bit Linux: len (8), level, type
+CONTROL_SIZE: usize = CMSG_HEADER + BUS_FDS * 4;
+
+put_word := proc(bytes: *mut []u8, at: usize, v: u32) {
+    for k: in 0..4 { bytes[at + k]* = u8.truncate(v >> u32.truncate(k * 8)) }
+};
+
+word_at := proc(bytes: *[]u8, at: usize) -> u32 {
+    return u32.from(bytes[at]*) | u32.from(bytes[at + 1]*) << 8 | u32.from(bytes[at + 2]*) << 16 | u32.from(bytes[at + 3]*) << 24;
 };
 
 // Answers the method call `to` with an error (`name`: e.g.
@@ -661,13 +786,40 @@ Bus.next := proc(this: *mut Self) -> ?Message {
     return null;
 };
 
-// Reads what the socket has into the inbox; false when it closed.
+// Reads what the socket has into the inbox (and the fds that came with
+// it); false when it closed.
 Bus.fill := proc(this: *mut Self) -> bool {
     chunk: [4096]u8 = undefined;
-    k := read(this*.fd, chunk mut&[0..].ptr, chunk.len);
+    iov := sock.struct_iovec{ .iov_base = c.void(chunk mut&[0..].ptr), .iov_len = chunk.len };
+    control: align(8) [CONTROL_SIZE]u8 = [0].repeat(CONTROL_SIZE);
+    msg := std.mem.zeroes(sock.struct_msghdr);
+    msg.msg_iov = iov mut&;
+    msg.msg_iovlen = 1;
+    msg.msg_control = c.void(control mut&[0..].ptr);
+    msg.msg_controllen = CONTROL_SIZE;
+    k := sock.recvmsg(this*.fd, msg mut&, sock.MSG_CMSG_CLOEXEC);
     if k <= 0 {
         this.close();
         return false;
+    }
+    at: usize = 0;
+    used := usize.from(msg.msg_controllen);
+    while at + CMSG_HEADER <= used {
+        len := usize.from(word_at(control&[at..], 0));
+        if len < CMSG_HEADER or at + len > used { break }
+        if word_at(control&[at..], 8) == u32.from(sock.SOL_SOCKET) and word_at(control&[at..], 12) == u32.from(sock.SCM_RIGHTS) {
+            with i: usize = CMSG_HEADER while i + 4 <= len {
+                got := c.int.bitcast(word_at(control&[at..], i));
+                if this*.fd_count < BUS_FDS {
+                    this*.fds[this*.fd_count] = got;
+                    this*.fd_count += 1;
+                } else {
+                    _ = close(got);
+                }
+                i += 4;
+            }
+        }
+        at += (len + 7) & ~usize.from(7);
     }
     _ = this*.inbox mut&.extend(std.heap.allocator, chunk&[0..usize.from(k)]);
     return true;
@@ -692,5 +844,12 @@ Bus.read_message := proc(this: *mut Self) -> ?Message {
         a.free(bytes);
         return null;
     }
+    // its fds came with its first bytes, so they are read by now
+    n := std.math.min(usize.from(m.unix_fds), this*.fd_count);
+    for i: in 0..n {
+        if i < MESSAGE_FDS { m.fds[i] = this*.fds[i] } else { _ = close(this*.fds[i]) }
+    }
+    for i: in n..this*.fd_count { this*.fds[i - n] = this*.fds[i] }
+    this*.fd_count -= n;
     return m;
 };

@@ -1,0 +1,177 @@
+// File descriptors over D-Bus: a reply sent with an fd (`reply_fds`)
+// arrives with it (`take_fd`), on a socket pair as the bus would carry
+// it; a connection whose bus didn't agree to pass fds refuses to send
+// them. Run with a session bus (DBUS_SESSION_BUS_ADDRESS) it also checks
+// that the bus agrees and passes one from one connection to another,
+// with a reply and with a call (`call_fds`).
+//
+//     nox run tests/dbus_fd_test.nox      (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+dbus := import("../platform/dbus.nox");
+
+extern socketpair: proc(domain: c.int, kind: c.int, protocol: c.int, fds: *mut [2]c.int) -> c.int;
+extern pipe: proc(fds: *mut [2]c.int) -> c.int;
+extern read: proc(fd: c.int, buffer: [*mut]u8, size: usize) -> isize;
+extern write: proc(fd: c.int, buffer: [*]u8, size: usize) -> isize;
+extern close: proc(fd: c.int) -> c.int;
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+// Writes "hi" into `fd` and reads it back from `back`.
+passes := proc(fd: c.int, back: c.int) -> bool {
+    _ = write(fd, "hi"&.ptr, 2);
+    got: [2]u8 = [0, 0];
+    return read(back, got mut&[0..].ptr, 2) == 2 and got&[0..].eq("hi"&);
+};
+
+test_socket_pair := proc() {
+    sp: [2]c.int = [-1, -1];
+    check(socketpair(1, 1, 0, sp mut&) == 0, "socketpair");
+    a := dbus.Bus{ .fd = sp[0], .unix_fds = true };
+    b := dbus.Bus{ .fd = sp[1], .unix_fds = true };
+    p: [2]c.int = [-1, -1];
+    check(pipe(p mut&) == 0, "pipe");
+    // b answers a call of a's (serial 7) with the pipe's writing end
+    call := dbus.Message{ .bytes = std.heap.allocator.alloc(u8, 0).ok orelse return, .serial = 7, .sender = ":1.9"& };
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.u32(0);                  // 'h': the first fd
+    sent := [p[1]];
+    check(b mut&.reply_fds(call&, "h"&, body.bytes.elems, sent&[0..]), "reply_fds sends");
+    _ = close(p[1]);                   // the message's copy is the one left
+    std.heap.allocator.free(call.bytes);
+    check(a&.wait_readable(1000) and a mut&.fill(), "the reply comes");
+    got := a mut&.read_message();
+    check(got != null, "and reads");
+    if got? => m: {
+        msg := m;
+        check(msg.kind == dbus.REPLY and msg.reply_to == 7, "a reply to serial 7");
+        check(msg.unix_fds == 1, f"it says one fd came ({msg.unix_fds})");
+        r := msg&.reader();
+        index := r mut&.u32();
+        fd := msg mut&.take_fd(index);
+        check(fd != null, "the fd came with it");
+        check(msg mut&.take_fd(index) == null, "and is taken once");
+        if fd? => f: {
+            check(passes(f, p[0]), "it is the pipe's other end");
+            _ = close(f);
+        }
+        msg mut&.free();
+    }
+    // without the bus's agreement, no fds
+    b.unix_fds = false;
+    call2 := dbus.Message{ .bytes = std.heap.allocator.alloc(u8, 0).ok orelse return, .serial = 8 };
+    check(!b mut&.reply_fds(call2&, "h"&, body.bytes.elems, sent&[0..]), "no fds where the bus didn't agree");
+    std.heap.allocator.free(call2.bytes);
+    _ = close(p[0]);
+    a mut&.close();
+    if b.fd >= 0 { b mut&.close() }
+};
+
+// Two connections to the session bus: one calls the other, which
+// answers with an fd.
+test_session_bus := proc() {
+    address := std.os.getenv("DBUS_SESSION_BUS_ADDRESS"&);
+    if address == null {
+        println("(no session bus: skipped the bus part)");
+        return;
+    }
+    cx := dbus.Bus.connect(address?);
+    cy := dbus.Bus.connect(address?);
+    if cx == null or cy == null {
+        check(false, "connect to the session bus");
+        return;
+    }
+    x := cx?;
+    y := cy?;
+    defer x mut&.close();
+    defer y mut&.close();
+    check(x.unix_fds and y.unix_fds, "the bus agrees to pass fds");
+    p: [2]c.int = [-1, -1];
+    check(pipe(p mut&) == 0, "pipe");
+    serial := x mut&.call(y&.unique_name(), "/test"&, "org.nox.Test"&, "Pipe"&, ""&, ""&);
+    // y answers the call with the pipe's writing end
+    answered := false;
+    for _ in 0..200 {
+        if y mut&.next()? => m: {
+            call := m;
+            if call.kind == dbus.CALL and call.member.eq("Pipe"&) {
+                body := dbus.Writer{ };
+                body mut&.u32(0);
+                sent := [p[1]];
+                answered = y mut&.reply_fds(call&, "h"&, body.bytes.elems, sent&[0..]);
+                body mut&.drop();
+            }
+            call mut&.free();
+            if answered { break }
+            continue;
+        }
+        _ = y&.wait_readable(10);
+    }
+    check(answered, "the call came and was answered");
+    _ = close(p[1]);
+    got := false;
+    for _ in 0..200 {
+        if x mut&.next()? => m: {
+            reply := m;
+            if reply.kind == dbus.REPLY and reply.reply_to == serial {
+                if reply mut&.take_fd(0)? => f: {
+                    got = passes(f, p[0]);
+                    _ = close(f);
+                }
+                reply mut&.free();
+                break;
+            }
+            reply mut&.free();
+            continue;
+        }
+        _ = x&.wait_readable(10);
+    }
+    check(got, "the fd went through the bus");
+    // and the other way: an fd sent with a call
+    q: [2]c.int = [-1, -1];
+    check(pipe(q mut&) == 0, "pipe");
+    body := dbus.Writer{ };
+    body mut&.u32(0);
+    sent := [q[1]];
+    check(x mut&.call_fds(y&.unique_name(), "/test"&, "org.nox.Test"&, "Take"&, "h"&, body.bytes.elems, sent&[0..]) != 0, "call_fds sends");
+    body mut&.drop();
+    _ = close(q[1]);
+    took := false;
+    for _ in 0..200 {
+        if y mut&.next()? => m: {
+            call := m;
+            if call.kind == dbus.CALL and call.member.eq("Take"&) {
+                if call mut&.take_fd(0)? => f: {
+                    took = passes(f, q[0]);
+                    _ = close(f);
+                }
+                call mut&.free();
+                break;
+            }
+            call mut&.free();
+            continue;
+        }
+        _ = y&.wait_readable(10);
+    }
+    check(took, "an fd sent with a call arrives");
+    _ = close(q[0]);
+    _ = close(p[0]);
+};
+
+main := proc() -> u8 {
+    test_socket_pair();
+    test_session_bus();
+    if failed > 0 { return 1 }
+    println("dbus_fd_test: ok");
+    return 0;
+};

@@ -1224,6 +1224,11 @@ headless Chrome and keeps a picture of it.
   icon and its menu as a tray reads them (layout, submenus, choosing,
   the picture, properties, unknown calls) over a socket pair, and what
   the clipboard keeps.
+- `tests/dbus_fd_test.nox`: file descriptors over D-Bus: a reply sent
+  with one arrives with it, taken once, over a socket pair; none sent
+  where the bus didn't agree to pass them; with a session bus
+  (`dbus-run-session`), the bus agrees and passes them between two
+  connections, with a reply and with a call.
 - `tests/camera_test.nox`: YUYV, BGRX (both row orders) and Motion JPEG
   pictures into pixels, which size and format V4L2 asks for; with
   `-- live` and `tests/fake_camera.c` (an `LD_PRELOAD` pretend
