@@ -1,0 +1,321 @@
+// Joysticks tester: every game controller plugged in, raw: its axes as
+// bars, its buttons as numbered lights, its hats as compasses; whether a
+// mapping makes it a gamepad too (SDL_GameControllerDB's lines, built in
+// here), and a wheel's force feedback (a spring, a pull, a shake).
+//
+//     nox run testers/joystick.nox            (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../media.nox");
+ui := import("../../ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+L := kit.LOOK;
+
+// SDL_GameControllerDB, as this library keeps a copy of it (the lines for
+// this platform are taken when the window opens).
+MAPPINGS := builtin.read_file("../mappings/gamecontrollerdb.txt");
+
+App := struct {
+    shell: kit.Shell,
+    picked: media.JoystickId = 0,
+    status: String = .{ },
+    status_color: Color = .{ .r = 0, .g = 0, .b = 0 },
+    status_at: f64 = -10.0,
+    taken: usize = 0,                   // mapping lines taken
+    pressed_at: [media.JOY_BUTTONS]f64 = [-10.0].repeat(media.JOY_BUTTONS),
+    spring: bool = false,
+    // made-up joysticks (`demo`)
+    fake: [2]media.Joystick = [media.Joystick{ .id = 0 }, media.Joystick{ .id = 0 }],
+    // the pictures' boxes
+    title_box: u32 = 0,
+    status_box: u32 = 0,
+    list_box: u32 = 0,
+    view_box: u32 = 0,
+};
+
+App.say := proc(this: *mut Self, f: Format, color: Color) {
+    a := std.heap.allocator;
+    this*.status mut&.clear();
+    _ = this*.status mut&.print(a, f);
+    this*.status_color = color;
+    this*.status_at = this*.shell.now;
+};
+
+App.sticks := proc(this: *Self) -> *[]media.Joystick {
+    if this*.shell.demo { return this*.fake&[..] }
+    return this*.shell.win&.joysticks();
+};
+
+App.current := proc(this: *Self) -> ?*media.Joystick {
+    for j: in this.sticks() {
+        if j*.id == this*.picked { return j }
+    }
+    return null;
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    if s*.frames == 0 {
+        if s*.demo {
+            demo(this);
+        } else {
+            this*.taken = s*.win mut&.add_mappings(MAPPINGS&);
+        }
+    }
+    for e: in s.poll() {
+        switch e* {
+            .joystick_added => id: do {
+                if this*.picked == 0 { this*.picked = id }
+                for j: in s*.win&.joysticks() {
+                    if j*.id == id { this.say(f"{j.name()#s} plugged in", L.good) }
+                }
+            }
+            .joystick_removed => id: do {
+                if this*.picked == id {
+                    this*.picked = 0;
+                    for j: in s*.win&.joysticks() {
+                        if j*.id != id and this*.picked == 0 { this*.picked = j*.id }
+                    }
+                }
+                this.say("Joystick unplugged", L.warn);
+            }
+            .joystick_button => b: do {
+                if b.joystick == this*.picked and b.down and usize.from(b.button) < media.JOY_BUTTONS {
+                    this*.pressed_at[usize.from(b.button)] = s*.now;
+                }
+            }
+            else { }
+        }
+    }
+    s*.animate = this.sticks().len > 0;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+App.force := proc(this: *mut Self, f: media.Force, what: *str) {
+    if this*.shell.demo { return }
+    if this*.shell.win mut&.force(this*.picked, f) {
+        this.say(f"{what#s}", L.accent);
+    } else {
+        this.say("This one can't do that", L.warn);
+    }
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            this*.status_box = s.place("status"&, .{ .width = .{ .fixed = 360.0 }, .height = .grow });
+        });
+        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .{ .fixed = 350.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                u.heading("Plugged in");
+                for j: in this.sticks() {
+                    u.scope(u64.from(j*.id), proc() {
+                        style := u*.theme.primary if j*.id == this*.picked else u*.theme.button;
+                        if u.button_styled(f"{j.name()#s}", style) { this*.picked = j*.id }
+                    });
+                }
+                this*.list_box = s.place("list"&, .{ .width = .grow, .height = .grow });
+            });
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                this*.view_box = s.place("view"&, .{ .width = .grow, .height = .grow });
+                can_force := false;
+                if this.current()? => j: { can_force = j*.can.force }
+                if can_force {
+                    u.row(.{ .width = .grow, .align_y = .center, .gap = 8.0 }, proc() {
+                        u.label("Force feedback");
+                        if u.checkbox("Spring", this*.spring mut&) {
+                            this.force(.{ .spring = .{ .strength = 0.6 if this*.spring else 0.0, .center = 0.0 } }, "Spring on"& if this*.spring else "Spring off"&);
+                        }
+                        if u.button("Pull left") { this.force(.{ .constant = -0.5 }, "Pulling left"&) }
+                        if u.button("Pull right") { this.force(.{ .constant = 0.5 }, "Pulling right"&) }
+                        if u.button("Shake") { this.force(.{ .shake = .{ .strength = 0.5, .frequency = 12.0 } }, "Shaking"&) }
+                        if u.button("Stop") {
+                            this*.spring = false;
+                            this.force(.stop, "Every force off"&);
+                        }
+                    });
+                }
+            });
+        });
+    });
+};
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.icon_badge(t&, 0.0, 4.0, 48.0, .joystick);
+    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Joysticks");
+    if this*.taken > 0 {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, f"Wheels, flight and arcade sticks, pads: raw. {this*.taken} mapping lines make known pads gamepads.");
+    } else {
+        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Wheels, flight and arcade sticks, pads: raw. Pads the browser knows are gamepads too.");
+    }
+};
+
+kind_name := proc(k: media.JoystickKind) -> *str {
+    switch k {
+        .gamepad do { return "Gamepad"& }
+        .wheel do { return "Wheel"& }
+        .flight_stick do { return "Flight stick"& }
+        .throttle do { return "Throttle"& }
+        .arcade_stick do { return "Arcade stick"& }
+        .dance_pad do { return "Dance pad"& }
+        .guitar do { return "Guitar"& }
+        .drums do { return "Drums"& }
+        else { return "Joystick"& }
+    }
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    sr := s.rect_of(this*.status_box);
+    if this*.status&.len() > 0 {
+        st := c.fit(sr, sr.w / k, sr.h / k);
+        fresh := kit.clamp01(1.0 - f32.from(s*.now - this*.status_at) / 1.0);
+        kit.pill(st&, sr.w / k, sr.h / k / 2.0, this*.status.text, this*.status_color, fresh);
+    }
+    lr := s.rect_of(this*.list_box);
+    l := c.fit(lr, lr.w / k, lr.h / k);
+    if this.sticks().len == 0 {
+        l&.label(lr.w / k / 2.0, 40.0, 13.0, .regular, L.faint, .center, "None yet");
+    }
+    vr := s.rect_of(this*.view_box);
+    v := c.fit(vr, vr.w / k, vr.h / k);
+    vw := vr.w / k;
+    vh := vr.h / k;
+    if this.current()? => j: {
+        draw_stick(this, v&, j, vw, vh);
+    } else {
+        kit.message(v&, vw / 2.0, vh / 2.0, "Plug in a controller"&, "a wheel, a stick, a pad: anything the system calls a joystick"&);
+    }
+};
+
+draw_stick := proc(this: *mut App, v: *Canvas, j: *media.Joystick, vw: f32, vh: f32) {
+    s := this*.shell&;
+    // who it is
+    _ = v.bytes(0.0, 22.0, 20.0, .bold, L.text, j.name());
+    guid: [32]u8 = undefined;
+    tag := kind_name(j*.kind);
+    known := false;
+    for g: in j*.guid& { if g* != 0 { known = true } }
+    if known {
+        v.label(0.0, 44.0, 12.5, .regular, L.dim, .left, f"{tag#s} · {j*.vendor#04x}:{j*.product#04x} · GUID {j.guid_text(guid mut&)#s}");
+    } else {
+        v.label(0.0, 44.0, 12.5, .regular, L.dim, .left, f"{tag#s} · {j*.vendor#04x}:{j*.product#04x}");
+    }
+    pad_text: *str = "A gamepad too: a mapping says which button is which"& if j*.pad != 0 else "Not a gamepad: no mapping names it"&;
+    v.label(0.0, 64.0, 12.5, .regular, L.good if j*.pad != 0 else L.faint, .left, pad_text*);
+    // the axes: bars from the middle
+    y: f32 = 96.0;
+    v.label(0.0, y, 13.0, .bold, L.text, .left, f"Axes ({j*.axis_count})");
+    y += 18.0;
+    half := vw / 2.0 - 12.0;
+    for a: in 0..j*.axis_count {
+        col: f32 = 0.0 if a % 2 == 0 else half + 24.0;
+        row := y + f32.from(a / 2) * 26.0;
+        value := j*.axes[a];
+        v.label(col, row + 7.0, 12.0, .regular, L.dim, .left, f"{a}");
+        bx := col + 22.0;
+        bw := half - 22.0 - 52.0;
+        v.rect(bx, row, bw, 14.0, 7.0, L.well);
+        mid := bx + bw / 2.0;
+        end := mid + value * bw / 2.0;
+        v.rect_fade(kit.minf(mid, end), row, kit.maxf(kit.absf(end - mid), 2.0), 14.0, 7.0, kit.rgb(0x8db3ff), L.accent);
+        v.rect(mid - 0.5, row - 2.0, 1.0, 18.0, 0.0, L.faint);
+        v.label(col + half, row + 7.0, 12.0, .bold, L.text, .right, f"{value#+.2}");
+    }
+    y += f32.from((j*.axis_count + 1) / 2) * 26.0 + 14.0;
+    // the hats: compasses
+    if j*.hat_count > 0 {
+        v.label(0.0, y, 13.0, .bold, L.text, .left, f"Hats ({j*.hat_count})");
+        y += 16.0;
+        for h: in 0..j*.hat_count {
+            cx := 34.0 + f32.from(h) * 84.0;
+            cy := y + 32.0;
+            bits := j*.hats[h];
+            v.circle(cx, cy, 30.0, L.well);
+            dirs: [4][2]f32 = [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+            for d: in dirs&, i: in 0.. {
+                on := bits & (u8.from(1) << u3.truncate(i)) != 0;
+                px := cx + d*[0] * 18.0;
+                py := cy + d*[1] * 18.0;
+                if on { v.glow(px, py, 7.0, 8.0, L.accent.fade(0.6)) }
+                v.circle(px, py, 7.0, L.accent if on else L.part);
+            }
+            v.label(cx, cy + 44.0, 11.5, .regular, L.dim, .center, f"hat {h}");
+        }
+        y += 90.0;
+    }
+    // the buttons: numbered lights, a flash when pressed
+    v.label(0.0, y, 13.0, .bold, L.text, .left, f"Buttons ({j*.button_count})");
+    y += 14.0;
+    per := usize.from(kit.maxf(1.0, (vw + 6.0) / 38.0));
+    for b: in 0..j*.button_count {
+        x := f32.from(b % per) * 38.0;
+        top := y + f32.from(b / per) * 38.0;
+        if top + 32.0 > vh { break }
+        down := j*.buttons[b];
+        since := f32.from(s*.now - this*.pressed_at[b]);
+        if since < 0.6 { v.glow(x + 16.0, top + 16.0, 14.0, 10.0, L.accent.fade(0.5 * (1.0 - since / 0.6))) }
+        v.rect(x, top, 32.0, 32.0, 9.0, L.accent if down else L.part);
+        v.frame(x, top, 32.0, 32.0, 9.0, 1.0, L.part_edge);
+        v.label(x + 16.0, top + 16.0, 12.0, .bold, kit.rgb(0xffffff) if down else L.dim, .center, f"{b}");
+    }
+};
+
+// What `N picture.png demo` shows: a racing wheel turning, its pedals
+// pressed, a button and the hat held; and a pad beside it.
+demo := proc(this: *mut App) {
+    w := media.Joystick{ .id = 1, .kind = .wheel, .vendor = 0x046d, .product = 0xc24f, .button_count = 25, .axis_count = 4, .hat_count = 1 };
+    name := "Logitech G29 Driving Force Racing Wheel"&;
+    for b: in name, i: in 0.. { w.name_bytes[i] = b* }
+    w.name_len = name.len;
+    w.guid = [0x03, 0x00, 0x8e, 0x6a, 0x6d, 0x04, 0, 0, 0x4f, 0xc2, 0, 0, 0x11, 0x01, 0, 0];
+    w.axes[0] = -0.32;
+    w.axes[1] = -1.0;
+    w.axes[2] = 0.64;
+    w.axes[3] = -0.88;
+    w.buttons[4] = true;
+    w.buttons[19] = true;
+    w.hats[0] = media.HAT_UP | media.HAT_RIGHT;
+    w.can.force = true;
+    p := media.Joystick{ .id = 2, .kind = .gamepad, .pad = 1, .vendor = 0x0079, .product = 0x0006, .button_count = 12, .axis_count = 5, .hat_count = 1 };
+    pname := "DragonRise Generic USB Joystick"&;
+    for b: in pname, i: in 0.. { p.name_bytes[i] = b* }
+    p.name_len = pname.len;
+    this*.fake = [w, p];
+    this*.picked = 1;
+    this*.taken = 757;
+    this*.pressed_at[19] = this*.shell.now;
+    this.say("Logitech G29 Driving Force Racing Wheel plugged in", L.good);
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Joysticks"&, [1080, 720])? orelse return 1 };
+    media.run(app mut&, App.step);
+    return 0;
+};

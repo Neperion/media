@@ -23,6 +23,7 @@ export {
     smin,
     length,
     clamp01,
+    absf,
     smooth,
     Icon,
     card,
@@ -52,6 +53,7 @@ sd_triangle := canvas.sd_triangle;
 smin := canvas.smin;
 length := canvas.length;
 clamp01 := canvas.clamp01;
+absf := canvas.absf;
 smooth := canvas.smooth;
 Icon := parts.Icon;
 card := parts.card;

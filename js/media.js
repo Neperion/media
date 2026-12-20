@@ -46,6 +46,8 @@ const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESI
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
 const PAD_BUTTON = [0, 1, 2, 3, 9, 10, -1, -1, 4, 6, 7, 8, 11, 12, 13, 14, 5, 15];
 const PAD_ADDED = 1, PAD_REMOVED = 2, PAD_BUTTON_EVENT = 3, PAD_AXIS = 4;
+// every gamepad is a joystick too: its buttons and axes as the browser numbers them
+const JOY_ADDED = 5, JOY_REMOVED = 6, JOY_BUTTON = 7, JOY_AXIS = 8;
 
 // A Gamepad API id as the pad's name and its USB numbers (vendor << 16 |
 // product, 0 when not said): Chrome writes "Joy-Con L+R (STANDARD GAMEPAD
@@ -256,6 +258,9 @@ export class Media {
                     new Uint8Array(self.memory.buffer, out >>> 0, n).set(bytes.subarray(0, n));
                     return n;
                 },
+                media_pad_standard(index) {
+                    return self.padsSeen[index]?.standard ? 1 : 0;
+                },
                 media_pad_can_rumble(index) {
                     return self.padsSeen[index]?.pad?.vibrationActuator?.playEffect ? 1 : 0;
                 },
@@ -360,7 +365,10 @@ export class Media {
 
     // What changed on the gamepads since the last look, as records for
     // every window: [PAD_ADDED, index], [PAD_REMOVED, index],
-    // [PAD_BUTTON_EVENT, index, button, down], [PAD_AXIS, index, axis, value].
+    // [PAD_BUTTON_EVENT, index, button, down], [PAD_AXIS, index, axis, value]
+    // for those with the standard layout, and [JOY_ADDED, index, buttons,
+    // axes], [JOY_REMOVED, index], [JOY_BUTTON, index, button, down],
+    // [JOY_AXIS, index, axis, value] for every one (JOY_ADDED after PAD_ADDED).
     // (A page sees a gamepad only after one of its buttons is pressed.)
     updatePads() {
         const pads = navigator.getGamepads?.() ?? [];
@@ -370,15 +378,34 @@ export class Media {
             const p = pads[i]?.connected ? pads[i] : null;
             let s = seen[i];
             if (s && (!p || p.id !== s.id)) {
-                records.push([PAD_REMOVED, i]);
+                records.push([JOY_REMOVED, i]);
+                if (s.standard) records.push([PAD_REMOVED, i]);
                 seen[i] = s = null;
             }
             if (!p) continue;
             if (!s) {
-                s = seen[i] = { id: p.id, ...padName(p.id), pad: p, buttons: new Array(16).fill(false), axes: new Array(6).fill(0) };
-                records.push([PAD_ADDED, i]);
+                const standard = p.mapping === "standard";
+                s = seen[i] = { id: p.id, ...padName(p.id), pad: p, standard, buttons: new Array(16).fill(false), axes: new Array(6).fill(0),
+                    rawButtons: new Array(Math.min(p.buttons.length, 128)).fill(false), rawAxes: new Array(Math.min(p.axes.length, 16)).fill(0) };
+                if (standard) records.push([PAD_ADDED, i]);
+                records.push([JOY_ADDED, i, s.rawButtons.length, s.rawAxes.length]);
             }
             s.pad = p;
+            s.rawButtons.forEach((was, j) => {
+                const down = p.buttons[j]?.pressed ?? false;
+                if (down !== was) {
+                    s.rawButtons[j] = down;
+                    records.push([JOY_BUTTON, i, j, down ? 1 : 0]);
+                }
+            });
+            s.rawAxes.forEach((was, j) => {
+                const v = p.axes[j] ?? 0;
+                if (v !== was) {
+                    s.rawAxes[j] = v;
+                    records.push([JOY_AXIS, i, j, v]);
+                }
+            });
+            if (!s.standard) continue;
             const axes = [p.axes[0] ?? 0, p.axes[1] ?? 0, p.axes[2] ?? 0, p.axes[3] ?? 0, p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0];
             p.buttons.forEach((b, j) => {
                 const to = PAD_BUTTON[j] ?? -1;

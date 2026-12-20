@@ -1,0 +1,186 @@
+// A HID joystick's layout, from what hid.dll says of its reports (its
+// button and value caps): which usages are buttons, axes and hats, and
+// their numbers as DirectInput gives them (so SDL_GameControllerDB's
+// Windows lines fit): buttons by usage, axes X, Y, Z, Rx, Ry, Rz, then
+// sliders, dials and wheels; a wheel's steering, pedals, throttle and
+// rudder where DirectInput puts them. Kept apart from winjoy.nox (which
+// asks Windows) so tests can make layouts up.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Layout,
+    Value,
+    Button,
+    add_button,
+    add_value,
+    finish,
+    axis_value,
+    hat_bits,
+    CAPS_SIZE,
+    read_caps,
+}
+
+JOY_BUTTONS := types.JOY_BUTTONS;
+JOY_AXES := types.JOY_AXES;
+JOY_HATS := types.JOY_HATS;
+
+CAPS_SIZE := 72;                // HIDP_BUTTON_CAPS and HIDP_VALUE_CAPS
+
+// A value the reports carry: an axis or a hat.
+Value := struct {
+    page: u16 = 0,
+    usage: u16 = 0,
+    report: u8 = 0,
+    bits: u16 = 0,
+    low: i32 = 0,
+    high: i32 = 0,
+    slot: u16 = 0,              // where DirectInput puts it (axes are numbered in this order)
+};
+
+Button := struct {
+    usage: u16 = 0,
+    report: u8 = 0,
+};
+
+Layout := struct {
+    buttons: [JOY_BUTTONS]Button = [Button{ }].repeat(JOY_BUTTONS),
+    button_count: usize = 0,
+    axes: [JOY_AXES]Value = [Value{ }].repeat(JOY_AXES),
+    axis_count: usize = 0,
+    hats: [JOY_HATS]Value = [Value{ }].repeat(JOY_HATS),
+    hat_count: usize = 0,
+    wheel: bool = false,        // a steering axis
+    throttle: bool = false,     // a throttle or rudder axis
+};
+
+// One caps record (72 bytes, HIDP_BUTTON_CAPS or HIDP_VALUE_CAPS) in
+// pieces: its page, report, whether a range, its usages, its value's
+// bits and logical range.
+Caps := struct {
+    page: u16,
+    report: u8,
+    range: bool,
+    first: u16,
+    last: u16,
+    bits: u16,
+    low: i32,
+    high: i32,
+};
+
+read_caps := proc(b: *[]u8, value: bool) -> Caps {
+    u16_at := proc(b: *[]u8, at: usize) -> u16 { return u16.from(b[at]*) | (u16.from(b[at + 1]*) << 8) };
+    i32_at := proc(b: *[]u8, at: usize) -> i32 {
+        return i32.bitcast(u32.from(b[at]*) | (u32.from(b[at + 1]*) << 8) | (u32.from(b[at + 2]*) << 16) | (u32.from(b[at + 3]*) << 24));
+    };
+    c := Caps{
+        .page = u16_at(b, 0), .report = b[2]*, .range = b[12]* != 0,
+        .first = u16_at(b, 56), .last = u16_at(b, 58 if b[12]* != 0 else 56),
+        .bits = 0, .low = 0, .high = 0,
+    };
+    if value {
+        c.bits = u16_at(b, 18);
+        c.low = i32_at(b, 40);
+        c.high = i32_at(b, 44);
+    }
+    return c;
+};
+
+// A button usage (page 9); `usage` from 1.
+add_button := proc(l: *mut Layout, usage: u16, report: u8) {
+    for b: in l*.buttons&[0..l*.button_count] {
+        if b*.usage == usage { return }
+    }
+    if l*.button_count == JOY_BUTTONS { return }
+    l*.buttons[l*.button_count] = .{ .usage = usage, .report = report };
+    l*.button_count += 1;
+};
+
+// A value usage: an axis or a hat (others are left out).
+add_value := proc(l: *mut Layout, page: u16, usage: u16, report: u8, bits: u16, low: i32, high: i32) {
+    v := Value{ .page = page, .usage = usage, .report = report, .bits = bits, .low = low, .high = high };
+    // a range given as signed that is really unsigned (0 to -1 for 16 bits)
+    if v.high < v.low and bits > 0 and bits < 32 {
+        v.high = i32.from((i64.from(1) << u6.truncate(bits)) - 1);
+    }
+    if page == 1 and usage == 0x39 {
+        if l*.hat_count < JOY_HATS {
+            l*.hats[l*.hat_count] = v;
+            l*.hat_count += 1;
+        }
+        return;
+    }
+    slot: u16 = 0;
+    if page == 1 and usage >= 0x30 and usage <= 0x35 {
+        slot = (usage - 0x30) * 16;                 // X, Y, Z, Rx, Ry, Rz
+    } else if page == 1 and usage >= 0x36 and usage <= 0x38 {
+        slot = 96 + (usage - 0x36);                 // sliders, dials, wheels
+    } else if page == 2 {
+        switch usage {
+            0xc8 do { slot = 1; l*.wheel = true }   // steering: by X
+            0xc4 do { slot = 17 }                   // accelerator: by Y
+            0xc5 do { slot = 81 }                   // brake: by Rz
+            0xbb do { slot = 99; l*.throttle = true }     // throttle: a slider
+            0xba do { slot = 82; l*.throttle = true }     // rudder: by Rz
+            else { return }
+        }
+    } else {
+        return;
+    }
+    v.slot = slot;
+    for a: in l*.axes&[0..l*.axis_count] {
+        if a*.page == page and a*.usage == usage { return }
+    }
+    if l*.axis_count == JOY_AXES { return }
+    l*.axes[l*.axis_count] = v;
+    l*.axis_count += 1;
+};
+
+// Puts the buttons in usage order and the axes in DirectInput's.
+finish := proc(l: *mut Layout) {
+    for i: in 1..l*.button_count {
+        j := i;
+        while j > 0 and l*.buttons[j - 1].usage > l*.buttons[j].usage {
+            t := l*.buttons[j - 1];
+            l*.buttons[j - 1] = l*.buttons[j];
+            l*.buttons[j] = t;
+            j -= 1;
+        }
+    }
+    for i: in 1..l*.axis_count {
+        j := i;
+        while j > 0 and l*.axes[j - 1].slot > l*.axes[j].slot {
+            t := l*.axes[j - 1];
+            l*.axes[j - 1] = l*.axes[j];
+            l*.axes[j] = t;
+            j -= 1;
+        }
+    }
+};
+
+// A value as read (`raw`, its bits) on -1 to 1.
+axis_value := proc(v: *Value, raw: u32) -> f32 {
+    x := i64.from(raw);
+    if v*.low < 0 and v*.bits > 0 and v*.bits < 32 {
+        sign := i64.from(1) << u6.truncate(v*.bits - 1);
+        if x & sign != 0 { x -= sign * 2 }          // (two's complement in its bits)
+    }
+    span := i64.from(v*.high) - i64.from(v*.low);
+    if span <= 0 { return 0.0 }
+    at := f32.from(x - i64.from(v*.low)) / f32.from(span);
+    return std.math.clamp(at * 2.0 - 1.0, -1.0, 1.0);
+};
+
+// A hat switch's value as HAT_ bits: 8 directions from up, turning
+// right (or 4); outside its range: none held.
+hat_bits := proc(v: *Value, raw: u32) -> u8 {
+    x := i64.from(raw) - i64.from(v*.low);
+    count := i64.from(v*.high) - i64.from(v*.low) + 1;
+    if x < 0 or x >= count { return 0 }
+    eight := [types.HAT_UP, types.HAT_UP | types.HAT_RIGHT, types.HAT_RIGHT, types.HAT_RIGHT | types.HAT_DOWN,
+        types.HAT_DOWN, types.HAT_DOWN | types.HAT_LEFT, types.HAT_LEFT, types.HAT_LEFT | types.HAT_UP];
+    if count == 4 { return eight[usize.from(x) * 2] }
+    if count != 8 { return 0 }
+    return eight[usize.from(x)];
+};

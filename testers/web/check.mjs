@@ -22,10 +22,15 @@ await context.addInitScript((padId) => {
         const vibrationActuator = { playEffect: (kind, effect) => { window.rumbles.push([kind, effect.strongMagnitude, effect.weakMagnitude, effect.duration]); return Promise.resolve("complete"); } };
         window.fakePads = [{ id: padId, index: 0, connected: true, mapping: "standard", axes: state.axes ?? [0, 0, 0, 0], buttons, vibrationActuator }];
     };
+    // a pad with no standard layout: only a joystick, raw
+    window.fakeStick = (state) => {
+        const buttons = Array.from({ length: 13 }, (_, i) => button(state.buttons?.[i] ?? 0));
+        window.fakePads = [{ id: "Thrustmaster T300RS Racing wheel (Vendor: 044f Product: b66e)", index: 0, connected: true, mapping: "", axes: state.axes, buttons }];
+    };
     navigator.getGamepads = () => window.fakePads;
 }, padId);
 let failed = 0;
-for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files"]) {
+for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", "joystick"]) {
     const page = await context.newPage();
     const logs = [];
 
@@ -112,6 +117,10 @@ for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files"])
         await page.waitForTimeout(700);
         const got = await page.evaluate(() => window.noxMedia.windows[1]?.files?.names?.join(",") ?? "");
         if (got !== "anim.gif,note.txt") logs.push("FAIL dropped files: " + got);
+    }
+    if (name === "joystick") {
+        await page.evaluate(() => fakeStick({ buttons: { 2: 1, 7: 1 }, axes: [-0.4, 1, -0.6, 0.2, 0, 0] }));
+        await page.waitForTimeout(600);
     }
     if (name === "window") {
         await page.setViewportSize({ width: 1100, height: 720 });

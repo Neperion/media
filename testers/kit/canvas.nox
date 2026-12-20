@@ -27,6 +27,7 @@ export {
     smin,
     length,
     clamp01,
+    absf,
     smooth,
 }
 

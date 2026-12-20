@@ -32,6 +32,22 @@ export {
     TriggerEffect,
     PadButtonEvent,
     PadAxisEvent,
+    JoystickId,
+    JoystickKind,
+    Joystick,
+    JoystickFeatures,
+    JoyButtonEvent,
+    JoyAxisEvent,
+    JoyHatEvent,
+    JOY_BUTTONS,
+    JOY_AXES,
+    JOY_HATS,
+    HAT_UP,
+    HAT_RIGHT,
+    HAT_DOWN,
+    HAT_LEFT,
+    joystick_kind,
+    Force,
     Event,
     WindowOptions,
     WindowHandle,
@@ -455,6 +471,138 @@ PadAxisEvent := struct {
     value: f32,
 };
 
+// ---- joysticks: every game controller media reads raw (wheels, pedals,
+// flight and arcade sticks, and pads), as numbered buttons, axes and hats
+
+// A joystick while it is plugged in (never given to another one).
+JoystickId := u32;
+
+JOY_BUTTONS := 128;
+JOY_AXES := 16;
+JOY_HATS := 4;
+
+// A hat (a d-pad read as one): the directions held, as bits (SDL's).
+HAT_UP: u8 = 1;
+HAT_RIGHT: u8 = 2;
+HAT_DOWN: u8 = 4;
+HAT_LEFT: u8 = 8;
+
+// What a joystick is, as far as the system or its name says.
+JoystickKind := union.open(u8) {
+    other: = 0,
+    gamepad: = 1,           // it is also a Gamepad (a mapping says which button is which)
+    wheel: = 2,             // a racing wheel (and its pedals)
+    flight_stick: = 3,
+    throttle: = 4,
+    arcade_stick: = 5,
+    dance_pad: = 6,
+    guitar: = 7,
+    drums: = 8,
+};
+
+JoystickFeatures := struct {
+    rumble: bool = false,
+    force: bool = false,            // force feedback (a wheel's pull, springs, dampers)
+};
+
+// A plugged-in joystick as the program last heard of it (its events so
+// far). Axes go from -1 to 1 as the device reports them (a pedal at rest
+// is often -1), buttons and hats are numbered as SDL numbers them, so
+// SDL_GameControllerDB's mappings fit.
+Joystick := struct {
+    id: JoystickId,
+    kind: JoystickKind = .other,
+    pad: PadId = 0,                 // the Gamepad it also is, 0: none
+    vendor: u16 = 0,                // its USB numbers, 0 when not known
+    product: u16 = 0,
+    version: u16 = 0,
+    bus: u16 = 0,                   // 3: USB, 5: Bluetooth (Linux's numbers)
+    guid: [16]u8 = [0].repeat(16),  // SDL's GUID for it (`guid_text`)
+    button_count: usize = 0,
+    axis_count: usize = 0,
+    hat_count: usize = 0,
+    buttons: [JOY_BUTTONS]bool = [false].repeat(JOY_BUTTONS),
+    axes: [JOY_AXES]f32 = [0.0].repeat(JOY_AXES),
+    hats: [JOY_HATS]u8 = [0].repeat(JOY_HATS),
+    can: JoystickFeatures = .{ },
+    name_bytes: [64]u8 = [0].repeat(64),
+    name_len: usize = 0,
+    // what the system says (shown while the window has the focus)
+    held: [JOY_BUTTONS]bool = [false].repeat(JOY_BUTTONS),
+    position: [JOY_AXES]f32 = [0.0].repeat(JOY_AXES),
+    hat_held: [JOY_HATS]u8 = [0].repeat(JOY_HATS),
+};
+
+Joystick.name := proc(this: *Self) -> *[]u8 {
+    return this*.name_bytes&[0..this*.name_len];
+};
+
+Joystick.down := proc(this: *Self, button: usize) -> bool {
+    return button < this*.button_count and this*.buttons[button];
+};
+
+Joystick.axis := proc(this: *Self, axis: usize) -> f32 {
+    return this*.axes[axis] if axis < this*.axis_count else 0.0;
+};
+
+Joystick.hat := proc(this: *Self, hat: usize) -> u8 {
+    return this*.hats[hat] if hat < this*.hat_count else 0;
+};
+
+// The GUID as SDL_GameControllerDB writes it: 32 hex digits.
+Joystick.guid_text := proc(this: *Self, out: *mut [32]u8) -> *[]u8 {
+    digits := "0123456789abcdef"&;
+    for b: in this*.guid&, i: in 0.. {
+        out[i * 2]* = digits[usize.from(b* >> 4)]*;
+        out[i * 2 + 1]* = digits[usize.from(b* & 15)]*;
+    }
+    return out[0..];
+};
+
+// What a joystick is from its name (and what its axes suggest: a wheel
+// axis, a throttle, a rudder).
+joystick_kind := proc(name: *[]u8, wheel_axis: bool, throttle_axis: bool) -> JoystickKind {
+    if wheel_axis or has_word(name, "wheel"&) or has_word(name, "racing"&) or has_word(name, "driving"&) { return .wheel }
+    if has_word(name, "guitar"&) { return .guitar }
+    if has_word(name, "drum"&) { return .drums }
+    if has_word(name, "dance"&) { return .dance_pad }
+    if has_word(name, "arcade"&) or has_word(name, "fight stick"&) or has_word(name, "fightstick"&) { return .arcade_stick }
+    if has_word(name, "throttle"&) { return .throttle }
+    if throttle_axis or has_word(name, "flight"&) or has_word(name, "hotas"&) { return .flight_stick }
+    return .other;
+};
+
+// A force a wheel (or a stick) pushes with: force feedback, set with
+// `Window.force`. Each kind is one force at a time (a new constant force
+// replaces the last); a strength of 0 takes it away. Strengths from 0 to
+// 1 (`constant`: -1 pulls to the left, 1 to the right).
+Force := union {
+    constant: f32,
+    spring: struct { strength: f32, center: f32 },     // pulls back to `center` (-1 to 1)
+    damper: f32,                                        // resists turning fast
+    friction: f32,                                      // resists turning at all
+    shake: struct { strength: f32, frequency: f32 },    // `frequency` times a second
+    stop:,                                              // every force away
+};
+
+JoyButtonEvent := struct {
+    joystick: JoystickId,
+    button: u8,
+    down: bool,
+};
+
+JoyAxisEvent := struct {
+    joystick: JoystickId,
+    axis: u8,
+    value: f32,
+};
+
+JoyHatEvent := struct {
+    joystick: JoystickId,
+    hat: u8,
+    value: u8,              // HAT_UP | HAT_LEFT...
+};
+
 Event := union {
     quit:,                  // the window's close button, or the system asks to quit
     key: KeyEvent,
@@ -469,6 +617,11 @@ Event := union {
     pad_removed: PadId,
     pad_button: PadButtonEvent,
     pad_axis: PadAxisEvent,
+    joystick_added: JoystickId,     // any game controller, raw (or there at the start)
+    joystick_removed: JoystickId,
+    joystick_button: JoyButtonEvent,
+    joystick_axis: JoyAxisEvent,
+    joystick_hat: JoyHatEvent,
     composition:,           // the text an input method is composing changed: Window.composition()
     moved: [2]i32,          // the drawable area's top left is there on the desktop now
     minimized:,             // to the taskbar or dock

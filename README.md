@@ -6,9 +6,9 @@ system's own interfaces, with no SDL or other C library in between.
 
 | Where | Window, input | Sound | State |
 |---|---|---|---|
-| Linux, BSD (X11, and Wayland through XWayland) | xcb; gamepads through evdev (Linux) | ALSA (to PipeWire or PulseAudio) | works |
+| Linux, BSD (X11, and Wayland through XWayland) | xcb; gamepads and joysticks through evdev (Linux) | ALSA (to PipeWire or PulseAudio) | works |
 | Page (`--target wasm32-freestanding`) | a canvas, DOM events (`js/media.js`), the Gamepad API | AudioWorklet (`js/media-sound.js`) | works |
-| Windows | Win32 (raw input for captured mice), XInput | WASAPI | works (cross-built with MinGW, tried on Windows) |
+| Windows | Win32 (raw input for captured mice), XInput, HID | WASAPI | works (cross-built with MinGW, tried on Windows) |
 | macOS | AppKit (Objective-C runtime) | Core Audio | later |
 | Linux, Wayland | wayland-client + xdg-shell | | later |
 
@@ -287,8 +287,8 @@ _ = win mut&.rumble_hd(id, 2, [160.0, 0.6, 640.0, 0.3], 0.5);   // Nintendo: Hz 
 - Linux: evdev, as the kernel's drivers report pads (xpad for Xbox pads,
   hid-playstation, hid-nintendo), plugged in and out through inotify on
   /dev/input; reading them needs the seat's rights (systemd gives them to
-  the person logged in). Pads that need a mapping database (most cheap
-  generic ones) aren't taken yet.
+  the person logged in). Pads that need a mapping (most cheap generic
+  ones) are joysticks, and gamepads once a mapping names them (below).
 - Windows: XInput, Xbox pads and those that act like one, four at most;
   the guide button isn't reported. PlayStation and Nintendo pads: HID
   (above).
@@ -299,6 +299,62 @@ _ = win mut&.rumble_hd(id, 2, [160.0, 0.6, 640.0, 0.3], 0.5);   // Nintendo: Hz 
 - Not run on real pads yet on Linux and Windows (no input devices where
   this was written); the page and the state are tested with made-up pads
   (`tests/pads_test.nox`, `tests/page-test.mjs`).
+
+### Joysticks: wheels, sticks, any controller
+
+```nox
+MAPPINGS := builtin.read_file("media/mappings/gamecontrollerdb.txt");   // optional
+_ = win mut&.add_mappings(MAPPINGS&);       // SDL_GameControllerDB's lines for this system
+
+for e: in win mut&.poll(events mut&[..]) {
+    switch e* {
+        .joystick_added => id: do { println(f"joystick {id} plugged in") }
+        .joystick_button => b: do { if b.button == 0 and b.down { shift_up() } }
+        .joystick_axis => a: do { if a.axis == 0 { steer(a.value) } }
+        .joystick_hat => h: do { if h.value & media.HAT_UP != 0 { look_up() } }
+        else { }
+    }
+}
+for j: in win&.joysticks() {
+    if j*.kind == .wheel { pedals(j.axis(1), j.axis(2)) }   // -1 to 1, as the device reports them
+}
+_ = win mut&.force(id, .{ .spring = .{ .strength = 0.6, .center = 0.0 } });   // a wheel pulled to the middle
+_ = win mut&.force(id, .{ .constant = -0.4 });   // pushed left (-1 to 1)
+_ = win mut&.force(id, .stop);
+```
+
+- Every game controller is a joystick: numbered buttons, axes from -1 to
+  1 and hats (four direction bits), in the device's own order, numbered
+  as SDL numbers them, so a line of SDL's mapping database means the same
+  here. `j.kind` guesses what it is (`.wheel`, `.flight_stick`,
+  `.throttle`, `.arcade_stick`, `.dance_pad`, `.guitar`, `.drums`,
+  `.gamepad`) from its axes and its name; `j.guid` is SDL's GUID for it
+  (`j.guid_text(buf&)` as hex).
+- A joystick that a mapping names is a gamepad as well (`j.pad` is its
+  `PadId`): `.pad_*` events come for it with buttons by place, as for any
+  pad. Mappings come from `add_mappings` (the text of
+  [SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB),
+  whose copy is in `mappings/` with its zlib licence, or a game's own
+  lines; only those for this system are taken, a later line for the same
+  GUID wins) and from the `SDL_GAMECONTROLLERCONFIG` environment variable,
+  read when the window opens, as SDL does. A pad the kernel reports with
+  gamepad buttons gets SDL's own guess when no line names it. Pads media
+  knows by itself (XInput, the HID drivers) stay as they were.
+- Force feedback (`force`, `autocenter`): Linux, on what the kernel's
+  driver offers (`j.can.force`: Logitech, Thrustmaster and Fanatec wheels
+  through their drivers, FFB joysticks): a constant push, a spring, a
+  damper, friction, a shake, each held until changed or `.stop`. Windows
+  (DirectInput's effects) comes later; the page has none.
+- Linux: every evdev device that udev calls a joystick (sticks, wheels,
+  pedals, throttles), plugged in and out like pads. Windows: HID
+  joysticks, wheels and pads beyond XInput (`platform/winjoy.nox`, read
+  through hid.dll, numbered as DirectInput numbers them, so Windows
+  mapping lines fit); Xbox pads stay XInput's, four at most. Page: every
+  Gamepad API pad is a joystick too, raw; those with the standard layout
+  are gamepads as well (the browser maps them).
+- Not run on real wheels or sticks yet: the numbering, the mappings and
+  the events are tested on made-up devices (`tests/pads_test.nox`,
+  `tests/mapping_test.nox`, which also reads the whole database).
 
 ### Sound
 
@@ -502,6 +558,7 @@ Windows and in a page:
 | `testers/mouse.nox` | A play area where the pointer leaves a trail and clicks ripple out in each button's colour. A mouse drawn beside it lights its buttons and turns its wheel. Also: click counts (and double or triple clicks), the pointer's speed, capture (moves as distances, shown by a cursor of its own), and every pointer shape, shown while over its name. |
 | `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
 | `testers/files.nox` | Files or text dragged onto it (a highlight and a dot while held over, a ring where they land), Open files, Open a folder and Save as through the system's dialogs, a button opening the Nox website in the browser, the files listed, and the first picture among them shown (a GIF animated) or the text. |
+| `testers/joystick.nox` | Every controller plugged in, raw: its axes as bars from the middle, its hats as compasses, its buttons as numbered lights that flash when pressed; what kind it is, its vendor, product and GUID, and whether a mapping makes it a gamepad (the testers carry SDL_GameControllerDB). A wheel with force feedback gets a spring, pulls left and right, a shake and Stop. |
 | `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, and what happened lately (moves and the pointer coming and going too). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
 
 ```sh
@@ -529,7 +586,9 @@ headless Chrome and keeps a picture of it.
 - `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`: Linux.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`).
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links): Windows.
-- `platform/pads.nox`: gamepads as every backend keeps them (events while focused).
+- `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
+- `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
+- `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `qoi.nox`, `bmp.nox`).
@@ -551,7 +610,12 @@ headless Chrome and keeps a picture of it.
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,
   GPOS kerning; the kern table and composite glyphs with DejaVu Sans, and the
   whole of Inter, when the system has them.
-- `tests/pads_test.nox`: gamepad state and evdev's codes, from made-up input.
+- `tests/pads_test.nox`: gamepad state and evdev's codes, from made-up input;
+  joysticks as SDL numbers them (an Xbox 360 pad, a wheel), SDL's guess
+  for unmapped pads, a joystick turned into a gamepad.
+- `tests/mapping_test.nox`: GUIDs, which line fits a device (version,
+  CRC, platform), mappings (half axes, inverted, hats to sticks);
+  `-- mappings/gamecontrollerdb.txt` reads the whole database too.
 - `tests/hid_test.nox`: the HID drivers on made-up reports (DualSense,
   DualShock 4, Switch Pro, a Joy-Con), and the output reports they write.
 - `tests/cursor_test.nox`: the cursor-theme reader on made-up Xcursor

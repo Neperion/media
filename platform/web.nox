@@ -50,7 +50,8 @@ extern "media" media_pads_poll: proc();
 extern "media" media_pad_next: proc(id: u32, out: [*mut]f64) -> bool;
 extern "media" media_pad_name: proc(index: u32, out: [*mut]u8, cap: u32) -> u32;
 extern "media" media_pad_ids: proc(index: u32) -> u32;
-extern "media" media_pad_can_rumble: proc(index: u32) -> bool;     // vendor << 16 | product, 0 when not said
+extern "media" media_pad_can_rumble: proc(index: u32) -> bool;
+extern "media" media_pad_standard: proc(index: u32) -> bool;     // the standard layout: a gamepad too     // vendor << 16 | product, 0 when not said
 extern "media" media_pad_rumble: proc(index: u32, low: f32, high: f32, ms: f64) -> bool;
 extern "media" media_clipboard_set: proc(text: [*]u8, len: u32);
 extern "media" media_files_count: proc(id: u32) -> u32;
@@ -75,6 +76,7 @@ Window := struct {
     captured: bool = false,
     pads: pads.Pads = .{ },
     pad_ids: [16]types.PadId = [0].repeat(16),        // by the Gamepad API's index
+    stick_ids: [16]types.JoystickId = [0].repeat(16),
     composing: [512]u8 = [0].repeat(512),               // what an input method composes
     composing_len: usize = 0,
     composing_caret: usize = 0,
@@ -290,6 +292,28 @@ Window.read_pads := proc(this: *mut Self) {
                 this*.pads mut&.button(id, b, r[3] != 0.0);
             }
             4 do { this*.pads mut&.axis(id, usize.from(r[2]), f32.from(r[3])) }
+            5 do {
+                name: [64]u8 = undefined;
+                len := media_pad_name(u32.from(index), name mut&[0..].ptr, 64);
+                ids := media_pad_ids(u32.from(index));
+                text := name&[0..usize.from(len)];
+                standard := media_pad_standard(u32.from(index));
+                info := pads.StickInfo{
+                    .name = text, .vendor = u16.from(ids >> 16), .product = u16.from(ids & 0xffff),
+                    .buttons = usize.from(r[2]), .axes = usize.from(r[3]),
+                    .kind = .gamepad if standard else types.joystick_kind(text, false, false),
+                    .rumble = media_pad_can_rumble(u32.from(index)),
+                };
+                this*.stick_ids[index] = this*.pads mut&.add_joystick(info)? orelse 0;
+                if standard { this*.pads mut&.link(this*.stick_ids[index], id) }
+            }
+            6 do {
+                this*.pads mut&.unlink(this*.stick_ids[index]);       // (the gamepad goes by its own record)
+                this*.pads mut&.remove_joystick(this*.stick_ids[index]);
+                this*.stick_ids[index] = 0;
+            }
+            7 do { this*.pads mut&.joy_button(this*.stick_ids[index], usize.from(r[2]), r[3] != 0.0) }
+            8 do { this*.pads mut&.joy_axis(this*.stick_ids[index], usize.from(r[2]), f32.from(r[3])) }
             else { }
         }
     }
@@ -298,6 +322,31 @@ Window.read_pads := proc(this: *mut Self) {
 // The gamepads plugged in, as the events so far said.
 Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
     return this*.pads&.gamepads();
+};
+
+// The joysticks plugged in: every gamepad the browser shows, its buttons
+// and axes as the browser numbers them.
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    return this*.pads&.joysticks();
+};
+
+// Force feedback: not on a page (the Gamepad API has none).
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    _ = this; _ = joystick; _ = force;
+    return false;
+};
+
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    _ = this; _ = joystick; _ = strength; _ = gain;
+    return false;
+};
+
+// Mapping lines (SDL_GameControllerDB's): a page has no GUIDs to match
+// them with, so none are taken; the browser's standard layout makes the
+// gamepads.
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    _ = this; _ = text;
+    return 0;
 };
 
 // Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small

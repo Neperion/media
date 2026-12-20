@@ -418,6 +418,11 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     }
     this&.set_title(options.title);
     this mut&.load_keymap();
+    // gamepad mappings: Linux's lines, and SDL's variable's
+    this.pads.platform = "Linux"&;
+    if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
+        _ = this.pads mut&.add_mappings(lines);
+    }
     arrow := [this mut&.cursor_of(.arrow)];         // the theme's arrow, not the root window's cross
     _ = xcb_change_window_attributes(conn, id, CW_CURSOR, arrow[&]);
     _ = xcb_map_window(conn, id);
@@ -445,6 +450,7 @@ Window.close := proc(this: *mut Self) {
         free(([*mut]u8).from(this.unstash()));
     }
     this*.evdev mut&.close_all();
+    this*.pads.mappings mut&.drop();
     this*.hid mut&.close_all();
     this*.ime.bus mut&.close();
     this*.sound_watch mut&.close();
@@ -1418,11 +1424,37 @@ Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
     return this*.pads&.gamepads();
 };
 
+// The joysticks plugged in (every controller media reads raw), as the
+// events so far said.
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    return this*.pads&.joysticks();
+};
+
+// A force on a joystick (a wheel's pull, a spring, a damper...): force
+// feedback, through the kernel's driver; false when it can't
+// (`joystick.can.force`).
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    return this*.evdev mut&.force(joystick, force);
+};
+
+// A wheel's own pull back to the middle (`strength` 0: off), and how
+// strong all its forces are (`gain`, 1: as set).
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    return this*.evdev mut&.autocenter(joystick, strength, gain);
+};
+
+// Adds gamepad mappings: lines of SDL_GameControllerDB's file (all of it,
+// or some lines); Linux's are taken, and joysticks they name become
+// gamepads. Returns how many lines were taken.
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    return this*.pads mut&.add_mappings(text);
+};
+
 // Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small
 // one, from 0 to 1, for `duration` seconds. False when it can't.
 Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
     if this*.hid mut&.rumble(pad, low, high, duration, clock.seconds()) { return true }
-    return this*.evdev mut&.rumble(pad, low, high, duration);
+    return this*.evdev mut&.rumble(this*.pads&, pad, low, high, duration);
 };
 
 // A Nintendo pad's rumble, per side (`side`: 0 left, 1 right, 2 both): a

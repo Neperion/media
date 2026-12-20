@@ -8,6 +8,7 @@ types := import("types.nox");
 pads := import("pads.nox");
 xinput := import("xinput.nox");
 hid := import("hid.nox");
+winjoy := import("winjoy.nox");
 keymap := import("keymap.nox");
 wasapi := import("wasapi.nox");
 winshell := import("winshell.nox");
@@ -275,6 +276,7 @@ State := struct {
     pads: pads.Pads = .{ },
     xinput: xinput.XInput = .{ },
     hid: hid.Hid = .{ },            // Sony's and Nintendo's pads (XInput doesn't see them)
+    winjoy: winjoy.WinJoy = .{ },   // other HID game controllers: wheels, sticks, other pads
     file_list: types.FileList = .{ },   // the last drop or dialog's (Window.files)
     drops: ?*mut winshell.Target = null,    // null: drops come as WM_DROPFILES
 };
@@ -394,6 +396,11 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     state* = .{ .hwnd = hwnd, .instance = instance, .area = [width, height], .cursor = LoadCursorW(null, IDC_ARROW) };
     _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, isize.from(usize.from(state)));
     state*.scale = scale_of(dpi);
+    // gamepad mappings: Windows's lines, and SDL's variable's
+    state*.pads.platform = "Windows"&;
+    if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
+        _ = state*.pads mut&.add_mappings(lines);
+    }
     state*.scaled = options.scaled;
     state*.min_size = options.min_size;
     state*.max_size = options.max_size;
@@ -422,6 +429,8 @@ Window.close := proc(this: *mut Self) {
     }
     state := this*.state;
     state*.hid mut&.close_all();
+    state*.winjoy mut&.close_all();
+    state*.pads.mappings mut&.drop();
     if state*.awake { _ = SetThreadExecutionState(0x80000000) }      // ES_CONTINUOUS alone: sleep allowed again
     for icon: in state*.icons {
         if icon? => h: { _ = DestroyIcon(h) }
@@ -882,6 +891,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         s*.pads mut&.focus(s*.focused);
         s*.xinput mut&.update(s*.pads mut&, seconds());
         s*.hid mut&.update(s*.pads mut&, seconds());
+        s*.winjoy mut&.update(s*.pads mut&, seconds());
         if s*.drops? => t: {
             // what a drag over the window said (OLE calls it while messages are taken)
             dragged: [16]Event = undefined;
@@ -891,7 +901,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
             break;
         }
         // XInput has no events: wake to look at the pads (and for new ones)
-        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if s*.xinput&.any() or s*.hid&.any() else 1000, 0x04ff);
+        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if s*.xinput&.any() or s*.hid&.any() or s*.winjoy&.any() else 1000, 0x04ff);
     }
     this*.captured = s*.captured;
     n := std.math.min(events.len, s*.count);
@@ -907,6 +917,31 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
 // The gamepads plugged in, as the events so far said.
 Window.gamepads := proc(this: *Self) -> *[]types.Gamepad {
     return this*.state*.pads&.gamepads();
+};
+
+// The joysticks plugged in (the HID game controllers XInput and media's
+// own drivers leave: wheels, sticks, other pads), as the events so far
+// said.
+Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
+    return this*.state*.pads&.joysticks();
+};
+
+// Force feedback: not on Windows yet (DirectInput's, a later step).
+Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
+    _ = this; _ = joystick; _ = force;
+    return false;
+};
+
+Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
+    _ = this; _ = joystick; _ = strength; _ = gain;
+    return false;
+};
+
+// Adds gamepad mappings: lines of SDL_GameControllerDB's file (all of it,
+// or some lines); Windows's are taken, and joysticks they name become
+// gamepads. Returns how many lines were taken.
+Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    return this*.state*.pads mut&.add_mappings(text);
 };
 
 // Shakes a gamepad: `low` the big (low-frequency) motor, `high` the small
