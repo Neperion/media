@@ -800,6 +800,11 @@ HarfBuzz does it, rounding included; `tests/vary_test.nox` checks
 against it. Not read: avar version 2, vertical metrics (VVAR), hinting
 (cvar).
 
+A family without an italic can lean its upright font instead (a faux
+italic, as browsers draw one): `font.slant = 0.2` moves each outline
+point right by 0.2 times its height, about 11 degrees; advances and
+kerning stay. Give the leaning copy its own atlas number.
+
 Colour glyphs (emoji) come as pictures: PNG bitmaps (CBDT, as Noto Color
 Emoji has them; sbix, as Apple Color Emoji) scaled to the size asked, and
 COLR layers (version 0, as Segoe UI Emoji) drawn in their palette's

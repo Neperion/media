@@ -326,6 +326,35 @@ main := proc() -> Result(Error) {
     defer a.free(png);
     try std.fs.write_file(s, "/tmp/text-test.png"&, png);
 
+    // a faux italic: points leaned right by the slant times their height
+    {
+        g := font&.glyph_index('l');
+        up := font&.outline(a, g).ok orelse panic("outline");
+        defer up mut&.drop(a);
+        leaning := font;
+        leaning.slant = 0.25;
+        leant := leaning&.outline(a, g).ok orelse panic("outline");
+        defer leant mut&.drop(a);
+        check(up.cmds.len == leant.cmds.len, "a leaning glyph has as many points");
+        moved := true;
+        for i: in 0..up.cmds.len {
+            switch up.cmds[i]* {
+                .move => p: do {
+                    q := leant.cmds[i]*.move orelse [0.0, 0.0];
+                    if q[0] != p[0] + 0.25 * p[1] or q[1] != p[1] { moved = false }
+                }
+                .line => p: do {
+                    q := leant.cmds[i]*.line orelse [0.0, 0.0];
+                    if q[0] != p[0] + 0.25 * p[1] or q[1] != p[1] { moved = false }
+                }
+                else { }
+            }
+        }
+        check(moved, "each point leans by its height");
+        check(leant.x_max > up.x_max and leant.y_max == up.y_max, f"leaning bounds {leant.x_max}, upright {up.x_max}");
+        check(leaning&.advance(g) == font&.advance(g), "a leaning glyph keeps its advance");
+    }
+
     // line breaking
     lines: u32 = 0;
     longest: f32 = 0.0;
