@@ -21,6 +21,11 @@ export {
     SIGNAL,
     encode_call,
     encode,
+    begin_array,
+    end_array,
+    entry,
+    ArrayStart,
+    alignment,
     whole_length,
     parse,
 }
@@ -85,6 +90,37 @@ Writer.text := proc(this: *mut Self, v: *[]u8) {
     this.byte(0);
 };
 
+// An array: its length (filled in by end_array), then its elements from
+// the first one's alignment.
+ArrayStart := struct { length_at: usize, first: usize };
+
+begin_array := proc(w: *mut Writer, element_align: usize) -> ArrayStart {
+    w.u32(0);
+    length_at := w*.bytes.elems.len - 4;
+    w.align(element_align);
+    return .{ .length_at = length_at, .first = w*.bytes.elems.len };
+};
+
+end_array := proc(w: *mut Writer, start: ArrayStart) {
+    n := u32.truncate(w*.bytes.elems.len - start.first);
+    b := w*.bytes.elems;
+    for i: in 0..4 { b[start.length_at + i]* = u8.truncate(n >> u32.truncate(i * 8)) }
+};
+
+// A dict entry of a{sv}: its key, then its value's signature (the value
+// follows).
+entry := proc(w: *mut Writer, key: *[]u8, kind: *[]u8) {
+    w.align(8);
+    w.text(key);
+    w.signature(kind);
+};
+
+// An array of bytes (ay).
+Writer.byte_array := proc(this: *mut Self, v: *[]u8) {
+    this.u32(u32.from(v.len));
+    _ = this*.bytes mut&.extend(std.heap.allocator, v);
+};
+
 // A signature: its length in a byte, its letters, a 0.
 Writer.signature := proc(this: *mut Self, v: *[]u8) {
     this.byte(u8.truncate(v.len));
@@ -117,7 +153,8 @@ encode := proc(out: *mut Writer, kind: u8, serial: u32, reply_to: u32, destinati
     };
     if path.len > 0 { field(fields mut&, 1, 'o', path) }
     if interface.len > 0 { field(fields mut&, 2, 's', interface) }
-    if member.len > 0 { field(fields mut&, 3, 's', member) }
+    if member.len > 0 and kind != ERROR { field(fields mut&, 3, 's', member) }
+    if member.len > 0 and kind == ERROR { field(fields mut&, 4, 's', member) }
     if reply_to != 0 {
         fields mut&.align(8);
         fields mut&.byte(5);
@@ -286,6 +323,8 @@ Message := struct {
     path: *[]u8 = ""&,
     interface: *[]u8 = ""&,
     member: *[]u8 = ""&,
+    error_name: *[]u8 = ""&,
+    sender: *[]u8 = ""&,
     signature: *[]u8 = ""&,
     body: *[]u8 = ""&,
 };
@@ -336,7 +375,9 @@ parse := proc(bytes: *mut []u8, out: *mut Message) -> bool {
             1 do { out*.path = r mut&.text() }
             2 do { out*.interface = r mut&.text() }
             3 do { out*.member = r mut&.text() }
+            4 do { out*.error_name = r mut&.text() }
             5 do { out*.reply_to = r mut&.u32() }
+            7 do { out*.sender = r mut&.text() }
             8 do { out*.signature = r mut&.signature() }
             else { r mut&.skip(kind) }
         }
@@ -356,6 +397,8 @@ Bus := struct {
     inbox: Bytes = .{ },                    // read, not yet a whole message
     kept: [16]?Message = [null].repeat(16), // signals that came while waiting for a reply
     kept_count: usize = 0,
+    name: [64]u8 = undefined,               // the unique name the bus gave (":1.42")
+    name_len: usize = 0,
 };
 
 // Connects to the bus at `address` ("unix:path=/run/user/1000/bus" or
@@ -370,6 +413,12 @@ Bus.connect := proc(address: *[]u8) -> ?Self {
             if bus mut&.authenticate() {
                 hello := bus mut&.call_wait("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "Hello"&, ""&, ""&, 1000);
                 if hello? => m: {
+                    r := m&.reader();
+                    given := r mut&.text();
+                    if r.ok and given.len <= bus.name.len {
+                        std.mem.copy(bus.name mut&[0..given.len], given);
+                        bus.name_len = given.len;
+                    }
                     copy := m;
                     copy mut&.free();
                     return bus;
@@ -524,8 +573,46 @@ Bus.emit := proc(this: *mut Self, path: *[]u8, interface: *[]u8, member: *[]u8, 
     return true;
 };
 
+// The unique name the bus gave this connection (":1.42").
+Bus.unique_name := proc(this: *Self) -> *[]u8 {
+    return this*.name&[0..this*.name_len];
+};
+
+// Answers the method call `to` (another program called one of ours).
+Bus.reply := proc(this: *mut Self, to: *Message, signature: *[]u8, body: *[]u8) -> bool {
+    if this*.fd < 0 { return false }
+    this*.serial += 1;
+    out := Writer{ };
+    defer out mut&.drop();
+    encode(out mut&, REPLY, this*.serial, to*.serial, to*.sender, ""&, ""&, ""&, signature, body);
+    if !this.send(out.bytes.elems) {
+        this.close();
+        return false;
+    }
+    return true;
+};
+
+// Answers the method call `to` with an error (`name`: e.g.
+// "org.freedesktop.DBus.Error.UnknownMethod") and a message.
+Bus.reply_error := proc(this: *mut Self, to: *Message, name: *[]u8, text: *[]u8) -> bool {
+    if this*.fd < 0 { return false }
+    this*.serial += 1;
+    body := Writer{ };
+    defer body mut&.drop();
+    body mut&.text(text);
+    out := Writer{ };
+    defer out mut&.drop();
+    encode(out mut&, ERROR, this*.serial, to*.serial, to*.sender, ""&, ""&, name, "s"&, body.bytes.elems);
+    if !this.send(out.bytes.elems) {
+        this.close();
+        return false;
+    }
+    return true;
+};
+
 // A method call and its reply (or error), waiting `ms` at most; the
-// signals that come meanwhile are kept for `next`.
+// signals (and calls to this program) that come meanwhile are kept for
+// `next`.
 Bus.call_wait := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interface: *[]u8, member: *[]u8, signature: *[]u8, body: *[]u8, ms: i32) -> ?Message {
     serial := this.call(destination, path, interface, member, signature, body);
     if serial == 0 { return null }
@@ -540,7 +627,7 @@ Bus.call_wait := proc(this: *mut Self, destination: *[]u8, path: *[]u8, interfac
                 }
                 return m;
             }
-            if m.kind == SIGNAL and this*.kept_count < this*.kept.len {
+            if (m.kind == SIGNAL or m.kind == CALL) and this*.kept_count < this*.kept.len {
                 this*.kept[this*.kept_count] = m;
                 this*.kept_count += 1;
             } else {

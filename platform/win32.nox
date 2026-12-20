@@ -12,6 +12,7 @@ winjoy := import("winjoy.nox");
 keymap := import("keymap.nox");
 wasapi := import("wasapi.nox");
 winshell := import("winshell.nox");
+wintray := import("wintray.nox");
 winsystem := import("winsystem.nox");
 
 export {
@@ -107,6 +108,15 @@ extern "user32" CloseClipboard: proc.callconv(.winapi)() -> i32;
 extern "user32" EmptyClipboard: proc.callconv(.winapi)() -> i32;
 extern "user32" GetClipboardData: proc.callconv(.winapi)(format: u32) -> ?Handle;
 extern "user32" SetClipboardData: proc.callconv(.winapi)(format: u32, memory: Handle) -> ?Handle;
+extern "user32" EnumClipboardFormats: proc.callconv(.winapi)(format: u32) -> u32;
+extern "user32" RegisterClipboardFormatW: proc.callconv(.winapi)(name: [*]u16) -> u32;
+extern "user32" GetClipboardFormatNameW: proc.callconv(.winapi)(format: u32, name: [*mut]u16, room: i32) -> i32;
+extern "user32" IsClipboardFormatAvailable: proc.callconv(.winapi)(format: u32) -> i32;
+extern "user32" AddClipboardFormatListener: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "user32" RemoveClipboardFormatListener: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "user32" RegisterWindowMessageW: proc.callconv(.winapi)(name: [*]u16) -> u32;
+extern "kernel32" GlobalSize: proc.callconv(.winapi)(memory: Handle) -> usize;
+extern "kernel32" WideCharToMultiByte: proc.callconv(.winapi)(page: u32, flags: u32, wide: [*]u16, len: i32, out: ?[*mut]u8, room: i32, default: ?*u8, used: ?*mut i32) -> i32;
 extern "user32" RegisterClassExW: proc.callconv(.winapi)(class: *WndClassEx) -> u16;
 extern "user32" CreateWindowExW: proc.callconv(.winapi)(ex_style: u32, class: [*]u16, title: [*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?Handle, menu: ?Handle, instance: ?Handle, param: ?Handle) -> ?Handle;
 extern "user32" DestroyWindow: proc.callconv(.winapi)(hwnd: Handle) -> i32;
@@ -196,6 +206,7 @@ WM_ERASEBKGND: u32 = 0x0014;
 WM_SETCURSOR: u32 = 0x0020;
 WM_NCHITTEST: u32 = 0x0084;
 WM_DISPLAYCHANGE: u32 = 0x007e;
+WM_CLIPBOARDUPDATE: u32 = 0x031d;
 WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
 WM_SIZING: u32 = 0x0214;
 WS_EX_LAYERED: isize = 0x00080000;
@@ -327,6 +338,9 @@ State := struct {
     monitor: ?Handle = null,        // the monitor it is mostly on, as last told (`.screen_changed`)
     mode_device: ?[32]u16 = null,   // the display fullscreen_mode changed the mode of
     occluded: bool = false,         // minimized, as last told (`.occluded`)
+    tray: wintray.TrayIcon = .{ },  // the tray icon and the notification showing
+    taskbar_created: u32 = 0,       // the message Explorer sends when it (re)starts
+    chosen_text: types.ClipStore = .{ },    // the "primary selection": Windows has none, kept here
 };
 
 // Whether the window went to another monitor: `.screen_changed`.
@@ -474,6 +488,10 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     mouse := RawInputDevice{ .usage_page = 1, .usage = 2, .flags = 0, .target = hwnd };
     _ = RegisterRawInputDevices(mouse&, 1, u32.from(RawInputDevice.size));
     state*.drops = winshell.start_drops(hwnd, state*.file_list mut&);
+    // `.clipboard_changed`, and the tray icon again when the taskbar restarts
+    _ = AddClipboardFormatListener(hwnd);
+    created: [256]u16 = undefined;
+    state*.taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated"&, created mut&));
     // the title bar dark when apps are
     state*.look = winsystem.appearance();
     winsystem.dark_title_bar(hwnd, state*.look.dark);
@@ -501,6 +519,9 @@ Window.close := proc(this: *mut Self) {
         if icon? => h: { _ = DestroyIcon(h) }
     }
     winshell.stop_drops(state*.hwnd, state*.drops);
+    _ = RemoveClipboardFormatListener(state*.hwnd);
+    state*.tray mut&.drop();
+    state*.chosen_text mut&.clear();
     state*.file_list mut&.drop(std.heap.allocator);
     _ = SetWindowLongPtrW(state*.hwnd, GWLP_USERDATA, 0);
     _ = DestroyWindow(state*.hwnd);
@@ -1383,7 +1404,19 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     s := (*mut State).from(usize.bitcast(at));
+    if msg == s*.taskbar_created and msg != 0 {
+        s*.tray mut&.restore();
+        return 0;
+    }
     switch msg {
+        wintray.WM_TRAY do {
+            if s*.tray mut&.message(wparam, lparam)? => e: { s.push(e) }
+            return 0;
+        }
+        WM_CLIPBOARDUPDATE do {
+            s.push(.clipboard_changed);
+            return 0;
+        }
         WM_CLOSE do {
             s.push(.quit);
             return 0;
@@ -1717,6 +1750,12 @@ open_clipboard := proc(hwnd: Handle) -> bool {
 
 // Puts `text` on the clipboard.
 Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    return this.set_clipboard_items(items&[0..]);
+};
+
+// `text` as CF_UNICODETEXT: UTF-16, each line ending in CR LF, and a 0.
+text_memory := proc(text: *str) -> ?Handle {
     // UTF-16, each line ending in CR LF, and a 0
     units: usize = 1;
     previous: u32 = 0;
@@ -1724,13 +1763,13 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
         units += 2 if cp >= 0x1_0000 or (cp == 10 and previous != 13) else 1;
         previous = cp;
     }
-    memory := GlobalAlloc(GMEM_MOVEABLE, units * 2)? orelse return .out_of_memory;
+    memory := GlobalAlloc(GMEM_MOVEABLE, units * 2)? orelse return null;
     locked := GlobalLock(memory);
     if locked == null {
         _ = GlobalFree(memory);
-        return .out_of_memory;
+        return null;
     }
-    wide := ([*mut]u16).from(locked? orelse return .out_of_memory);
+    wide := ([*mut]u16).from(locked? orelse return null);
     at: usize = 0;
     previous = 0;
     with it := std.unicode.code_points(text) while it mut&.next()? => cp: {
@@ -1750,16 +1789,313 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
     }
     wide[at]* = 0;
     _ = GlobalUnlock(memory);
-    if !open_clipboard(this*.state*.hwnd) {
-        _ = GlobalFree(memory);
-        return .{ .window = "the clipboard is busy"& };
+    return memory;
+};
+
+// Bytes in memory the clipboard can take.
+bytes_memory := proc(bytes: *[]u8) -> ?Handle {
+    memory := GlobalAlloc(GMEM_MOVEABLE, std.math.max(bytes.len, 1))? orelse return null;
+    locked := GlobalLock(memory);
+    if locked? => at: {
+        std.mem.copy(([*mut]u8).from(at)[0..bytes.len], bytes);
+        _ = GlobalUnlock(memory);
+        return memory;
     }
+    _ = GlobalFree(memory);
+    return null;
+};
+
+// A registered clipboard format, by name.
+format_named := proc(name: *[]u8) -> u32 {
+    if name.len == 0 or name.len > 200 { return 0 }
+    units: [256]u16 = undefined;
+    return RegisterClipboardFormatW(wide((*str).from_unchecked(name), units mut&));
+};
+
+CF_DIB: u32 = 8;
+CF_DIBV5: u32 = 17;
+CF_HDROP: u32 = 15;
+CF_TEXT: u32 = 1;
+
+// How a MIME type goes on the Windows clipboard: its format, and how its
+// bytes change on the way (text: UTF-16; html: CF_HTML's header; bmp: the
+// file header goes; uri-list: a DROPFILES list of paths).
+Way := union { text:, html:, bmp:, files:, raw: };
+
+way_of := proc(kind: *[]u8) -> Way {
+    if types.is_text_kind(kind) { return .text }
+    if kind.eq("text/html"&) { return .html }
+    if kind.eq("image/bmp"&) { return .bmp }
+    if kind.eq("text/uri-list"&) { return .files }
+    return .raw;
+};
+
+format_of := proc(kind: *[]u8) -> u32 {
+    switch way_of(kind) {
+        .text do { return CF_UNICODETEXT }
+        .html do { return format_named("HTML Format"&) }
+        .bmp do { return CF_DIB }
+        .files do { return CF_HDROP }
+        .raw do { return format_named("PNG"& if kind.eq("image/png"&) else kind) }
+    }
+};
+
+// Puts the same thing in several forms (MIME types) on the clipboard.
+// "image/png" goes as the "PNG" format (Office, browsers, Paint.NET read
+// it); add "image/bmp" (a .bmp file's bytes) for programs that only read
+// CF_DIB, such as Paint. "text/html" and "text/uri-list" become
+// "HTML Format" and CF_HDROP (files to paste in Explorer).
+Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) -> Result(MediaError) {
+    if !open_clipboard(this*.state*.hwnd) { return .{ .window = "the clipboard is busy"& } }
+    defer _ = CloseClipboard();
     _ = EmptyClipboard();
-    if SetClipboardData(CF_UNICODETEXT, memory) == null {
-        _ = GlobalFree(memory);         // (the clipboard didn't take it)
+    for item: in items {
+        format := format_of(item*.kind);
+        if format == 0 { continue }
+        memory: ?Handle = null;
+        switch way_of(item*.kind) {
+            .text do { memory = text_memory((*str).from_unchecked(item*.bytes)) }
+            .html do { memory = html_memory(item*.bytes) }
+            .bmp do { if item*.bytes.len > 14 { memory = bytes_memory(item*.bytes[14..]) } }
+            .files do { memory = drop_memory(item*.bytes) }
+            .raw do { memory = bytes_memory(item*.bytes) }
+        }
+        if memory? => m: {
+            if SetClipboardData(format, m) == null { _ = GlobalFree(m) }
+        }
     }
-    _ = CloseClipboard();
     return .ok;
+};
+
+// CF_HTML: a header of offsets, then the page with the fragment marked.
+html_memory := proc(fragment: *[]u8) -> ?Handle {
+    a := std.heap.allocator;
+    before := "<html><body>\r\n<!--StartFragment-->"&;
+    after := "<!--EndFragment-->\r\n</body></html>"&;
+    header_len: usize = 105;            // the header below, with 10-digit numbers
+    start_html := header_len;
+    start_fragment := start_html + before.len;
+    end_fragment := start_fragment + fragment.len;
+    end_html := end_fragment + after.len;
+    text := f"Version:0.9\r\nStartHTML:{start_html#010}\r\nEndHTML:{end_html#010}\r\nStartFragment:{start_fragment#010}\r\nEndFragment:{end_fragment#010}\r\n{before#s}{fragment#s}{after#s}".allocate(a).ok orelse return null;
+    defer a.free(text);
+    return bytes_memory(text);
+};
+
+// CF_HDROP: a DROPFILES header (where the list starts, wide) and the
+// paths, each with its 0, then another 0.
+drop_memory := proc(uri_list: *[]u8) -> ?Handle {
+    a := std.heap.allocator;
+    list := types.FileList{ };
+    defer list mut&.drop(a);
+    _ = list mut&.add_uri_list(a, uri_list);
+    files := list mut&.files(a);
+    units := std.List(u16){ };
+    defer units mut&.drop(a);
+    for _ in 0..10 { _ = units mut&.append(a, 0) }          // 20 bytes: the header
+    for path: in files.paths {
+        if winshell.to_wide(a, path*)? => w: {
+            defer a.free(w);
+            for c: in w {
+                if c* == '/' { _ = units mut&.append(a, '\\') } else { _ = units mut&.append(a, c*) }
+            }
+        }
+    }
+    _ = units mut&.append(a, 0);
+    u := units.elems;
+    u[0]* = 20;                         // pFiles
+    u[8]* = 1;                          // fWide
+    bytes := ([*]u8).from(u.ptr)[0..u.len * 2];
+    return bytes_memory(bytes);
+};
+
+// The kinds (MIME types) the clipboard holds now, into `out`: their count.
+Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> usize {
+    out.clear();
+    if !open_clipboard(this*.state*.hwnd) { return 0 }
+    defer _ = CloseClipboard();
+    html := format_named("HTML Format"&);
+    png := format_named("PNG"&);
+    format: u32 = 0;
+    while true {
+        format = EnumClipboardFormats(format);
+        if format == 0 { break }
+        if format == CF_UNICODETEXT or format == CF_TEXT {
+            out.add(types.TEXT_KIND);
+        } else if format == html {
+            out.add("text/html"&);
+        } else if format == png {
+            out.add("image/png"&);
+        } else if format == CF_DIB or format == CF_DIBV5 {
+            out.add("image/bmp"&);
+        } else if format == CF_HDROP {
+            out.add("text/uri-list"&);
+        } else if format >= 0xc000 {
+            // another registered format: a MIME type's name, if it is one
+            name: [256]u16 = undefined;
+            n := GetClipboardFormatNameW(format, name mut&[0..].ptr, 255);
+            if n > 0 {
+                bytes: [512]u8 = undefined;
+                k := WideCharToMultiByte(65001, 0, name&[0..].ptr, n, bytes mut&[0..].ptr, 511, null, null);
+                if k > 0 {
+                    got := bytes&[0..usize.from(k)];
+                    slash := false;
+                    for b: in got { slash = slash or b* == '/' }
+                    if slash { out.add(got) }
+                }
+            }
+        }
+    }
+    return out*.count;
+};
+
+// The clipboard's bytes as `kind`, allocated with `a`; null when it
+// doesn't hold that kind.
+Window.clipboard_data := proc(this: *mut Self, a: std.mem.Allocator, kind: *str) -> Result(MediaError, ?*mut []u8) {
+    switch way_of(kind) {
+        .text do {
+            text := try this.clipboard(a);
+            if text? => t: {
+                return t.bytes_unchecked();      // (the caller owns it: whole, as allocated)
+            }
+            return null;
+        }
+        else { }
+    }
+    if !open_clipboard(this*.state*.hwnd) { return .{ .window = "the clipboard is busy"& } }
+    defer _ = CloseClipboard();
+    format := format_of(kind);
+    if format == CF_DIB and IsClipboardFormatAvailable(CF_DIB) == 0 { return null }
+    memory := GetClipboardData(format)? orelse return null;
+    switch way_of(kind) {
+        .files do { return uri_list_of(a, memory) }
+        else { }
+    }
+    at := GlobalLock(memory)? orelse return null;
+    defer _ = GlobalUnlock(memory);
+    size := GlobalSize(memory);
+    bytes := ([*]u8).from(at)[0..size];
+    switch way_of(kind) {
+        .html do { bytes = html_fragment(bytes) }
+        else { }
+    }
+    extra: usize = 14 if format == CF_DIB else 0;
+    out := a.alloc(u8, bytes.len + extra).ok orelse return .out_of_memory;
+    if format == CF_DIB {
+        // a .bmp file: its 14-byte header, then the DIB
+        header_size := u32.from(bytes[0]*) | u32.from(bytes[1]*) << 8;
+        colors: u32 = 0;
+        if bytes.len >= 40 {
+            used := u32.from(bytes[32]*) | u32.from(bytes[33]*) << 8;
+            bits := u32.from(bytes[14]*);
+            compression := u32.from(bytes[16]*);
+            colors = used if used != 0 else (u32.from(1) << bits if bits <= 8 else 0);
+            if compression == 3 and header_size == 40 { colors = 3 }   // BI_BITFIELDS masks
+        }
+        offset := 14 + header_size + colors * 4;
+        total := u32.truncate(out.len);
+        out[0]* = 'B';
+        out[1]* = 'M';
+        for i: in 0..4 { out[2 + i]* = u8.truncate(total >> u32.from(i * 8)) }
+        for i: in 6..10 { out[i]* = 0 }
+        for i: in 0..4 { out[10 + i]* = u8.truncate(offset >> u32.from(i * 8)) }
+    }
+    std.mem.copy(out[extra..], bytes);
+    return out;
+};
+
+// CF_HTML's fragment (between StartFragment and EndFragment).
+html_fragment := proc(bytes: *[]u8) -> *[]u8 {
+    number := proc(bytes: *[]u8, key: *[]u8) -> ?usize {
+        i: usize = 0;
+        while i + key.len < bytes.len and i < 400 {
+            if bytes[i..i + key.len].eq(key) {
+                n: usize = 0;
+                k := i + key.len;
+                while k < bytes.len and bytes[k]* >= '0' and bytes[k]* <= '9' {
+                    n = n * 10 + usize.from(bytes[k]* - '0');
+                    k += 1;
+                }
+                return n;
+            }
+            i += 1;
+        }
+        return null;
+    };
+    start := number(bytes, "StartFragment:"&)? orelse return bytes;
+    end := number(bytes, "EndFragment:"&)? orelse return bytes;
+    if start > end or end > bytes.len { return bytes }
+    return bytes[start..end];
+};
+
+// CF_HDROP's files as a text/uri-list ("file:///C:/..." lines).
+uri_list_of := proc(a: std.mem.Allocator, drop: Handle) -> Result(MediaError, ?*mut []u8) {
+    list := types.FileList{ };
+    defer list mut&.drop(a);
+    if !winshell.add_hdrop(list mut&, a, drop) { return null }
+    files := list mut&.files(a);
+    out := std.List(u8){ };
+    for path: in files.paths {
+        _ = out mut&.extend(a, "file:///"&);
+        for b: in path* {
+            c := b*;
+            if c == '\\' { c = '/' }
+            plain := (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '/' or c == ':' or c == '-' or c == '_' or c == '.' or c == '~';
+            if plain {
+                _ = out mut&.append(a, c);
+            } else {
+                digits := "0123456789ABCDEF"&;
+                _ = out mut&.append(a, '%');
+                _ = out mut&.append(a, digits[usize.from(c >> 4)]*);
+                _ = out mut&.append(a, digits[usize.from(c & 15)]*);
+            }
+        }
+        _ = out mut&.extend(a, "\r\n"&);
+    }
+    switch out mut&.to_owned_slice(a) {
+        .ok => bytes: do { return bytes }
+        .err do {
+            out mut&.drop(a);
+            return .out_of_memory;
+        }
+    }
+};
+
+// Windows has no primary selection: the window keeps the text, for its
+// own `primary()`.
+Window.set_primary := proc(this: *mut Self, text: *str) -> Result(MediaError) {
+    items := [types.ClipItem{ .kind = types.TEXT_KIND, .bytes = text }];
+    if !this*.state*.chosen_text mut&.set(items&[0..]) { return .out_of_memory }
+    return .ok;
+};
+
+Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaError, ?*mut str) {
+    text := this*.state*.chosen_text&.find(types.TEXT_KIND)? orelse return null;
+    return a.dupe_str((*str).from_unchecked(text)).ok orelse return .out_of_memory;
+};
+
+// ---- the tray icon and notifications (wintray.nox)
+
+// Shows the program's icon in the taskbar's notification area, changes
+// it, or (null) takes it away. A click gives `.tray_clicked`; a right
+// click opens its menu (`.tray_menu`).
+Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
+    s := this*.state;
+    return s*.tray mut&.set(s*.hwnd, tray);
+};
+
+// Shows a notification (from the tray icon, or an icon shown for it: on
+// Windows 10 and 11 a toast). One at a time; no buttons here.
+Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
+    s := this*.state;
+    replaced: ?u32 = null;
+    id := s*.tray mut&.notify(s*.hwnd, s*.icons[1] if s*.icons[1] != null else s*.icons[0], n, replaced mut&);
+    if replaced? => old: { s.push(.{ .notification = .{ .id = old, .action = .closed } }) }
+    return id;
+};
+
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    this*.state*.tray mut&.withdraw(id);
 };
 
 // The clipboard's text (lines ending in LF, allocated with `a`; U+FFFD

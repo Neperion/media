@@ -40,7 +40,8 @@ const KEYS = (() => {
 const BUTTON = [1, 2, 3, 4, 5];
 
 const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
-    DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20;
+    DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20,
+    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22;
 
 // Gamepads, the Gamepad API's "standard" layout: its button i is
 // media.PadButton PAD_BUTTON[i] (-1: the triggers, axes 4 and 5 here).
@@ -124,11 +125,29 @@ export class Media {
         // next frame, when the text is already here. (Line ends: \n, as on
         // the other systems.)
         this.clip = null;               // UTF-8 bytes
+        this.clipItems = new Map();     // every kind (MIME type) pasted or set: its bytes
+        this.notes = new Map();         // the notifications showing, by id
         this.padsSeen = [];             // by the Gamepad API's index: what the program was told
         addEventListener("paste", (e) => {
             if (e.defaultPrevented || !this.windows.some((w) => w && w.canvas === document.activeElement)) return;
             const text = e.clipboardData?.getData("text/plain");
             if (text) this.clip = new TextEncoder().encode(text.replace(/\r\n?/g, "\n"));
+            // every kind: strings now, files (a pasted picture) when read
+            const items = new Map();
+            if (this.clip) items.set("text/plain;charset=utf-8", this.clip);
+            for (const type of e.clipboardData?.types ?? []) {
+                if (type === "Files" || type === "text/plain") continue;
+                items.set(type, new TextEncoder().encode(e.clipboardData.getData(type)));
+            }
+            const reads = [];
+            for (const item of e.clipboardData?.items ?? []) {
+                if (item.kind !== "file") continue;
+                const file = item.getAsFile();
+                if (file) reads.push(file.arrayBuffer().then((b) => items.set(item.type || file.type, new Uint8Array(b))));
+            }
+            this.clipItems = items;
+            this.tell([CLIPBOARD_CHANGED]);
+            if (reads.length > 0) Promise.allSettled(reads).then(() => this.tell([CLIPBOARD_CHANGED]));
             e.preventDefault();
         });
     }
@@ -356,9 +375,90 @@ export class Media {
                     actuator.playEffect("dual-rumble", effect).catch(() => { });
                     return 1;
                 },
+                media_clipboard_begin() { self.clipNext = new Map(); },
+                media_clipboard_add(kind, kindLen, bytes, length) {
+                    self.clipNext?.set(text(kind, kindLen), new Uint8Array(self.memory.buffer, bytes >>> 0, length >>> 0).slice());
+                },
+                media_clipboard_commit() {
+                    const items = new Map();
+                    for (const [kind, bytes] of self.clipNext ?? []) {
+                        const plain = /^(text\/plain(;charset=utf-8)?|UTF8_STRING|STRING|TEXT)$/i.test(kind);
+                        items.set(plain ? "text/plain;charset=utf-8" : kind, bytes);
+                    }
+                    self.clipNext = null;
+                    self.clipItems = items;
+                    self.clip = items.get("text/plain;charset=utf-8") ?? null;
+                    // the kinds browsers take (only shortly after a click or a key)
+                    const blobs = {};
+                    if (self.clip) blobs["text/plain"] = new Blob([self.clip], { type: "text/plain" });
+                    for (const kind of ["text/html", "image/png"]) {
+                        if (items.has(kind)) blobs[kind] = new Blob([items.get(kind)], { type: kind });
+                    }
+                    if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+                        navigator.clipboard.write([new ClipboardItem(blobs)]).catch(() => { });
+                    } else if (self.clip) {
+                        navigator.clipboard?.writeText(new TextDecoder().decode(self.clip)).catch(() => { });
+                    }
+                    self.tell([CLIPBOARD_CHANGED]);
+                },
+                media_clipboard_kinds(out, cap) {
+                    const bytes = new TextEncoder().encode([...self.clipItems.keys()].join("\n"));
+                    const n = Math.min(bytes.length, cap >>> 0);
+                    new Uint8Array(self.memory.buffer, out >>> 0, n).set(bytes.subarray(0, n));
+                    return n;
+                },
+                media_clipboard_data_length(kind, kindLen) { return self.clipItems.get(text(kind, kindLen))?.length ?? -1; },
+                media_clipboard_data_copy(kind, kindLen, out) {
+                    const bytes = self.clipItems.get(text(kind, kindLen));
+                    if (bytes) new Uint8Array(self.memory.buffer, out >>> 0, bytes.length).set(bytes);
+                },
+                media_notify(id, title, titleLen, body, bodyLen, icon, width, height, critical, seconds) {
+                    if (typeof Notification === "undefined" || Notification.permission === "denied") return 0;
+                    let iconUrl;
+                    if (icon && width > 0 && height > 0) {
+                        const from = new Uint32Array(self.memory.buffer, icon >>> 0, width * height);
+                        const c = document.createElement("canvas");
+                        c.width = width;
+                        c.height = height;
+                        const ctx = c.getContext("2d");
+                        const image = ctx.createImageData(width, height);
+                        const to = new Uint32Array(image.data.buffer);
+                        for (let i = 0; i < from.length; i++) {
+                            const p = from[i];
+                            to[i] = ((p & 0xff000000) | ((p & 0xff) << 16) | (p & 0xff00) | ((p >>> 16) & 0xff)) >>> 0;
+                        }
+                        ctx.putImageData(image, 0, 0);
+                        iconUrl = c.toDataURL();
+                    }
+                    const options = { body: text(body, bodyLen), icon: iconUrl, requireInteraction: Boolean(critical) };
+                    const heading = text(title, titleLen);
+                    const show = () => {
+                        let answered = false;
+                        const n = new Notification(heading, options);
+                        self.notes.set(id, n);
+                        n.onclick = () => {
+                            answered = true;
+                            window.focus();
+                            self.tell([NOTIFICATION, id, 0]);
+                            n.close();
+                        };
+                        n.onclose = () => {
+                            self.notes.delete(id);
+                            if (!answered) self.tell([NOTIFICATION, id, 1]);
+                            answered = true;
+                        };
+                        if (seconds > 0) setTimeout(() => n.close(), seconds * 1000);
+                    };
+                    if (Notification.permission === "granted") show();
+                    else Notification.requestPermission().then((p) => p === "granted" ? show() : self.tell([NOTIFICATION, id, 1])).catch(() => self.tell([NOTIFICATION, id, 1]));
+                    return 1;
+                },
+                media_withdraw(id) { self.notes.get(id)?.close(); },
                 media_clipboard_set(address, length) {
                     const bytes = new Uint8Array(self.memory.buffer, address >>> 0, length >>> 0).slice();
                     self.clip = bytes;
+                    self.clipItems = new Map([["text/plain;charset=utf-8", bytes]]);
+                    self.tell([CLIPBOARD_CHANGED]);
                     navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).catch(() => { });
                 },
                 media_files_count(id) { return self.windows[id]?.files.names.length ?? 0; },
