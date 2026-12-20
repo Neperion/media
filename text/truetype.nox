@@ -20,6 +20,7 @@ variations := import("variations.nox");
 TextError := types.TextError;
 Outline := types.Outline;
 Builder := types.Builder;
+PathCmd := types.PathCmd;
 Axis := variations.Axis;
 Variation := variations.Variation;
 MAX_AXES := variations.MAX_AXES;
@@ -72,6 +73,10 @@ Font := struct {
     values: [MAX_AXES]f32 = [0.0].repeat(MAX_AXES),     // on each axis, in its units
     coords: [MAX_AXES]i32 = [0].repeat(MAX_AXES),       // the same normalized (2.14)
     varied: bool = false,       // anywhere but the default
+    // a faux italic, for a family without an italic font: outlines leaned
+    // right by moving each point `slant` times its height (0.2: about 11
+    // degrees); advances and kerning stay
+    slant: f32 = 0.0,
 };
 
 // Whether the bytes start like a TrueType or OpenType font, or a collection of them.
@@ -715,6 +720,7 @@ Font.outline := proc(this: *Self, a: Allocator, glyph: u32) -> Result(TextError,
         return .{ .err = e };
     }
     o := Outline{ .cmds = builder.cmds.elems, .x_min = 0.0, .y_min = 0.0, .x_max = 0.0, .y_max = 0.0 };
+    if this*.slant != 0.0 { lean(builder.cmds.elems, this*.slant) }
     // the bounds of the points (control points included: a little loose, never short)
     first := true;
     for c: in o.cmds {
@@ -741,6 +747,18 @@ Font.outline := proc(this: *Self, a: Allocator, glyph: u32) -> Result(TextError,
         }
     }
     return o;
+};
+
+// Moves each point of `cmds` right by `k` times its height.
+lean := proc(cmds: *mut []PathCmd, k: f32) {
+    for i: in 0..cmds.len {
+        switch cmds[i]* {
+            .move => p: do { cmds[i]* = .{ .move = [p[0] + k * p[1], p[1]] } }
+            .line => p: do { cmds[i]* = .{ .line = [p[0] + k * p[1], p[1]] } }
+            .quad => q: do { cmds[i]* = .{ .quad = [q[0] + k * q[1], q[1], q[2] + k * q[3], q[3]] } }
+            .cubic => q: do { cmds[i]* = .{ .cubic = [q[0] + k * q[1], q[1], q[2] + k * q[3], q[3], q[4] + k * q[5], q[5]] } }
+        }
+    }
 };
 
 // The most points a glyph may have, its components' together.
