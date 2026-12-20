@@ -75,11 +75,18 @@ check_near := proc(a: std.mem.Allocator, name: *str, expect_name: *str) -> bool 
 
 // A GIF: each frame's pixels, one after the other.
 check_frames := proc(a: std.mem.Allocator, name: *str, expect_name: *str, frames: usize, loops: u32) -> bool {
+    return frames_within(a, name, expect_name, frames, loops, 0);
+};
+
+// Each frame's pixels within `near` levels of the expected ones (lossy
+// WebP: rounding).
+frames_within := proc(a: std.mem.Allocator, name: *str, expect_name: *str, frames: usize, loops: u32, near: i32) -> bool {
     bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
     defer a.free(bytes);
     want := std.fs.read_file(std.Stream.blocking(), a, expect_name).ok orelse return false;
     defer a.free(want);
-    switch image.gif.decode_frames(a, bytes) {
+    decoded := image.webp.decode_frames(a, bytes) if image.format_of(bytes) == .webp else image.gif.decode_frames(a, bytes);
+    switch decoded {
         .ok => anim: do {
             all := anim;
             defer all mut&.drop(a);
@@ -90,9 +97,15 @@ check_frames := proc(a: std.mem.Allocator, name: *str, expect_name: *str, frames
             size := all.frames[0]*.image.pixels.len * 4;
             for f: in all.frames, i: in 0.. {
                 got := ([*]u8).from(f*.image.pixels.ptr)[0..size];
-                if want.len < (i + 1) * size or !got.eq(want[i * size..(i + 1) * size]) {
+                if want.len < (i + 1) * size {
                     println(f"{name}: frame {i} differs");
                     return false;
+                }
+                for g: in got, w: in want[i * size..(i + 1) * size] {
+                    if std.math.abs(i32.from(g*) - i32.from(w*)) > near {
+                        println(f"{name}: frame {i} differs");
+                        return false;
+                    }
                 }
             }
             println(f"{name}: {all.width}x{all.height}, {all.frames.len} frames ok");
@@ -103,6 +116,109 @@ check_frames := proc(a: std.mem.Allocator, name: *str, expect_name: *str, frames
             return false;
         }
     }
+};
+
+// A picture written as PNG and read back: the same pixels, and the
+// colour type the encoder should have picked.
+png_round := proc(a: std.mem.Allocator, name: *str, pic: *image.Image, color: u8) -> bool {
+    file := image.png.encode(a, pic).ok orelse return false;
+    defer a.free(file);
+    raw := pic*.pixels.len * 4;
+    switch image.decode(a, file) {
+        .ok => back: do {
+            b := back;
+            defer b mut&.drop(a);
+            same := ([*]u8).from(b.pixels.ptr)[0..b.pixels.len * 4].eq(([*]u8).from(pic*.pixels.ptr)[0..raw]);
+            got := file[25]*;
+            println(f"png {name}: {raw} -> {file.len} bytes, colour type {got}, {"ok"& if same and got == color else "DIFFERS"&}");
+            return same and got == color;
+        }
+        .err => why: do {
+            println(f"png {name}: {why.describe()}");
+            return false;
+        }
+    }
+};
+
+// A file this library wrote, read back: the same pixels.
+same_back := proc(a: std.mem.Allocator, name: *str, file: *[]u8, pic: *image.Image) -> bool {
+    switch image.decode(a, file) {
+        .ok => back: do {
+            b := back;
+            defer b mut&.drop(a);
+            same := b.width == pic*.width and ([*]u8).from(b.pixels.ptr)[0..b.pixels.len * 4].eq(([*]u8).from(pic*.pixels.ptr)[0..pic*.pixels.len * 4]);
+            println(f"{name} round trip: {file.len} bytes, {"ok"& if same else "DIFFERS"&}");
+            return same;
+        }
+        .err => why: do {
+            println(f"{name} round trip: {why.describe()}");
+            return false;
+        }
+    }
+};
+
+// The icon's directory, the picture nearest a size, a pointer's hot spot,
+// and an icon file of three sizes written and picked from.
+icon_checks := proc(a: std.mem.Allocator) -> bool {
+    s := std.Stream.blocking();
+    bytes := std.fs.read_file(s, a, "tests/images/icon.ico"&).ok orelse return missing("icon.ico"&);
+    defer a.free(bytes);
+    list: [8]image.ico.Entry = undefined;
+    count := image.ico.entries(bytes, list mut&).ok orelse return false;
+    ok := count == 3;
+    icon := image.ico.decode_icon(a, bytes, 20).ok orelse return false;
+    ok = ok and icon.image.width == 32;
+    icon.image mut&.drop(a);
+    icon = image.ico.decode_icon(a, bytes, 8).ok orelse return false;
+    ok = ok and icon.image.width == 16;
+    icon.image mut&.drop(a);
+    icon = image.ico.decode_icon(a, bytes, 100).ok orelse return false;
+    ok = ok and icon.image.width == 48;
+    icon.image mut&.drop(a);
+    cur := std.fs.read_file(s, a, "tests/images/pointer.cur"&).ok orelse return missing("pointer.cur"&);
+    defer a.free(cur);
+    pointer := image.ico.decode_icon(a, cur, 0).ok orelse return false;
+    ok = ok and pointer.hot_x == 5 and pointer.hot_y == 7;
+    // written as a pointer and read back
+    out := image.ico.encode_cursor(a, pointer.image&, 5, 7).ok orelse return false;
+    defer a.free(out);
+    again := image.ico.decode_icon(a, out, 0).ok orelse return false;
+    ok = ok and again.hot_x == 5 and again.hot_y == 7 and ([*]u8).from(again.image.pixels.ptr)[0..again.image.pixels.len * 4].eq(([*]u8).from(pointer.image.pixels.ptr)[0..pointer.image.pixels.len * 4]);
+    again.image mut&.drop(a);
+    pointer.image mut&.drop(a);
+    println(f"icon directory, sizes, hot spot: {"ok"& if ok else "DIFFER"&}");
+    return ok;
+};
+
+// Floats written as HDR and read back, within RGBE's precision (8 bits
+// of the largest channel).
+hdr_round := proc(a: std.mem.Allocator) -> bool {
+    w: u32 = 40;
+    h: u32 = 9;
+    pixels := a.alloc(f32, usize.from(w * h) * 3).ok orelse return false;
+    for v: in pixels, i: in 0.. {
+        v* = f32.from(i % 17) * 0.37 + f32.from(i / 120) * 5.0 if i % 7 != 0 else 0.002;
+        if i / 3 % 9 == 0 { v* = 3.0 }        // runs
+    }
+    pic := image.FloatImage{ .width = w, .height = h, .pixels = pixels };
+    defer pic mut&.drop(a);
+    file := image.hdr.encode_float(a, pic&).ok orelse return false;
+    defer a.free(file);
+    _ = std.fs.write_file(std.Stream.blocking(), "tests/images/out.hdr"&, file);
+    back := image.hdr.decode_float(a, file).ok orelse return false;
+    b := back;
+    defer b mut&.drop(a);
+    worst: f32 = 0;
+    for i: in 0..usize.from(w * h) {
+        top := std.math.max(pixels[i * 3]*, std.math.max(pixels[i * 3 + 1]*, pixels[i * 3 + 2]*));
+        for c: in 0..3 {
+            d := std.math.abs(b.pixels[i * 3 + c]* - pixels[i * 3 + c]*) / top;
+            worst = std.math.max(worst, d);
+        }
+    }
+    ok := b.width == w and b.height == h and worst < 1.0 / 128.0;
+    println(f"hdr round trip: {file.len} bytes, worst {worst} of the brightest channel, {"ok"& if ok else "DIFFERS"&}");
+    return ok;
 };
 
 main := proc() -> i32 {
@@ -138,6 +254,42 @@ main := proc() -> i32 {
     if !check(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&) { failed += 1 }
     if !check_frames(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&, 1, 1) { failed += 1 }
     if !check_frames(a, "tests/images/anim.gif"&, "tests/images/anim.gif.rgba"&, 4, 3) { failed += 1 }
+    // TGA, ICO/CUR, HDR
+    for name: in ["photo"&, "photo_rle"&, "alpha"&, "alpha_rle"&, "small"&, "small_rle"&, "gray"&, "gray_rle"&, "five"&, "corner"&] {
+        file_buf: [128]u8 = undefined;
+        expect_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.tga".write_to(file_buf mut&).ok orelse return 1;
+        expect := f"tests/images/{name}.tga.rgba".write_to(expect_buf mut&).ok orelse return 1;
+        if !check(a, file, expect) { failed += 1 }
+    }
+    for name: in ["icon.ico"&, "icon_bmp.ico"&, "classic.ico"&, "pointer.cur"&] {
+        file_buf: [128]u8 = undefined;
+        expect_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}".write_to(file_buf mut&).ok orelse return 1;
+        expect := f"tests/images/{name}.rgba".write_to(expect_buf mut&).ok orelse return 1;
+        if !check(a, file, expect) { failed += 1 }
+    }
+    if !icon_checks(a) { failed += 1 }
+    if !check_near(a, "tests/images/bright.hdr"&, "tests/images/bright.hdr.rgba"&) { failed += 1 }
+    if !check_near(a, "tests/images/flat.hdr"&, "tests/images/flat.hdr.rgba"&) { failed += 1 }
+    for name: in ["photo_lossless"&, "alpha_lossless"&, "small_lossless"&, "big_lossless"&, "big_lossless_fast"&] {
+        file_buf: [128]u8 = undefined;
+        expect_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.webp".write_to(file_buf mut&).ok orelse return 1;
+        expect := f"tests/images/{name}.webp.rgba".write_to(expect_buf mut&).ok orelse return 1;
+        if !check(a, file, expect) { failed += 1 }
+    }
+    // (lossy ones too come out exactly as libwebp's)
+    for name: in ["photo_lossy"&, "big_lossy"&, "big_lossy_low"&, "alpha_lossy"&] {
+        file_buf: [128]u8 = undefined;
+        expect_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.webp".write_to(file_buf mut&).ok orelse return 1;
+        expect := f"tests/images/{name}.webp.rgba".write_to(expect_buf mut&).ok orelse return 1;
+        if !check(a, file, expect) { failed += 1 }
+    }
+    if !check_frames(a, "tests/images/anim_lossless.webp"&, "tests/images/anim_lossless.webp.rgba"&, 4, 3) { failed += 1 }
+    if !check_frames(a, "tests/images/anim_lossy.webp"&, "tests/images/anim_lossy.webp.rgba"&, 4, 3) { failed += 1 }
+    if !check_frames(a, "tests/images/anim_layered.webp"&, "tests/images/anim_layered.webp.rgba"&, 5, 0) { failed += 1 }
     // QOI out and back
     pic := image.Image.new(a, 37, 21).ok orelse return 1;
     defer pic mut&.drop(a);
@@ -166,6 +318,37 @@ main := proc() -> i32 {
     defer a.free(png_file);
     _ = std.fs.write_file(s, "tests/images/out.png"&, png_file);
     _ = std.fs.write_file(s, "tests/images/out.rgba"&, ([*]u8).from(pic.pixels.ptr)[0..pic.pixels.len * 4]);
+    // TGA, ICO out and back (and for make_images.py --check)
+    tga_file := image.tga.encode(a, pic&).ok orelse return 1;
+    defer a.free(tga_file);
+    _ = std.fs.write_file(s, "tests/images/out.tga"&, tga_file);
+    if !same_back(a, "tga"&, tga_file, pic&) { failed += 1 }
+    ico_file := image.ico.encode(a, ([*]image.Image).from(pic&)[0..1]).ok orelse return 1;
+    defer a.free(ico_file);
+    _ = std.fs.write_file(s, "tests/images/out.ico"&, ico_file);
+    if !same_back(a, "ico"&, ico_file, pic&) { failed += 1 }
+    if !hdr_round(a) { failed += 1 }
+    // PNG in each colour layout
+    big := image.Image.new(a, 320, 200).ok orelse return 1;
+    defer big mut&.drop(a);
+    for p: in big.pixels, i: in 0.. {
+        x := i % 320;
+        y := i / 320;
+        p* = .{ .r = u8.truncate(x * 255 / 319), .g = u8.truncate(y * 255 / 199), .b = u8.truncate((x * y) % 251), .a = 255 };
+    }
+    if !png_round(a, "rgb"&, big&, 2) { failed += 1 }
+    for p: in big.pixels, i: in 0.. { p*.a = u8.truncate(i % 320) }
+    if !png_round(a, "rgba"&, big&, 6) { failed += 1 }
+    for p: in big.pixels { p*.g = p*.r; p*.b = p*.r }
+    if !png_round(a, "grey+alpha"&, big&, 4) { failed += 1 }
+    for p: in big.pixels { p*.a = 255 }
+    if !png_round(a, "grey"&, big&, 0) { failed += 1 }
+    for p: in big.pixels, i: in 0.. {
+        k := (i % 320) / 40 + (i / 320) / 50 * 8;
+        p* = .{ .r = u8.truncate(k * 37), .g = u8.truncate(k * 91), .b = u8.truncate(k * 13), .a = 255 if k % 3 != 0 else u8.truncate(k * 7) };
+    }
+    if !png_round(a, "palette"&, big&, 3) { failed += 1 }
+    if !png_round(a, "rgba small"&, pic&, 6) { failed += 1 }
     println(f"{failed} failed");
     return failed;
 };

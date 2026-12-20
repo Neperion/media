@@ -1,0 +1,321 @@
+// WebP: lossy (VP8, vp8.nox) and lossless (VP8L, vp8l.nox) pictures,
+// opacity beside lossy ones (ALPH: plain or lossless, with its filters),
+// and animations (ANIM/ANMF: frames placed on the canvas, blended or not,
+// cleared after or not). Frames come whole, as gif.nox gives them.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+gif := import("gif.nox");
+vp8l := import("vp8l.nox");
+vp8 := import("vp8.nox");
+
+export {
+    decode,
+    decode_frames,
+    looks_like,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Animation := gif.Animation;
+Frame := gif.Frame;
+Allocator := std.mem.Allocator;
+
+le16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
+};
+
+le24 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | u32.from(b[at + 2]*) << 16;
+};
+
+le32 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | le16(b, at + 2) << 16;
+};
+
+looks_like := proc(bytes: *[]u8) -> bool {
+    return bytes.len >= 12 and bytes.starts_with("RIFF"&) and bytes[8..12].eq("WEBP"&);
+};
+
+// A chunk: its four-letter kind and body.
+Chunk := struct { kind: *[]u8, body: *[]u8 };
+
+// The chunk at `at` in `bytes`, and where the next starts (bodies are
+// padded to even lengths).
+chunk_at := proc(bytes: *[]u8, at: *mut usize) -> ?Chunk {
+    if at* + 8 > bytes.len { return null }
+    size := usize.from(le32(bytes, at* + 4));
+    start := at* + 8;
+    if size > bytes.len - start { return null }
+    c := Chunk{ .kind = bytes[at*..at* + 4], .body = bytes[start..start + size] };
+    at* = start + size + (size & 1);
+    return c;
+};
+
+// One picture: a VP8L chunk, or a VP8 chunk with the ALPH chunk before it
+// (`alpha`, maybe empty), as RGBA.
+picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk) -> Result(ImageError, Image) {
+    if coded.kind.eq("VP8L"&) {
+        w: u32 = 0;
+        h: u32 = 0;
+        argb := try vp8l.decode_argb(a, coded.body, w mut&, h mut&);
+        defer a.free(argb);
+        image := try Image.new(a, w, h);
+        for p: in image.pixels, v: in argb {
+            p* = .{ .r = u8.truncate(v* >> 16), .g = u8.truncate(v* >> 8), .b = u8.truncate(v*), .a = u8.truncate(v* >> 24) };
+        }
+        return image;
+    }
+    if !coded.kind.eq("VP8 "&) {
+        return .{ .corrupt = "a WebP frame without its picture"& };
+    }
+    image := try vp8.decode(a, coded.body);
+    if alpha? => bytes: {
+        if read_alpha(a, bytes, image mut&)? => why: {
+            image mut&.drop(a);
+            return why;
+        }
+    }
+    return image;
+};
+
+// An ALPH chunk into the picture's opacity.
+read_alpha := proc(a: Allocator, chunk: *[]u8, image: *mut Image) -> ?ImageError {
+    if chunk.len < 1 { return .truncated }
+    head := chunk[0]*;
+    method := head & 3;
+    filter := (head >> 2) & 3;
+    w := usize.from(image*.width);
+    h := usize.from(image*.height);
+    values := a.alloc(u8, w * h).ok orelse return .out_of_memory;
+    defer a.free(values);
+    if method == 0 {
+        if chunk.len - 1 < w * h { return .truncated }
+        std.mem.copy(values, chunk[1..1 + w * h]);
+    } else if method == 1 {
+        // a lossless image stream without its header: the values in green
+        bits := vp8l.Bits{ .data = chunk[1..] };
+        switch vp8l.decode_stream(a, bits mut&, image*.width, image*.height) {
+            .ok => argb: do {
+                for v: in values, p: in argb { v* = u8.truncate(p* >> 8) }
+                a.free(argb);
+            }
+            .err => why: do { return why }
+        }
+    } else {
+        return .{ .unsupported = "WebP opacity coded some other way"& };
+    }
+    // the filters undone, row by row (each against the row above)
+    using u8.wrapping;
+    for y: in 0..h {
+        row := values[y * w..(y + 1) * w];
+        if filter == 0 { break }
+        if y == 0 or filter == 1 {
+            left: u8 = 0 if y == 0 else values[(y - 1) * w]*;
+            for v: in row {
+                v* = add(v*, left);
+                left = v*;
+            }
+            continue;
+        }
+        above := values[(y - 1) * w..y * w];
+        if filter == 2 {
+            for v: in row, u: in above { v* = add(v*, u*) }
+        } else {
+            left := above[0]*;
+            corner := above[0]*;
+            for v: in row, u: in above {
+                g := i32.from(left) + i32.from(u*) - i32.from(corner);
+                v* = add(v*, u8.truncate(u32.bitcast(std.math.clamp(g, 0, 255))));
+                left = v*;
+                corner = u*;
+            }
+        }
+    }
+    for p: in image*.pixels, v: in values { p*.a = v* }
+    return null;
+};
+
+// The first frame (or the only picture).
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    anim := try decode_some(a, bytes, 1);
+    image := anim.frames[0]*.image;
+    a.free(anim.frames);
+    return image;
+};
+
+// Every frame, each the whole canvas as it shows.
+decode_frames := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Animation) {
+    return decode_some(a, bytes, 1 << 20);
+};
+
+decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageError, Animation) {
+    if !looks_like(bytes) { return .unknown_format }
+    end := std.math.min(bytes.len, usize.from(le32(bytes, 4)) + 8);
+    file := bytes[0..end];
+    at: usize = 12;
+    first := chunk_at(file, at mut&)? orelse return .truncated;
+    // a simple file: one picture
+    if first.kind.eq("VP8 "&) or first.kind.eq("VP8L"&) {
+        image := try picture(a, null, first);
+        return one_frame(a, image);
+    }
+    if !first.kind.eq("VP8X"&) or first.body.len < 10 {
+        return .{ .corrupt = "a WebP file that starts with something else"& };
+    }
+    canvas_w := le24(first.body, 4) + 1;
+    canvas_h := le24(first.body, 7) + 1;
+    if u64.from(canvas_w) * u64.from(canvas_h) > 1 << 28 { return .too_large }
+    animated := first.body[0]* & 2 != 0;
+    loops: u32 = 0;
+    alpha: ?*[]u8 = null;
+    if !animated {
+        while true {
+            c := chunk_at(file, at mut&)? orelse return .{ .corrupt = "a WebP file with no picture"& };
+            if c.kind.eq("ALPH"&) {
+                alpha = c.body;
+            } else if c.kind.eq("VP8 "&) or c.kind.eq("VP8L"&) {
+                image := try picture(a, alpha, c);
+                return one_frame(a, image);
+            }
+        }
+    }
+    // animated: each ANMF a frame on the canvas, which starts see-through
+    list := std.List(Frame){ };
+    canvas := try Image.new(a, canvas_w, canvas_h);
+    defer canvas mut&.drop(a);
+    for p: in canvas.pixels { p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
+    clear_after := false;
+    last_key := false;
+    last_x: u32 = 0;
+    last_y: u32 = 0;
+    last_w: u32 = 0;
+    last_h: u32 = 0;
+    while list.elems.len < most {
+        c := chunk_at(file, at mut&)? orelse break;
+        if c.kind.eq("ANIM"&) and c.body.len >= 6 {
+            loops = le16(c.body, 4);
+            continue;
+        }
+        if !c.kind.eq("ANMF"&) { continue }
+        if c.body.len < 16 { return frames_failed(a, list mut&, .truncated) }
+        fx := le24(c.body, 0) * 2;
+        fy := le24(c.body, 3) * 2;
+        fw := le24(c.body, 6) + 1;
+        fh := le24(c.body, 9) + 1;
+        duration := le24(c.body, 12);
+        flags := c.body[15]*;
+        blend := flags & 2 == 0;
+        if u64.from(fx) + u64.from(fw) > u64.from(canvas_w) or u64.from(fy) + u64.from(fh) > u64.from(canvas_h) {
+            return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame outside the canvas"& });
+        }
+        // the frame's own chunks
+        inner := c.body[16..];
+        k: usize = 0;
+        frame_alpha: ?*[]u8 = null;
+        coded: ?Chunk = null;
+        while true {
+            d := chunk_at(inner, k mut&)? orelse break;
+            if d.kind.eq("ALPH"&) {
+                frame_alpha = d.body;
+            } else if d.kind.eq("VP8 "&) or d.kind.eq("VP8L"&) {
+                coded = d;
+                break;
+            }
+        }
+        piece_chunk := coded? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame without its picture"& });
+        piece := switch_picture(a, frame_alpha, piece_chunk)? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame that doesn't decode"& });
+        defer piece mut&.drop(a);
+        // as libwebp's WebPAnimDecoder: a key frame starts from a clear
+        // canvas and isn't blended; otherwise the last frame's area is
+        // cleared if it asked, and see-through pixels are blended with
+        // what is under them (but not where that was just cleared)
+        full := fw == canvas_w and fh == canvas_h;
+        has_alpha := frame_alpha != null or (piece_chunk.kind.eq("VP8L"&) and piece_chunk.body.len > 4 and piece_chunk.body[4]* & 0x10 != 0);
+        first_frame := list.elems.len == 0;
+        last_full := last_w == canvas_w and last_h == canvas_h;
+        key := first_frame or ((!has_alpha or !blend) and full) or (clear_after and (last_full or last_key));
+        if key {
+            if !full {
+                for p: in canvas.pixels { p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
+            }
+        } else if clear_after {
+            for y: in last_y..last_y + last_h {
+                for x: in last_x..last_x + last_w {
+                    canvas.pixels[usize.from(y) * usize.from(canvas_w) + usize.from(x)]* = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+                }
+            }
+        }
+        pw := std.math.min(piece.width, fw);
+        ph := std.math.min(piece.height, fh);
+        for y: in 0..usize.from(ph) {
+            for x: in 0..usize.from(pw) {
+                src := piece.pixels[y * usize.from(piece.width) + x]*;
+                cx := fx + u32.truncate(x);
+                cy := fy + u32.truncate(y);
+                dst := canvas.pixels[usize.from(cy) * usize.from(canvas_w) + usize.from(cx)];
+                cleared := clear_after and cx >= last_x and cx < last_x + last_w and cy >= last_y and cy < last_y + last_h;
+                dst* = over(src, dst*) if blend and !key and !cleared else src;
+            }
+        }
+        frame := Image.new(a, canvas_w, canvas_h).ok orelse return frames_failed(a, list mut&, .out_of_memory);
+        std.mem.copy(frame.pixels, canvas.pixels);
+        if !list mut&.append(a, .{ .image = frame, .delay = f32.from(duration) / 1000.0 }).ok {
+            frame mut&.drop(a);
+            return frames_failed(a, list mut&, .out_of_memory);
+        }
+        clear_after = flags & 1 != 0;
+        last_key = key;
+        last_x = fx;
+        last_y = fy;
+        last_w = fw;
+        last_h = fh;
+    }
+    if list.elems.len == 0 {
+        list mut&.drop(a);
+        return .{ .corrupt = "a WebP animation with no frames"& };
+    }
+    frames := list mut&.to_owned_slice(a).ok orelse return frames_failed(a, list mut&, .out_of_memory);
+    return Animation{ .width = canvas_w, .height = canvas_h, .frames = frames, .loops = loops };
+};
+
+switch_picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk) -> ?Image {
+    switch picture(a, alpha, coded) {
+        .ok => image: do { return image }
+        .err do { return null }
+    }
+};
+
+one_frame := proc(a: Allocator, image: Image) -> Result(ImageError, Animation) {
+    frames := a.alloc(Frame, 1).ok orelse return lone_failed(a, image);
+    frames[0]* = .{ .image = image, .delay = 0 };
+    return Animation{ .width = image.width, .height = image.height, .frames = frames, .loops = 0 };
+};
+
+lone_failed := proc(a: Allocator, image: Image) -> Result(ImageError, Animation) {
+    i := image;
+    i mut&.drop(a);
+    return .out_of_memory;
+};
+
+frames_failed := proc(a: Allocator, list: *mut std.List(Frame), why: ImageError) -> Result(ImageError, Animation) {
+    for f: in list*.elems { f*.image mut&.drop(a) }
+    list.drop(a);
+    return why;
+};
+
+// `src` over `dst`, neither premultiplied (libwebp's integer steps, so
+// frames match what it shows).
+over := proc(src: Rgba, dst: Rgba) -> Rgba {
+    if src.a == 255 { return src }
+    if src.a == 0 { return dst }
+    sa := u32.from(src.a);
+    dst_factor := (u32.from(dst.a) * (256 - sa)) >> 8;
+    blend_a := sa + dst_factor;
+    scale := (u32.from(1) << 24) / blend_a;
+    mix := proc(s: u8, d: u8, sa: u32, df: u32, scale: u32) -> u8 {
+        return u8.truncate(((u32.from(s) * sa + u32.from(d) * df) * scale) >> 24);
+    };
+    return .{ .r = mix(src.r, dst.r, sa, dst_factor, scale), .g = mix(src.g, dst.g, sa, dst_factor, scale), .b = mix(src.b, dst.b, sa, dst_factor, scale), .a = u8.truncate(blend_a) };
+};

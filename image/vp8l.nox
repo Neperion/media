@@ -1,0 +1,615 @@
+// VP8L, WebP's lossless coding (RFC 9649 section 3): transforms
+// (predictors, colour decorrelation, green subtracted, palettes with
+// pixels packed), a colour cache, Huffman codes chosen per tile, and
+// LZ77 copies whose short distances name nearby pixels in 2D. Gives
+// 0xAARRGGBB pixels; webp.nox reads the file around it.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Bits,
+    decode_argb,
+    decode_stream,
+}
+
+ImageError := types.ImageError;
+Allocator := std.mem.Allocator;
+
+// ---------------------------------------------------------------- bits
+
+Bits := struct {
+    data: *[]u8,
+    at: usize = 0,              // next byte to load
+    acc: u64 = 0,
+    count: u32 = 0,
+    over: bool = false,         // read past the end
+};
+
+Bits.fill := proc(this: *mut Self) {
+    while this*.count <= 56 {
+        if this*.at < this*.data.len {
+            this*.acc |= u64.from(this*.data[this*.at]*) << u64.from(this*.count);
+            this*.at += 1;
+            this*.count += 8;
+        } else if this*.count == 0 {
+            this*.over = true;
+            this*.count += 8;           // (zeros past the end)
+        } else {
+            break;
+        }
+    }
+};
+
+Bits.read := proc(this: *mut Self, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    if this*.count < n { this.fill() }
+    if this*.count < n {
+        this*.over = true;
+        this*.count = n;
+    }
+    v := u32.truncate(this*.acc & ((u64.from(1) << u64.from(n)) - 1));
+    this*.acc >>= u64.from(n);
+    this*.count -= n;
+    return v;
+};
+
+Bits.peek := proc(this: *mut Self, n: u32) -> u32 {
+    if this*.count < n { this.fill() }
+    return u32.truncate(this*.acc & ((u64.from(1) << u64.from(n)) - 1));
+};
+
+Bits.skip := proc(this: *mut Self, n: u32) {
+    if n > this*.count {
+        this*.over = true;
+        this*.acc = 0;
+        this*.count = 0;
+        return;
+    }
+    this*.acc >>= u64.from(n);
+    this*.count -= n;
+};
+
+// ---------------------------------------------------------------- Huffman codes
+
+FAST_BITS: u32 = 9;
+
+// A canonical code: a table on the next 9 bits (symbol << 4 | length; 0
+// when the code is longer), and the counts and sorted symbols for the
+// rest. `single`: a code of one symbol takes no bits.
+Code := struct {
+    fast: [512]u16 = [0].repeat(512),
+    counts: [16]u16 = [0].repeat(16),
+    symbols: *mut []u16 = undefined,
+    single: i32 = -1,
+};
+
+Code.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.single < 0 { a.free(this*.symbols) }
+};
+
+// From the lengths of each symbol; false when they make no complete code.
+Code.build := proc(this: *mut Self, a: Allocator, lengths: *[]u8) -> bool {
+    used: usize = 0;
+    last: usize = 0;
+    for l: in lengths, s: in 0.. {
+        if l* > 0 {
+            used += 1;
+            last = s;
+        }
+    }
+    if used == 0 { return false }
+    if used == 1 {
+        this*.single = i32.truncate(last);
+        return true;
+    }
+    for c: in this*.counts mut& { c* = 0 }
+    for l: in lengths { this*.counts[usize.from(l*)] += 1 }
+    this*.counts[0] = 0;
+    // complete: the lengths fill the code space exactly
+    room: i32 = 1;
+    for bits: in 1..16 {
+        room = room * 2 - i32.from(this*.counts[bits]);
+        if room < 0 { return false }
+    }
+    if room != 0 { return false }
+    this*.symbols = a.alloc(u16, used).ok orelse return false;
+    offsets: [16]u16 = [0].repeat(16);
+    for bits: in 1..15 { offsets[bits + 1] = offsets[bits] + this*.counts[bits] }
+    for l: in lengths, s: in 0.. {
+        if l* > 0 {
+            this*.symbols[usize.from(offsets[usize.from(l*)])]* = u16.truncate(s);
+            offsets[usize.from(l*)] += 1;
+        }
+    }
+    // the table: each short code, reversed (the stream gives its first bit lowest)
+    for f: in this*.fast mut& { f* = 0 }
+    code: u32 = 0;
+    k: usize = 0;
+    for bits: in 1..16 {
+        for _ in 0..usize.from(this*.counts[bits]) {
+            if u32.from(bits) <= FAST_BITS {
+                r: u32 = 0;
+                for i: in 0..u32.from(bits) { r |= ((code >> i) & 1) << (u32.from(bits) - 1 - i) }
+                step := u32.from(1) << u32.from(bits);
+                at := r;
+                while at < 512 {
+                    this*.fast[usize.from(at)] = this*.symbols[k]* << 4 | u16.truncate(bits);
+                    at += step;
+                }
+            }
+            code += 1;
+            k += 1;
+        }
+        code <<= 1;
+    }
+    return true;
+};
+
+Code.read := proc(this: *Self, bits: *mut Bits) -> u32 {
+    if this*.single >= 0 { return u32.bitcast(this*.single) }
+    e := this*.fast[usize.from(bits.peek(FAST_BITS))];
+    if e != 0 {
+        bits.skip(u32.from(e & 15));
+        return u32.from(e >> 4);
+    }
+    // longer: bit by bit (canonical: the first code of each length)
+    code: i32 = 0;
+    first: i32 = 0;
+    index: i32 = 0;
+    for len: in 1..16 {
+        code |= i32.bitcast(bits.read(1));
+        count := i32.from(this*.counts[len]);
+        if code - first < count {
+            return u32.from(this*.symbols[usize.from(index + code - first)]*);
+        }
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    bits*.over = true;
+    return 0;
+};
+
+// The five codes a tile uses: green with lengths and the cache, red,
+// blue, alpha, distance.
+Group := struct { codes: [5]Code = undefined };
+
+CODE_LENGTH_ORDER: [19]u8 = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+// Reads one code's lengths and builds it (alphabet `size`).
+read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -> bool {
+    static lengths: [2328]u8 = undefined;          // 256 + 24 + 2048 at most
+    for l: in lengths mut&[0..std.math.max(size, 256)] { l* = 0 }
+    if bits.read(1) == 1 {
+        // simple: one or two symbols
+        two := bits.read(1) == 1;
+        first := bits.read(1 + 7 * bits.read(1));
+        lengths[usize.from(first)] = 1;
+        if two { lengths[usize.from(bits.read(8))] = 1 }
+        return code.build(a, lengths&[0..std.math.max(size, 256)]);
+    }
+    // the lengths, Huffman coded
+    cl_lengths: [19]u8 = [0].repeat(19);
+    n := usize.from(bits.read(4)) + 4;
+    for i: in 0..n { cl_lengths[usize.from(CODE_LENGTH_ORDER[i])] = u8.truncate(bits.read(3)) }
+    cl := Code{ };
+    if !cl mut&.build(a, cl_lengths&) { return false }
+    defer cl mut&.drop(a);
+    most := size;
+    if bits.read(1) == 1 {
+        nbits := 2 + 2 * bits.read(3);
+        most = usize.from(bits.read(nbits)) + 2;
+        if most > size { return false }
+    }
+    symbol: usize = 0;
+    previous: u8 = 8;
+    while symbol < size {
+        if most == 0 { break }
+        most -= 1;
+        v := cl&.read(bits);
+        if bits*.over { return false }
+        if v < 16 {
+            lengths[symbol] = u8.truncate(v);
+            symbol += 1;
+            if v != 0 { previous = u8.truncate(v) }
+        } else {
+            repeat: usize = 0;
+            value: u8 = 0;
+            if v == 16 {
+                repeat = usize.from(bits.read(2)) + 3;
+                value = previous;
+            } else if v == 17 {
+                repeat = usize.from(bits.read(3)) + 3;
+            } else {
+                repeat = usize.from(bits.read(7)) + 11;
+            }
+            if symbol + repeat > size { return false }
+            for _ in 0..repeat {
+                lengths[symbol] = value;
+                symbol += 1;
+            }
+        }
+    }
+    return code.build(a, lengths&[0..size]);
+};
+
+// ---------------------------------------------------------------- image streams
+
+LENGTH_CODES: usize = 24;
+
+DISTANCE_MAP: [120]u8 = [
+    0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a, 0x26, 0x2a,
+    0x38, 0x05, 0x37, 0x39, 0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04,
+    0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45,
+    0x4b, 0x34, 0x3c, 0x03, 0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d,
+    0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
+    0x66, 0x6a, 0x22, 0x2e, 0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b, 0x32, 0x3e,
+    0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f, 0x64, 0x6c, 0x42, 0x4e,
+    0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b, 0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e,
+    0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d,
+    0x51, 0x5f, 0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+];
+
+// A length or distance from its prefix symbol and extra bits.
+prefix_value := proc(bits: *mut Bits, symbol: u32) -> usize {
+    if symbol < 4 { return usize.from(symbol) + 1 }
+    extra := (symbol - 2) >> 1;
+    offset := (2 + (symbol & 1)) << extra;
+    return usize.from(offset + bits.read(extra)) + 1;
+};
+
+subsample := proc(size: u32, b: u32) -> u32 {
+    return (size + (u32.from(1) << b) - 1) >> b;
+};
+
+Failure := union { corrupt: *str, out_of_memory: };
+
+fail_of := proc(f: Failure) -> ImageError {
+    switch f {
+        .corrupt => why: do { return .{ .corrupt = why } }
+        .out_of_memory do { return .out_of_memory }
+    }
+};
+
+// The coded pixels of a `width` x `height` image (`top`: the main image,
+// which may choose codes per tile; the others are the transforms' and
+// the code map's).
+entropy_image := proc(a: Allocator, bits: *mut Bits, width: u32, height: u32, top: bool) -> Result(Failure, *mut []u32) {
+    cache_bits: u32 = 0;
+    if bits.read(1) == 1 {
+        cache_bits = bits.read(4);
+        if cache_bits < 1 or cache_bits > 11 { return .{ .corrupt = "a WebP colour cache of the wrong size"& } }
+    }
+    // which group of codes each tile uses
+    map: ?*mut []u32 = null;
+    map_bits: u32 = 0;
+    groups: usize = 1;
+    if top and bits.read(1) == 1 {
+        map_bits = bits.read(3) + 2;
+        m := try entropy_image(a, bits, subsample(width, map_bits), subsample(height, map_bits), false);
+        for v: in m {
+            v* = (v* >> 8) & 0xffff;
+            groups = std.math.max(groups, usize.from(v*) + 1);
+        }
+        map = m;
+    }
+    defer if map? => m: { a.free(m) };
+    if groups > 4096 * 4 { return .{ .corrupt = "too many WebP code groups"& } }
+    list := a.alloc(Group, groups).ok orelse return .out_of_memory;
+    built: usize = 0;
+    defer {
+        for g: in list[0..built] {
+            for c: in g*.codes mut& { c.drop(a) }
+        }
+        a.free(list);
+    }
+    cache_size := usize.from(1) << usize.from(cache_bits) if cache_bits > 0 else 0;
+    for g: in list {
+        sizes: [5]usize = [256 + LENGTH_CODES + cache_size, 256, 256, 256, 40];
+        for k: in 0..5 {
+            g*.codes[k] = .{ };
+            if !read_code(a, bits, sizes[k], g*.codes[k] mut&) {
+                // (the codes built so far in this group)
+                for c: in g*.codes mut&[0..k] { c.drop(a) }
+                return .{ .corrupt = "a WebP Huffman code that doesn't work"& };
+            }
+        }
+        built += 1;
+    }
+    w := usize.from(width);
+    total := w * usize.from(height);
+    cache := a.alloc(u32, std.math.max(cache_size, 1)).ok orelse return .out_of_memory;
+    defer a.free(cache);
+    out := a.alloc(u32, total).ok orelse return .out_of_memory;
+    for c: in cache { c* = 0 }
+    cache_shift := 32 - cache_bits;
+    map_width := usize.from(subsample(width, map_bits));
+    i: usize = 0;
+    cached: usize = 0;              // pixels before this are in the cache
+    group := list[0];
+    while i < total {
+        if map? => m: {
+            x := i % w;
+            y := i / w;
+            group = list[usize.from(m[(y >> usize.from(map_bits)) * map_width + (x >> usize.from(map_bits))]*)];
+        }
+        green := group*.codes[0]&.read(bits);
+        if bits*.over {
+            a.free(out);
+            return .{ .corrupt = "a WebP image that ends too soon"& };
+        }
+        if green < 256 {
+            red := group*.codes[1]&.read(bits);
+            blue := group*.codes[2]&.read(bits);
+            alpha := group*.codes[3]&.read(bits);
+            out[i]* = alpha << 24 | red << 16 | green << 8 | blue;
+            i += 1;
+        } else if green < 256 + u32.truncate(LENGTH_CODES) {
+            length := prefix_value(bits, green - 256);
+            dsym := group*.codes[4]&.read(bits);
+            code := prefix_value(bits, dsym);
+            distance: usize = 0;
+            if code > 120 {
+                distance = code - 120;
+            } else {
+                d := DISTANCE_MAP[code - 1];
+                dy := usize.from(d >> 4);
+                dx := 8 - i32.from(d & 15);
+                v := i64.from(dy) * i64.from(w) + i64.from(dx);
+                distance = usize.from(v) if v >= 1 else 1;
+            }
+            if distance > i or i + length > total {
+                a.free(out);
+                return .{ .corrupt = "a WebP copy from outside the image"& };
+            }
+            for k: in 0..length { out[i + k]* = out[i + k - distance]* }
+            i += length;
+        } else {
+            index := usize.from(green - 256 - u32.truncate(LENGTH_CODES));
+            if index >= cache_size {
+                a.free(out);
+                return .{ .corrupt = "a WebP colour cache index past its end"& };
+            }
+            out[i]* = cache[index]*;
+            i += 1;
+        }
+        // the cache holds every pixel so far
+        if cache_size > 0 {
+            while cached < i {
+                p := out[cached]*;
+                cache[usize.from(u32.wrapping.mul(p, 0x1e35a7bd) >> cache_shift)]* = p;
+                cached += 1;
+            }
+        }
+    }
+    if bits*.over {
+        a.free(out);
+        return .{ .corrupt = "a WebP image that ends too soon"& };
+    }
+    return out;
+};
+
+// ---------------------------------------------------------------- transforms
+
+Transform := struct {
+    kind: u32,                      // 0 predictor, 1 colour, 2 subtract green, 3 palette
+    width: u32,                     // the image's width before it (a palette packs pixels)
+    size_bits: u32,
+    data: ?*mut []u32 = null,
+};
+
+channel := proc(p: u32, shift: u32) -> i32 {
+    return i32.bitcast((p >> shift) & 0xff);
+};
+
+average := proc(a: u32, b: u32) -> u32 {
+    return (((a ^ b) & 0xfefefefe) >> 1) + (a & b);
+};
+
+clamp_byte := proc(v: i32) -> u32 {
+    return u32.bitcast(std.math.clamp(v, 0, 255));
+};
+
+select := proc(top: u32, left: u32, corner: u32) -> u32 {
+    d: i32 = 0;
+    for shift: u32 in [0, 8, 16, 24] {
+        c := channel(corner, shift);
+        d += std.math.abs(channel(left, shift) - c) - std.math.abs(channel(top, shift) - c);
+    }
+    return top if d <= 0 else left;
+};
+
+add_subtract_full := proc(a: u32, b: u32, c: u32) -> u32 {
+    out: u32 = 0;
+    for shift: u32 in [0, 8, 16, 24] {
+        out |= clamp_byte(channel(a, shift) + channel(b, shift) - channel(c, shift)) << shift;
+    }
+    return out;
+};
+
+add_subtract_half := proc(a: u32, b: u32) -> u32 {
+    out: u32 = 0;
+    for shift: u32 in [0, 8, 16, 24] {
+        x := channel(a, shift);
+        out |= clamp_byte(x + (x - channel(b, shift)) / 2) << shift;
+    }
+    return out;
+};
+
+add_pixels := proc(a: u32, b: u32) -> u32 {
+    ag := u32.wrapping.add(a & 0xff00ff00, b & 0xff00ff00);
+    rb := u32.wrapping.add(a & 0x00ff00ff, b & 0x00ff00ff);
+    return (ag & 0xff00ff00) | (rb & 0x00ff00ff);
+};
+
+predict := proc(mode: u32, left: u32, top: u32, top_right: u32, top_left: u32) -> u32 {
+    switch mode {
+        0 do { return 0xff000000 }
+        1 do { return left }
+        2 do { return top }
+        3 do { return top_right }
+        4 do { return top_left }
+        5 do { return average(average(left, top_right), top) }
+        6 do { return average(left, top_left) }
+        7 do { return average(left, top) }
+        8 do { return average(top_left, top) }
+        9 do { return average(top, top_right) }
+        10 do { return average(average(left, top_left), average(top, top_right)) }
+        11 do { return select(top, left, top_left) }
+        12 do { return add_subtract_full(left, top, top_left) }
+        13 do { return add_subtract_half(average(left, top), top_left) }
+        else { return 0 }
+    }
+};
+
+delta := proc(t: u32, c: u32) -> u32 {
+    return u32.bitcast((i32.from(i8.bitcast(u8.truncate(t))) * i32.from(i8.bitcast(u8.truncate(c)))) >> 5);
+};
+
+// Undoes one transform on `pixels` (`width` x `height` before it, as the
+// image is after it is undone). Returns the new pixels for a palette
+// (wider: unpacked), else null (done in place).
+undo := proc(a: Allocator, t: *Transform, pixels: *mut []u32, height: u32) -> Result(Failure, ?*mut []u32) {
+    w := usize.from(t*.width);
+    h := usize.from(height);
+    switch t*.kind {
+        0 do {
+            data := t*.data?;
+            tiles_w := usize.from(subsample(t*.width, t*.size_bits));
+            for y: in 0..h {
+                for x: in 0..w {
+                    i := y * w + x;
+                    pred: u32 = 0;
+                    if y == 0 {
+                        pred = 0xff000000 if x == 0 else pixels[i - 1]*;
+                    } else if x == 0 {
+                        pred = pixels[i - w]*;
+                    } else {
+                        mode := (data[(y >> usize.from(t*.size_bits)) * tiles_w + (x >> usize.from(t*.size_bits))]* >> 8) & 15;
+                        pred = predict(mode, pixels[i - 1]*, pixels[i - w]*, pixels[i - w + 1]*, pixels[i - w - 1]*);
+                    }
+                    pixels[i]* = add_pixels(pixels[i]*, pred);
+                }
+            }
+            return null;
+        }
+        1 do {
+            data := t*.data?;
+            tiles_w := usize.from(subsample(t*.width, t*.size_bits));
+            for y: in 0..h {
+                for x: in 0..w {
+                    e := data[(y >> usize.from(t*.size_bits)) * tiles_w + (x >> usize.from(t*.size_bits))]*;
+                    green_to_red := e & 0xff;
+                    green_to_blue := (e >> 8) & 0xff;
+                    red_to_blue := (e >> 16) & 0xff;
+                    p := pixels[y * w + x]*;
+                    green := (p >> 8) & 0xff;
+                    red := u32.wrapping.add(p >> 16, delta(green_to_red, green)) & 0xff;
+                    blue := u32.wrapping.add(p, delta(green_to_blue, green)) & 0xff;
+                    blue = u32.wrapping.add(blue, delta(red_to_blue, red)) & 0xff;
+                    pixels[y * w + x]* = (p & 0xff00ff00) | red << 16 | blue;
+                }
+            }
+            return null;
+        }
+        2 do {
+            for p: in pixels {
+                green := (p* >> 8) & 0xff;
+                rb := u32.wrapping.add(p* & 0x00ff00ff, green << 16 | green);
+                p* = (p* & 0xff00ff00) | (rb & 0x00ff00ff);
+            }
+            return null;
+        }
+        else {
+            palette := t*.data?;
+            out := a.alloc(u32, w * h).ok orelse return .out_of_memory;
+            per := t*.size_bits;                    // log2 of pixels a packed one holds
+            packed_w := usize.from(subsample(t*.width, per));
+            bits_each := u32.from(8) >> per;
+            mask := (u32.from(1) << bits_each) - 1;
+            for y: in 0..h {
+                for x: in 0..w {
+                    p := pixels[y * packed_w + (x >> usize.from(per))]*;
+                    index := (p >> 8) & 0xff;
+                    if per > 0 {
+                        index = (index >> (bits_each * u32.truncate(x & ((usize.from(1) << usize.from(per)) - 1)))) & mask;
+                    }
+                    out[y * w + x]* = palette[usize.from(index)]* if usize.from(index) < palette.len else 0;
+                }
+            }
+            return out;
+        }
+    }
+};
+
+// An image stream: transforms, then the coded pixels, with the
+// transforms undone (the main image of a VP8L file, or of an ALPH chunk).
+decode_stream := proc(a: Allocator, bits: *mut Bits, width: u32, height: u32) -> Result(ImageError, *mut []u32) {
+    switch stream(a, bits, width, height) {
+        .ok => pixels: do { return pixels }
+        .err => why: do { return fail_of(why) }
+    }
+};
+
+stream := proc(a: Allocator, bits: *mut Bits, width: u32, height: u32) -> Result(Failure, *mut []u32) {
+    transforms: [4]Transform = undefined;
+    count: usize = 0;
+    seen: u32 = 0;
+    defer for t: in transforms&[0..count] {
+        if t*.data? => d: { a.free(d) }
+    };
+    w := width;
+    while bits.read(1) == 1 {
+        kind := bits.read(2);
+        if seen & (u32.from(1) << kind) != 0 { return .{ .corrupt = "a WebP transform given twice"& } }
+        seen |= u32.from(1) << kind;
+        t := Transform{ .kind = kind, .width = w, .size_bits = 0 };
+        if kind == 0 or kind == 1 {
+            t.size_bits = bits.read(3) + 2;
+            t.data = try entropy_image(a, bits, subsample(w, t.size_bits), subsample(height, t.size_bits), false);
+        } else if kind == 3 {
+            colors := bits.read(8) + 1;
+            t.size_bits = 3 if colors <= 2 else 2 if colors <= 4 else 1 if colors <= 16 else 0;
+            palette := try entropy_image(a, bits, colors, 1, false);
+            // each colour after the first is the difference from the one before
+            for i: in 1..palette.len { palette[i]* = add_pixels(palette[i]*, palette[i - 1]*) }
+            t.data = palette;
+            w = subsample(w, t.size_bits);
+        }
+        transforms[count] = t;
+        count += 1;
+    }
+    pixels := try entropy_image(a, bits, w, height, true);
+    k := count;
+    while k > 0 {
+        k -= 1;
+        switch undo(a, transforms[k]&, pixels, height) {
+            .ok => wider: do {
+                if wider? => p: {
+                    a.free(pixels);
+                    pixels = p;
+                }
+            }
+            .err => why: do {
+                a.free(pixels);
+                return why;
+            }
+        }
+    }
+    return pixels;
+};
+
+// A VP8L chunk: its header (signature 0x2f, the size, whether opacity is
+// used), then the image stream. Returns 0xAARRGGBB pixels and the size.
+decode_argb := proc(a: Allocator, chunk: *[]u8, width: *mut u32, height: *mut u32) -> Result(ImageError, *mut []u32) {
+    if chunk.len < 5 { return .truncated }
+    if chunk[0]* != 0x2f { return .{ .corrupt = "a VP8L chunk without its signature"& } }
+    bits := Bits{ .data = chunk[1..] };
+    width* = bits mut&.read(14) + 1;
+    height* = bits mut&.read(14) + 1;
+    _ = bits mut&.read(1);
+    if bits mut&.read(3) != 0 { return .{ .unsupported = "VP8L versions after 0"& } }
+    if u64.from(width*) * u64.from(height*) > 1 << 28 { return .too_large }
+    return decode_stream(a, bits mut&, width*, height*);
+};

@@ -1,15 +1,18 @@
 // PNG: every colour type and bit depth, palettes and their transparency
 // (tRNS), interlaced pictures; read into 8-bit RGBA (16-bit samples keep
-// their high byte). Written with stored DEFLATE blocks until std has a
-// compressor: valid, but as large as the pixels.
+// their high byte). Written compressed (deflate.nox), in the smallest
+// colour layout the pixels allow.
 std := import("std.nox");
 using std.prelude;
 compress := std.compress;
 types := import("types.nox");
+deflate := import("deflate.nox");
 
 export {
     decode,
     encode,
+    encode_with,
+    Options,
 }
 
 Image := types.Image;
@@ -303,56 +306,214 @@ Out.finish := proc(this: *mut Self, start: usize) {
     this.put32(crc&.value());
 };
 
-// The picture as an RGBA PNG, allocated with `a` (stored, not compressed).
+// How a PNG is written: how hard DEFLATE looks for repeats.
+Options := struct { level: deflate.Level = .default };
+
+// The picture as a PNG, allocated with `a`.
 encode := proc(a: Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
-    row_bytes := usize.from(image*.width) * 4 + 1;
-    raw_size := row_bytes * usize.from(image*.height);
-    blocks := (raw_size + 65534) / 65535;
-    data_size := 2 + raw_size + blocks * 5 + 4;
-    total := 8 + 25 + data_size + 12 + 12;
+    return encode_with(a, image, .{ });
+};
+
+// The smallest layout the pixels allow: a palette when they have at most
+// 256 colours (and they aren't all grey), grey when every pixel is, no
+// opacity channel when every pixel is opaque. Each row gets the filter
+// whose bytes sum smallest (as signed values), as libpng picks them;
+// palette rows stay unfiltered.
+encode_with := proc(a: Allocator, image: *Image, options: Options) -> Result(ImageError, *mut []u8) {
+    if image*.width == 0 or image*.height == 0 {
+        return .{ .unsupported = "PNG pictures are at least 1 pixel across"& };
+    }
+    opaque := true;
+    grey := true;
+    for p: in image*.pixels {
+        opaque = opaque and p*.a == 255;
+        grey = grey and p*.r == p*.g and p*.g == p*.b;
+    }
+    // the colours, while there are at most 256 (open addressing on 512 slots)
+    static palette: [256]Rgba = undefined;
+    static slots: [512]i16 = undefined;
+    colors: usize = 0;
+    if !grey {
+        for s: in slots mut& { s* = -1 }
+        for p: in image*.pixels {
+            key := u32.from(p*.r) | u32.from(p*.g) << 8 | u32.from(p*.b) << 16 | u32.from(p*.a) << 24;
+            h := usize.from(u32.wrapping.mul(key, 2654435761) >> 23);
+            while slots[h] >= 0 {
+                q := palette[usize.from(slots[h])];
+                if q.r == p*.r and q.g == p*.g and q.b == p*.b and q.a == p*.a { break }
+                h = (h + 1) % 512;
+            }
+            if slots[h] < 0 {
+                if colors == 256 {
+                    colors = 257;
+                    break;
+                }
+                palette[colors] = p*;
+                slots[h] = i16.truncate(colors);
+                colors += 1;
+            }
+        }
+    }
+    indexed := !grey and colors <= 256 and image*.pixels.len > 0;
+    color: u8 = 6;
+    channels: usize = 4;
+    if indexed {
+        color = 3;
+        channels = 1;
+        // the see-through entries first, so tRNS can stop early
+        k: usize = 0;
+        for i: in 0..colors {
+            if palette[i].a != 255 {
+                t := palette[k];
+                palette[k] = palette[i];
+                palette[i] = t;
+                k += 1;
+            }
+        }
+        // and the slots again, for the new order
+        for s: in slots mut& { s* = -1 }
+        for p: in palette&[0..colors], i: in 0.. {
+            key := u32.from(p*.r) | u32.from(p*.g) << 8 | u32.from(p*.b) << 16 | u32.from(p*.a) << 24;
+            h := usize.from(u32.wrapping.mul(key, 2654435761) >> 23);
+            while slots[h] >= 0 { h = (h + 1) % 512 }
+            slots[h] = i16.truncate(i);
+        }
+    } else if grey and opaque {
+        color = 0;
+        channels = 1;
+    } else if grey {
+        color = 4;
+        channels = 2;
+    } else if opaque {
+        color = 2;
+        channels = 3;
+    }
+    width := usize.from(image*.width);
+    height := usize.from(image*.height);
+    row_bytes := width * channels;
+    rows := a.alloc(u8, (row_bytes + 1) * height).ok orelse return .out_of_memory;
+    defer a.free(rows);
+    line := a.alloc(u8, row_bytes * 2).ok orelse return .out_of_memory;    // this row and the one above
+    defer a.free(line);
+    trial := a.alloc(u8, row_bytes).ok orelse return .out_of_memory;
+    defer a.free(trial);
+    for y: in 0..height {
+        cur := line[(y % 2) * row_bytes..(y % 2 + 1) * row_bytes];
+        up := line[((y + 1) % 2) * row_bytes..((y + 1) % 2 + 1) * row_bytes];
+        pixels := image*.pixels[y * width..(y + 1) * width];
+        for p: in pixels, x: in 0.. {
+            at := x * channels;
+            if indexed {
+                key := u32.from(p*.r) | u32.from(p*.g) << 8 | u32.from(p*.b) << 16 | u32.from(p*.a) << 24;
+                h := usize.from(u32.wrapping.mul(key, 2654435761) >> 23);
+                while true {
+                    q := palette[usize.from(slots[h])];
+                    if q.r == p*.r and q.g == p*.g and q.b == p*.b and q.a == p*.a { break }
+                    h = (h + 1) % 512;
+                }
+                cur[at]* = u8.truncate(slots[h]);
+            } else if color == 0 {
+                cur[at]* = p*.r;
+            } else if color == 4 {
+                cur[at]* = p*.r;
+                cur[at + 1]* = p*.a;
+            } else {
+                cur[at]* = p*.r;
+                cur[at + 1]* = p*.g;
+                cur[at + 2]* = p*.b;
+                if color == 6 { cur[at + 3]* = p*.a }
+            }
+        }
+        stride := row_bytes + 1;
+        out := rows[y * stride..y * stride + stride];
+        if indexed {
+            out[0]* = 0;
+            std.mem.copy(out[1..], cur);
+            continue;
+        }
+        best_sum: u64 = ~u64.from(0);
+        for f: u8 in [0, 1, 2, 3, 4] {
+            filter_row(trial, cur, up, y > 0, channels, f);
+            sum: u64 = 0;
+            for b: in trial {
+                v := u64.from(b*);
+                sum += v if v < 128 else 256 - v;
+            }
+            if sum < best_sum {
+                best_sum = sum;
+                out[0]* = f;
+                std.mem.copy(out[1..], trial);
+            }
+        }
+    }
+    data := deflate.zlib(a, rows, options.level)? orelse return .out_of_memory;
+    defer a.free(data);
+    // see-through palette entries (they come first)
+    alphas: usize = 0;
+    if indexed {
+        while alphas < colors and palette[alphas].a != 255 { alphas += 1 }
+    }
+    total := 8 + 25 + (12 + colors * 3 if indexed else 0) + (12 + alphas if alphas > 0 else 0) + 12 + data.len + 12;
     o := Out{ .buf = a.alloc(u8, total).ok orelse return .out_of_memory };
     for b: in SIGNATURE& { o mut&.put(b*) }
     s := o mut&.begin(13, "IHDR"&);
     o mut&.put32(image*.width);
     o mut&.put32(image*.height);
-    for b: u8 in [8, 6, 0, 0, 0] { o mut&.put(b) }      // 8 bits, RGBA, DEFLATE, no filter choice, no interlacing
+    for b: u8 in [8, color, 0, 0, 0] { o mut&.put(b) }      // 8 bits, DEFLATE, adaptive filters, no interlacing
     o mut&.finish(s);
-    s = o mut&.begin(data_size, "IDAT"&);
-    o mut&.put(0x78);
-    o mut&.put(0x01);
-    adler: compress.Adler32 = .{ };
-    // the rows, each after its filter byte (0), cut into stored blocks
-    left := raw_size;
-    row: usize = 0;
-    column: usize = 0;          // bytes of the current row given (0: its filter byte comes)
-    while left > 0 {
-        n := std.math.min(left, 65535);
-        left -= n;
-        o mut&.put(1 if left == 0 else 0);
-        o mut&.put(u8.truncate(n));
-        o mut&.put(u8.truncate(n >> 8));
-        o mut&.put(u8.truncate(~n));
-        o mut&.put(u8.truncate(~n >> 8));
-        start := o.at;
-        for _ in 0..n {
-            if column == 0 {
-                o mut&.put(0);
-            } else {
-                p := image*.pixels[row * usize.from(image*.width) + (column - 1) / 4]*;
-                c := (column - 1) % 4;
-                o mut&.put(p.r if c == 0 else p.g if c == 1 else p.b if c == 2 else p.a);
-            }
-            column += 1;
-            if column == row_bytes {
-                column = 0;
-                row += 1;
-            }
+    if indexed {
+        s = o mut&.begin(colors * 3, "PLTE"&);
+        for p: in palette&[0..colors] {
+            o mut&.put(p*.r);
+            o mut&.put(p*.g);
+            o mut&.put(p*.b);
         }
-        adler mut&.update(o.buf[start..o.at]);
+        o mut&.finish(s);
+        if alphas > 0 {
+            s = o mut&.begin(alphas, "tRNS"&);
+            for p: in palette&[0..alphas] { o mut&.put(p*.a) }
+            o mut&.finish(s);
+        }
     }
-    o mut&.put32(adler&.value());
+    s = o mut&.begin(data.len, "IDAT"&);
+    for b: in data { o mut&.put(b*) }
     o mut&.finish(s);
     s = o mut&.begin(0, "IEND"&);
     o mut&.finish(s);
     return o.buf;
+};
+
+// `row` filtered with filter `f` into `out` (`up`: the row above, when
+// `has_up`; `step`: bytes per pixel).
+filter_row := proc(out: *mut []u8, row: *[]u8, up: *[]u8, has_up: bool, step: usize, f: u8) {
+    for i: in 0..row.len {
+        x := row[i]*;
+        left: u8 = row[i - step]* if i >= step else 0;
+        above: u8 = up[i]* if has_up else 0;
+        corner: u8 = up[i - step]* if has_up and i >= step else 0;
+        predicted: u8 = 0;
+        if f == 1 {
+            predicted = left;
+        } else if f == 2 {
+            predicted = above;
+        } else if f == 3 {
+            predicted = u8.truncate((u32.from(left) + u32.from(above)) / 2);
+        } else if f == 4 {
+            predicted = paeth(left, above, corner);
+        }
+        out[i]* = u8.wrapping.sub(x, predicted);
+    }
+};
+
+// Paeth's predictor: whichever of left, above and corner is nearest to
+// left + above - corner.
+paeth := proc(left: u8, above: u8, corner: u8) -> u8 {
+    l := i16.from(left);
+    u := i16.from(above);
+    c := i16.from(corner);
+    guess := l + u - c;
+    pa := std.math.abs(guess - l);
+    pb := std.math.abs(guess - u);
+    pc := std.math.abs(guess - c);
+    return left if pa <= pb and pa <= pc else above if pb <= pc else corner;
 };
