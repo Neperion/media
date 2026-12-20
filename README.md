@@ -220,14 +220,20 @@ for l: in media.languages(langs mut&[0..]) { println(f"{l.tag()#s}") }    // "de
 ```
 
 - `win mut&.appearance()`: whether the desktop is dark (`known` false when
-  it doesn't say), its accent colour (`?u32`, 0xRRGGBB) and high
-  contrast. The first call starts following it: `.appearance` events say
-  when the person changes it. Linux: the desktop portal's Settings
-  (`org.freedesktop.appearance`, which GNOME, KDE and others fill), read
-  over media's own D-Bus client; Windows: the registry's
-  AppsUseLightTheme, DWM's accent colour, SPI_GETHIGHCONTRAST, and the
-  title bar follows dark mode; a page: `prefers-color-scheme`,
-  `prefers-contrast`, `forced-colors` and CSS's AccentColor.
+  it doesn't say), its accent colour (`?u32`, 0xRRGGBB), high contrast,
+  `reduce_motion` (the person asked for less movement) and `text_scale`
+  (their text size on top of the screen's scale, 1 by default). The
+  first call starts following it: `.appearance` events say when the
+  person changes it. Linux: the desktop portal's Settings
+  (`org.freedesktop.appearance`, which GNOME, KDE and others fill, with
+  `reduced-motion` in newer portals; GNOME's `text-scaling-factor` and
+  `enable-animations` where the portal shows `org.gnome.desktop.interface`),
+  read over media's own D-Bus client; Windows: the registry's
+  AppsUseLightTheme, DWM's accent colour, SPI_GETHIGHCONTRAST,
+  SPI_GETCLIENTAREAANIMATION, the Accessibility key's TextScaleFactor,
+  and the title bar follows dark mode; a page: `prefers-color-scheme`,
+  `prefers-contrast`, `forced-colors`, `prefers-reduced-motion`, the
+  browser's font size (over 16 px) and CSS's AccentColor.
 - `media.power()`: no battery, on battery, charging or charged, the
   percent left and the seconds left on battery. Linux:
   `/sys/class/power_supply` (a mouse's battery doesn't count); Windows:

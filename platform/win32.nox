@@ -1533,7 +1533,7 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             was := s*.look;
             s*.look = look;
             if look.dark != was.dark { winsystem.dark_title_bar(hwnd, look.dark) }
-            if s*.watching_look and (look.dark != was.dark or look.known != was.known or look.accent != was.accent or look.high_contrast != was.high_contrast) {
+            if s*.watching_look and !was&.same(look) {
                 s.push(.{ .appearance = look });
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
