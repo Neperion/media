@@ -79,6 +79,7 @@ Out.clear := proc(this: *mut Self) {
 // One controller driven by media (one HID device: a Joy-Con pair is two).
 Device := struct {
     kind: types.PadKind = .other,
+    product: u16 = 0,               // the USB product (drivers tell models apart)
     bluetooth: bool = false,
     // start-up: which step, and a reply awaited until when
     stage: u32 = 0,
@@ -91,6 +92,9 @@ Device := struct {
     low: f32 = 0.0,
     high: f32 = 0.0,
     rumble_until: f64 = 0.0,
+    trigger_rumble: [2]f32 = [0.0, 0.0],    // (Xbox) the motors in the triggers
+    trigger_rumble_until: f64 = 0.0,
+    separate_guide: bool = false,   // (Xbox) the guide button comes in a report of its own
     hd: [2][4]f32 = [[160.0, 0.0, 320.0, 0.0], [160.0, 0.0, 320.0, 0.0]],     // per side: low Hz, strength, high Hz, strength
     hd_on: bool = false,
     light: [3]u8 = [0, 0, 64],

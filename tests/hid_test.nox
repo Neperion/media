@@ -9,6 +9,8 @@ types := import("../platform/types.nox");
 device := import("../platform/hid/device.nox");
 sony := import("../platform/hid/sony.nox");
 nintendo := import("../platform/hid/nintendo.nox");
+xbox := import("../platform/hid/xbox.nox");
+stadia := import("../platform/hid/stadia.nox");
 
 static failed: u32 = 0;
 
@@ -235,10 +237,79 @@ test_switch := proc() {
     check(down(got&, .dpad_up) and down(got&, .left_paddle2) and !has(got&, .south) and !got.has_axis[2], "a left Joy-Con's half"&);
 };
 
+test_xbox := proc() {
+    // a Series X|S pad over Bluetooth: report 0x01, 17 bytes
+    d := device.Device{ .kind = .xbox, .product = 0x0b13, .bluetooth = true };
+    out := device.Out{ };
+    _ = xbox.start(d mut&, 0.0, out mut&);
+    check(d.ready, "xbox: ready at once"&);
+    r := device.Reading{ };
+    report: [17]u8 = [0x01, 0x00, 0x80, 0xff, 0xff, 0x00, 0x80, 0x00, 0x00, 0xff, 0x03, 0x00, 0x02, 0x03, 0x09, 0x0c, 0x01];
+    check(xbox.input(d mut&, report&[..], 0.0, r mut&), "xbox: state read"&);
+    check(near(axis(r&, .left_x), 0.0) and near(axis(r&, .left_y), 1.0), "xbox: left stick"&);
+    check(near(axis(r&, .right_x), 0.0) and near(axis(r&, .right_y), -1.0), "xbox: right stick"&);
+    check(near(axis(r&, .left_trigger), 1.0) and near(axis(r&, .right_trigger), 0.5), "xbox: triggers"&);
+    check(down(r&, .dpad_right) and !down(r&, .dpad_up), "xbox: hat 3 is right"&);
+    check(down(r&, .south) and down(r&, .west) and !down(r&, .east), "xbox: A and X"&);
+    check(down(r&, .start) and down(r&, .back) and !down(r&, .guide), "xbox: menu and view"&);
+    check(down(r&, .misc), "xbox: share"&);
+    // the guide button apart (older firmware)
+    g: [2]u8 = [0x02, 0x01];
+    r = .{ };
+    check(xbox.input(d mut&, g&[..], 0.0, r mut&) and down(r&, .guide), "xbox: guide report"&);
+    // the first One S firmware: 16 bytes, buttons elsewhere
+    old := device.Device{ .kind = .xbox, .product = 0x02e0 };
+    short: [16]u8 = [0x01, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0, 0x44, 0x02];
+    r = .{ };
+    check(xbox.input(old mut&, short&[..], 0.0, r mut&), "xbox 16: read"&);
+    check(down(r&, .west) and down(r&, .back) and down(r&, .right_stick) and !down(r&, .south), "xbox 16: buttons"&);
+    // an Elite Series 2 (firmware 5.13+: 20 bytes, paddles at 19)
+    elite := device.Device{ .kind = .xbox, .product = 0x0b22 };
+    e: [20]u8 = [0x01, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05];
+    r = .{ };
+    check(xbox.input(elite mut&, e&[..], 0.0, r mut&), "elite: read"&);
+    check(down(r&, .right_paddle) and down(r&, .left_paddle) and !down(r&, .right_paddle2), "elite: P1 and P3"&);
+    e[17] = 1;          // a profile maps them: not given
+    r = .{ };
+    _ = xbox.input(elite mut&, e&[..], 0.0, r mut&);
+    check(!down(r&, .right_paddle), "elite: mapped paddles hidden"&);
+    // battery
+    b: [2]u8 = [0x04, 0x06];
+    r = .{ };
+    check(xbox.input(d mut&, b&[..], 0.0, r mut&) and near(r.battery, 0.7) and !r.charging, "xbox: battery"&);
+    // the motors, in percent, triggers first
+    d.low = 1.0;
+    d.high = 0.5;
+    d.trigger_rumble = [0.25, 0.0];
+    n := xbox.output(d mut&, out mut&);
+    check(n == 9 and out.bytes[0] == 0x03 and out.bytes[1] == 0x0f, "xbox out: report"&);
+    check(out.bytes[2] == 25 and out.bytes[3] == 0 and out.bytes[4] == 100 and out.bytes[5] == 50, "xbox out: motors"&);
+};
+
+test_stadia := proc() {
+    d := device.Device{ .product = 0x9400 };
+    out := device.Out{ };
+    _ = stadia.start(d mut&, 0.0, out mut&);
+    r := device.Reading{ };
+    report: [11]u8 = [0x03, 0x06, 0x21, 0x44, 0x80, 0xff, 0x01, 0x80, 0xff, 0x00, 0x00];
+    check(stadia.input(d mut&, report&[..], 0.0, r mut&), "stadia: read"&);
+    check(down(r&, .dpad_left) and !down(r&, .dpad_up), "stadia: hat 6 is left"&);
+    check(down(r&, .start) and down(r&, .misc) and !down(r&, .back), "stadia: menu and capture"&);
+    check(down(r&, .south) and down(r&, .left_shoulder) and !down(r&, .east), "stadia: A and L1"&);
+    check(near(axis(r&, .left_x), 0.0) and near(axis(r&, .left_y), 1.0) and near(axis(r&, .right_x), -1.0), "stadia: sticks"&);
+    check(near(axis(r&, .left_trigger), 1.0) and near(axis(r&, .right_trigger), 0.0), "stadia: triggers"&);
+    d.low = 1.0;
+    d.high = 0.0;
+    n := stadia.output(d mut&, out mut&);
+    check(n == 5 and out.bytes[0] == 0x05 and out.bytes[1] == 0xff and out.bytes[2] == 0xff and out.bytes[3] == 0, "stadia out"&);
+};
+
 main := proc() -> i32 {
     test_dualsense();
     test_dualshock4();
     test_switch();
+    test_xbox();
+    test_stadia();
     println(f"{failed} failed");
     return 0 if failed == 0 else 1;
 };

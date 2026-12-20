@@ -303,6 +303,7 @@ PadFeatures := struct {
     player_lights: bool = false,    // the player number lights
     trigger_effects: bool = false,  // DualSense's adaptive triggers
     hd_rumble: bool = false,        // Nintendo's: a frequency and a strength each side
+    trigger_rumble: bool = false,   // motors in the triggers (Xbox One and later)
 };
 
 // A plugged-in gamepad as the program last heard of it (its events so far).

@@ -1,0 +1,163 @@
+// Xbox One, Series and Elite Series 2 pads over Bluetooth, read and
+// driven as HID (as SDL's HIDAPI driver): on Linux this adds the motors
+// in the triggers, the Elite's paddles and the Series' share button to
+// what the kernel gives. (On Windows, Windows.Gaming.Input drives them.)
+// The reports, after SDL: 0x01 the state (16 bytes for the first One S
+// firmware, more since), 0x02 the guide button on firmwares that send it
+// apart, 0x04 the battery; 0x03 out, the four motors in percent.
+std := import("std.nox");
+using std.prelude;
+device := import("device.nox");
+
+export {
+    wanted,
+    start,
+    input,
+    output,
+}
+
+Device := device.Device;
+Reading := device.Reading;
+Out := device.Out;
+Ask := device.Ask;
+
+// The Bluetooth products (Microsoft's vendor id, 0x045e).
+wanted := proc(product: u16) -> bool {
+    switch product {
+        0x02e0, 0x02fd, 0x0b20 do { return true }       // Xbox One S (two revisions, and over BLE)
+        0x0b05, 0x0b22 do { return true }               // Elite Series 2 (Bluetooth, BLE)
+        0x0b13 do { return true }                       // Xbox Series X|S
+        0x0b0c, 0x0b21 do { return true }               // Adaptive Controller
+        else { return false }
+    }
+};
+
+elite := proc(d: *Device) -> bool {
+    return d*.product == 0x0b05 or d*.product == 0x0b22;
+};
+
+series := proc(d: *Device) -> bool {
+    return d*.product == 0x0b13;
+};
+
+// Nothing to set up: it reports at once.
+start := proc(d: *mut Device, now: f64, out: *mut Out) -> Ask {
+    _ = now; _ = out;
+    d*.ready = true;
+    return .nothing;
+};
+
+stick := proc(v: u16) -> f32 {
+    return std.math.clamp((f32.from(v) - 32768.0) / 32767.0, -1.0, 1.0);
+};
+
+// The hat's 1 (up) to 8 (up-left), 0 none: [up, right, down, left].
+HAT: [9][4]bool = [
+    [false, false, false, false],
+    [true, false, false, false], [true, true, false, false],
+    [false, true, false, false], [false, true, true, false],
+    [false, false, true, false], [false, false, true, true],
+    [false, false, false, true], [true, false, false, true],
+];
+
+input := proc(d: *mut Device, report: *[]u8, now: f64, into: *mut Reading) -> bool {
+    _ = now;
+    if report.len < 2 { return false }
+    switch report[0]* {
+        0x02 do {
+            d*.separate_guide = true;
+            into.button(.guide, report[1]* & 0x01 != 0);
+            return true;
+        }
+        0x04 do {
+            flags := report[1]*;
+            levels: [4]f32 = [0.1, 0.4, 0.7, 1.0];
+            into*.battery = levels[usize.from(flags & 3)];
+            into*.charging = (flags & 0x0c) >> 2 == 0;
+            into*.has_battery = true;
+            return true;
+        }
+        0x01 do { }
+        else { return false }
+    }
+    n := report.len;
+    if n < 16 { return false }
+    r := report;
+    into.axis(.left_x, stick(device.u16_le(r, 1)));
+    into.axis(.left_y, stick(device.u16_le(r, 3)));
+    into.axis(.right_x, stick(device.u16_le(r, 5)));
+    into.axis(.right_y, stick(device.u16_le(r, 7)));
+    into.axis(.left_trigger, f32.from(device.u16_le(r, 9) & 0x3ff) / 1023.0);
+    into.axis(.right_trigger, f32.from(device.u16_le(r, 11) & 0x3ff) / 1023.0);
+    hat := HAT[usize.from(std.math.min(r[13]*, 9) % 9)];
+    into.button(.dpad_up, hat[0]);
+    into.button(.dpad_right, hat[1]);
+    into.button(.dpad_down, hat[2]);
+    into.button(.dpad_left, hat[3]);
+    b14 := r[14]*;
+    b15 := r[15]*;
+    if n == 16 {
+        // the first Xbox One S firmware
+        into.button(.south, b14 & 0x01 != 0);
+        into.button(.east, b14 & 0x02 != 0);
+        into.button(.west, b14 & 0x04 != 0);
+        into.button(.north, b14 & 0x08 != 0);
+        into.button(.left_shoulder, b14 & 0x10 != 0);
+        into.button(.right_shoulder, b14 & 0x20 != 0);
+        into.button(.back, b14 & 0x40 != 0);
+        into.button(.start, b14 & 0x80 != 0);
+        into.button(.left_stick, b15 & 0x01 != 0);
+        into.button(.right_stick, b15 & 0x02 != 0);
+        return true;
+    }
+    b16 := r[16]*;
+    into.button(.south, b14 & 0x01 != 0);
+    into.button(.east, b14 & 0x02 != 0);
+    into.button(.west, b14 & 0x08 != 0);
+    into.button(.north, b14 & 0x10 != 0);
+    into.button(.left_shoulder, b14 & 0x40 != 0);
+    into.button(.right_shoulder, b14 & 0x80 != 0);
+    if !d*.separate_guide { into.button(.guide, b15 & 0x10 != 0) }
+    into.button(.start, b15 & 0x08 != 0);
+    into.button(.left_stick, b15 & 0x20 != 0);
+    into.button(.right_stick, b15 & 0x40 != 0);
+    if series(d) {
+        into.button(.back, b15 & 0x04 != 0);
+        into.button(.misc, b16 & 0x01 != 0);        // share
+    } else {
+        into.button(.back, b15 & 0x04 != 0 or b16 & 0x01 != 0);
+    }
+    // the Elite's paddles (P1 0x01, P2 0x02, P3 0x04, P4 0x08), where its
+    // firmware puts them; none while a profile maps them to other buttons
+    if elite(d) and (n == 20 or n == 39 or n == 55) {
+        at: usize = 19 if n == 20 else 17 if n == 39 else 33;
+        mapped: usize = 17 if n == 20 else 19 if n == 39 else 35;
+        paddles: u8 = 0 if r[mapped]* != 0 else r[at]*;
+        into.button(.right_paddle, paddles & 0x01 != 0);
+        into.button(.right_paddle2, paddles & 0x02 != 0);
+        into.button(.left_paddle, paddles & 0x04 != 0);
+        into.button(.left_paddle2, paddles & 0x08 != 0);
+    }
+    return true;
+};
+
+percent := proc(v: f32) -> u8 {
+    return u8.from(std.math.clamp(v, 0.0, 1.0) * 100.0 + 0.5);
+};
+
+// The motors: [0x03, which (all four), left trigger, right trigger,
+// left (big), right, duration (0xff: until told), delay, repeat].
+output := proc(d: *mut Device, out: *mut Out) -> usize {
+    out.clear();
+    b := out*.bytes mut&;
+    b[0]* = 0x03;
+    b[1]* = 0x0f;
+    b[2]* = percent(d*.trigger_rumble[0]);
+    b[3]* = percent(d*.trigger_rumble[1]);
+    b[4]* = percent(d*.low);
+    b[5]* = percent(d*.high);
+    b[6]* = 0xff;
+    b[7]* = 0x00;
+    b[8]* = 0xeb;
+    return 9;
+};
