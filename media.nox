@@ -77,6 +77,21 @@ export {
     TriggerEffect,
     PadButtonEvent,
     PadAxisEvent,
+    JoystickId,
+    JoystickKind,
+    Joystick,
+    JoystickFeatures,
+    JoyButtonEvent,
+    JoyAxisEvent,
+    JoyHatEvent,
+    JOY_BUTTONS,
+    JOY_AXES,
+    JOY_HATS,
+    HAT_UP,
+    HAT_RIGHT,
+    HAT_DOWN,
+    HAT_LEFT,
+    Force,
     Event,
     WindowOptions,
     WindowHandle,
@@ -129,6 +144,21 @@ PadFeatures := types.PadFeatures;
 TriggerEffect := types.TriggerEffect;
 PadButtonEvent := types.PadButtonEvent;
 PadAxisEvent := types.PadAxisEvent;
+JoystickId := types.JoystickId;
+JoystickKind := types.JoystickKind;
+Joystick := types.Joystick;
+JoystickFeatures := types.JoystickFeatures;
+JoyButtonEvent := types.JoyButtonEvent;
+JoyAxisEvent := types.JoyAxisEvent;
+JoyHatEvent := types.JoyHatEvent;
+JOY_BUTTONS := types.JOY_BUTTONS;
+JOY_AXES := types.JOY_AXES;
+JOY_HATS := types.JOY_HATS;
+HAT_UP := types.HAT_UP;
+HAT_RIGHT := types.HAT_RIGHT;
+HAT_DOWN := types.HAT_DOWN;
+HAT_LEFT := types.HAT_LEFT;
+Force := types.Force;
 Event := types.Event;
 WindowOptions := types.WindowOptions;
 WindowHandle := types.WindowHandle;

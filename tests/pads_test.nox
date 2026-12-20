@@ -98,35 +98,87 @@ test_evdev := proc() {
     path: [32]u8 = undefined;
     _ = evdev.path_of(307, path mut&);
     check(path&[0..20].eq("/dev/input/event307\x00"&), "path"&);
-    // xpad names the Xbox X button BTN_X (0x133, "north"); hid-playstation
-    // and hid-nintendo go by position
-    check(evdev.button_of(0x133, false)? orelse 99 == 2 and evdev.button_of(0x134, false)? orelse 99 == 3, "xpad X west, Y north"&);
-    check(evdev.button_of(0x133, true)? orelse 99 == 3 and evdev.button_of(0x134, true)? orelse 99 == 2, "positional"&);
-    check(evdev.button_of(0x120, false) == null, "a joystick's trigger isn't a pad button"&);
 
-    p := pads.Pads{ };
+    // an Xbox 360 pad as xpad shows it: SDL's numbers and SDL's guess
+    x := evdev.Caps{ };
+    for k: in [usize.from(0x130), 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e] { set(x.keys mut&[..], k) }
+    for a: in 0..6 { axis(x mut&, a, -32768, 32767) }
+    axis(x mut&, 2, 0, 255);
+    axis(x mut&, 5, 0, 255);
+    axis(x mut&, 0x10, -1, 1);
+    axis(x mut&, 0x11, -1, 1);
+    x.ident = [3, 0x045e, 0x028e, 0x0114];
+    check(x&.is_joystick(), "a pad is a joystick"&);
+    d := evdev.Device{ };
+    d mut&.configure(x&);
+    check(d.buttons == 11 and d.axes == 6 and d.hats == 1, "counts"&);
+    check(d.key_map[0x130] == 0 and d.key_map[0x133] == 2 and d.key_map[0x13c] == 8 and d.key_map[0x13e] == 10, "buttons from BTN_JOYSTICK on"&);
+    check(d.abs_map[3] == 3 and d.abs_map[5] == 5 and d.abs_map[0x10] == 0x80 and d.abs_map[0x11] == 0x81, "axes and the hat"&);
+    auto: [480]u8 = undefined;
+    m := d&.auto_mapping(x&, auto mut&[..]);
+    check(m.eq("a:b0,b:b1,x:b2,y:b3,back:b6,start:b7,leftstick:b9,rightstick:b10,guide:b8,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,"&), "SDL's guess"&);
+    // a DualShock 4 (hid-playstation): BTN_WEST is the left button
+    x.ident = [3, 0x054c, 0x09cc, 0x8111];
+    m = d&.auto_mapping(x&, auto mut&[..]);
+    check(m.starts_with("a:b0,b:b1,x:b3,y:b2,"&), "Sony by position"&);
+
+    // the pad in a window's state: raw, and through the guess
+    p := pads.Pads{ .platform = "Linux"& };
     text: [2048]u8 = undefined;
     e := evdev.Evdev{ };
-    d := evdev.Device{ .fd = -1, .number = 3 };
-    d.id = p mut&.add("fake"&, 0, 0)? orelse 0;
-    d.role[0] = 0;              // ABS_X: left x, 0..255
-    d.high[0] = 255;
-    d.role[2] = 4;              // ABS_Z: left trigger, 0..1023
-    d.high[2] = 1023;
-    d.role[0x10] = 0x10;        // the hat
+    d.stick = p mut&.add_joystick(.{ .name = "Xbox 360 Controller"&, .buttons = d.buttons, .axes = d.axes, .hats = d.hats, .auto = m })? orelse 0;
     _ = drain(p mut&, text mut&);
-    e mut&.abs(p mut&, d mut&, 0, 255);
-    e mut&.abs(p mut&, d mut&, 2, 1023);
+    e mut&.abs(p mut&, d mut&, 0, 32767);
+    e mut&.abs(p mut&, d mut&, 2, 255);
     e mut&.abs(p mut&, d mut&, 0x10, -1);
     e mut&.key(p mut&, d mut&, 0x130, true);
-    e mut&.key(p mut&, d mut&, 0x139, true);    // BTN_TR2 with no right trigger axis
     got := drain(p mut&, text mut&);
-    check(got.eq(".pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = 1.0 })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_trigger, .value = 1.0 })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .dpad_left, .down = true })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .south, .down = true })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .right_trigger, .value = 1.0 })\n"&), "evdev codes"&);
-    e mut&.abs(p mut&, d mut&, 0, 0);
+    check(got.eq(".joystick_axis(JoyAxisEvent{ .joystick = 1, .axis = 0, .value = 1.0 })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = 1.0 })\n.joystick_axis(JoyAxisEvent{ .joystick = 1, .axis = 2, .value = 1.0 })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_trigger, .value = 1.0 })\n.joystick_hat(JoyHatEvent{ .joystick = 1, .hat = 0, .value = 8 })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .dpad_left, .down = true })\n.joystick_button(JoyButtonEvent{ .joystick = 1, .button = 0, .down = true })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .south, .down = true })\n"&), "evdev to joystick to gamepad"&);
+    e mut&.abs(p mut&, d mut&, 2, 0);
     e mut&.abs(p mut&, d mut&, 0x10, 0);
-    e mut&.key(p mut&, d mut&, 0x138, true);    // BTN_TL2: the left trigger has an axis
     got = drain(p mut&, text mut&);
-    check(got.eq(".pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_x, .value = -1.0 })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .dpad_left, .down = false })\n"&), "back to rest"&);
+    check(got.eq(".joystick_axis(JoyAxisEvent{ .joystick = 1, .axis = 2, .value = -1.0 })\n.pad_axis(PadAxisEvent{ .pad = 1, .axis = .left_trigger, .value = 0.0 })\n.joystick_hat(JoyHatEvent{ .joystick = 1, .hat = 0, .value = 0 })\n.pad_button(PadButtonEvent{ .pad = 1, .button = .dpad_left, .down = false })\n"&), "back to rest"&);
+    p mut&.remove_joystick(d.stick);
+    got = drain(p mut&, text mut&);
+    check(got.eq(".pad_removed(1)\n.joystick_removed(1)\n"&), "unplugged"&);
+
+    // a racing wheel (G29-like): a joystick only, its pedals as axes
+    w := evdev.Caps{ };
+    for k: in 0x120..0x12c { set(w.keys mut&[..], k) }
+    for k: in 0x2c0..0x2cb { set(w.keys mut&[..], k) }
+    axis(w mut&, 0, 0, 65535);
+    axis(w mut&, 1, 0, 255);
+    axis(w mut&, 2, 0, 255);
+    axis(w mut&, 5, 0, 255);
+    axis(w mut&, 0x10, -1, 1);
+    axis(w mut&, 0x11, -1, 1);
+    check(w&.is_joystick(), "a wheel is a joystick"&);
+    dw := evdev.Device{ };
+    dw mut&.configure(w&);
+    check(dw.buttons == 23 and dw.axes == 4 and dw.hats == 1, "wheel counts"&);
+    check(dw&.auto_mapping(w&, auto mut&[..]).len == 0, "no gamepad guess for a wheel"&);
+    check(types.joystick_kind("Logitech G29 Driving Force Racing Wheel"&, false, false) == .wheel and types.joystick_kind("Thrustmaster T.Flight Hotas X"&, false, true) == .flight_stick, "kinds"&);
+
+    // a mouse, a touchpad and a motion sensor aren't
+    mouse := evdev.Caps{ };
+    axis(mouse mut&, 0, 0, 100);
+    axis(mouse mut&, 1, 0, 100);
+    set(mouse.keys mut&[..], 0x110);
+    set(mouse.keys mut&[..], 0x130);
+    check(!mouse&.is_joystick(), "a mouse with ABS axes"&);
+    motion := x;
+    motion.props[0] = 1 << 6;
+    check(!motion&.is_joystick(), "a motion sensor"&);
+};
+
+set := proc(bits: *mut []u8, n: usize) {
+    bits[n / 8]* |= u8.from(1) << u3.truncate(n % 8);
+};
+
+axis := proc(caps: *mut evdev.Caps, code: usize, low: i32, high: i32) {
+    set(caps*.axes mut&[..], code);
+    caps*.info[code].minimum = low;
+    caps*.info[code].maximum = high;
 };
 
 main := proc() -> i32 {

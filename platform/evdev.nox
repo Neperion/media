@@ -1,4 +1,4 @@
-// Gamepads on Linux through evdev (/dev/input/event*), as the kernel's
+// Joysticks and gamepads on Linux through evdev (/dev/input/event*), as the kernel's
 // drivers report them (xpad, hid-playstation, hid-nintendo, ...): no
 // library in between. Plugging in and out comes from inotify on
 // /dev/input. Reading the devices needs the rights systemd gives the
@@ -8,22 +8,25 @@ using std.prelude;
 c := import("c");
 types := import("types.nox");
 pads := import("pads.nox");
+mapping := import("mapping.nox");
 hid := import("hid.nox");
 clock := import("clock.nox");
 
 export {
     Evdev,
     Device,
+    Caps,
+    AbsInfo,
     PollFd,
     poll,
     POLLIN,
     MAX_DEVICES,
-    button_of,
     number_of,
     path_of,
 }
 
 PadId := types.PadId;
+JoystickId := types.JoystickId;
 
 extern open: proc(path: [*]u8, flags: c.int, ..) -> c.int;
 extern close: proc(fd: c.int) -> c.int;
@@ -62,13 +65,25 @@ EVIOCGBIT_ABS: c.ulong = 0x80084523;       // 8 bytes: absolute axes
 EVIOCGKEY: c.ulong = 0x80604518;           // 96 bytes: what is held
 EVIOCGABS_0: c.ulong = 0x80184540;         // + the axis: its input_absinfo
 EVIOCSFF: c.ulong = 0x40304580;            // struct ff_effect (48 bytes)
+EVIOCGPROP: c.ulong = 0x80044509;          // 4 bytes: INPUT_PROP_ bits
+EVIOCGBIT_FF: c.ulong = 0x80104535;        // 16 bytes: force-feedback effects
 
 EV_SYN: u16 = 0;
 EV_KEY: u16 = 1;
 EV_ABS: u16 = 3;
 EV_FF: u16 = 21;
 SYN_DROPPED: u16 = 3;
-FF_RUMBLE: u16 = 80;
+FF_RUMBLE: u16 = 0x50;
+FF_PERIODIC: u16 = 0x51;
+FF_CONSTANT: u16 = 0x52;
+FF_SPRING: u16 = 0x53;
+FF_FRICTION: u16 = 0x54;
+FF_DAMPER: u16 = 0x55;
+FF_SINE: u16 = 0x5a;
+FF_GAIN: u16 = 0x60;
+FF_AUTOCENTER: u16 = 0x61;
+EVIOCRMFF: c.ulong = 0x40044581;
+FORCES := 5;                    // constant, spring, damper, friction, shake
 
 // struct input_event (64-bit Linux)
 InputEvent := struct.ordered {
@@ -104,23 +119,108 @@ Effect := struct.ordered {
     rest: [28]u8,
 };
 
-// What an absolute axis is to the pad.
-NONE: u8 = 0xff;
-HAT_X: u8 = 0x10;
-HAT_Y: u8 = 0x11;
-
 MAX_DEVICES := 8;
+NONE: u8 = 0xff;
+HAT: u8 = 0x80;                 // in abs_map: a hat's axis (HAT | hat * 2 + 0 for x, 1 for y)
+KEYS := 768;                    // KEY_MAX + 1
+ABS := 64;
+
+BTN_JOYSTICK := 0x120;
+ABS_HAT0X := 0x10;
+ABS_HAT3Y := 0x17;
+
+// What a device says of itself: what it has, its axes' ranges, its name.
+Caps := struct {
+    kinds: [4]u8 = [0].repeat(4),
+    keys: [96]u8 = [0].repeat(96),
+    axes: [8]u8 = [0].repeat(8),
+    props: [4]u8 = [0].repeat(4),
+    ffs: [16]u8 = [0].repeat(16),
+    info: [64]AbsInfo = [AbsInfo{ .value = 0, .minimum = 0, .maximum = 0, .fuzz = 0, .flat = 0, .resolution = 0 }].repeat(64),
+    ident: [4]u16 = [0].repeat(4),      // bus, vendor, product, version
+    name: [128]u8 = [0].repeat(128),
+    name_len: usize = 0,
+};
+
+Caps.key := proc(this: *Self, code: usize) -> bool {
+    return has(this*.keys&[..], code);
+};
+
+Caps.abs := proc(this: *Self, code: usize) -> bool {
+    return has(this*.axes&[..], code);
+};
+
+// A joystick, as SDL's udev rules guess (input_id's): X and Y axes with
+// a trigger, A or 1 button, or a rotation, throttle, rudder, wheel, gas or
+// brake axis; not a pen, touchpad, mouse or motion sensor.
+Caps.is_joystick := proc(this: *Self) -> bool {
+    if has(this*.props&[..], 6) { return false }            // INPUT_PROP_ACCELEROMETER
+    if !this.abs(0) or !this.abs(1) { return false }
+    if this.key(0x14b) or this.key(0x140) or this.key(0x145) or this.key(0x110) { return false }   // stylus, pen, finger, mouse
+    return this.key(0x120) or this.key(0x130) or this.key(0x101) or this.abs(3) or this.abs(4) or this.abs(5)
+        or this.abs(6) or this.abs(7) or this.abs(8) or this.abs(9) or this.abs(10);
+};
 
 Device := struct {
     fd: c.int = -1,
     number: u32 = 0,                // /dev/input/event<number>
-    id: PadId = 0,
-    positional: bool = false,       // BTN_NORTH is the top button (hid-playstation, hid-nintendo)
-    role: [64]u8 = [NONE].repeat(64),      // by ABS_ code
-    low: [64]i32 = [0].repeat(64),
-    high: [64]i32 = [0].repeat(64),
+    stick: JoystickId = 0,
+    key_map: [KEYS]u8 = [NONE].repeat(KEYS),     // by key code: the button's number
+    abs_map: [ABS]u8 = [NONE].repeat(ABS),       // by ABS_ code: the axis's number, or HAT | ...
+    low: [ABS]i32 = [0].repeat(ABS),
+    high: [ABS]i32 = [0].repeat(ABS),
+    hat_at: [8]i8 = [0].repeat(8),               // each hat axis: -1, 0, 1
+    buttons: usize = 0,
+    axes: usize = 0,
+    hats: usize = 0,
     rumbles: bool = false,
     effect: i16 = -1,
+    forces: [FORCES]i16 = [-1].repeat(FORCES),   // the kernel's number for each kind of force uploaded
+    ffs: [16]u8 = [0].repeat(16),                // the effects it can do
+};
+
+// Numbers the buttons, axes and hats as SDL does (so mapping lines fit):
+// buttons from BTN_JOYSTICK up, then those below it; hats from the
+// ABS_HAT pairs that look digital; then the axes in order, without those.
+Device.configure := proc(this: *mut Self, caps: *Caps) {
+    for code: in BTN_JOYSTICK..KEYS - 1 {
+        if caps.key(code) and this*.buttons < types.JOY_BUTTONS {
+            this*.key_map[code] = u8.truncate(this*.buttons);
+            this*.buttons += 1;
+        }
+    }
+    for code: in 0..BTN_JOYSTICK {
+        if caps.key(code) and this*.buttons < types.JOY_BUTTONS {
+            this*.key_map[code] = u8.truncate(this*.buttons);
+            this*.buttons += 1;
+        }
+    }
+    hat_index: [4]u8 = [NONE].repeat(4);
+    for h: in 0..4 {
+        x := ABS_HAT0X + h * 2;
+        hx := caps.abs(x);
+        hy := caps.abs(x + 1);
+        if !hx and !hy { continue }
+        if digital_hat(caps*.info&[x] if hx else null, caps*.info&[x + 1] if hy else null) {
+            hat_index[h] = u8.truncate(this*.hats);
+            if hx { this*.abs_map[x] = HAT | u8.truncate(this*.hats * 2) }
+            if hy { this*.abs_map[x + 1] = HAT | u8.truncate(this*.hats * 2 + 1) }
+            this*.hats += 1;
+        }
+    }
+    for code: in 0..ABS - 1 {
+        if !caps.abs(code) or this*.abs_map[code] != NONE or this*.axes == types.JOY_AXES { continue }
+        this*.abs_map[code] = u8.truncate(this*.axes);
+        this*.low[code] = caps*.info[code].minimum;
+        this*.high[code] = caps*.info[code].maximum;
+        this*.axes += 1;
+    }
+    for code: in ABS_HAT0X..ABS_HAT3Y + 1 {
+        if this*.abs_map[code] != NONE and this*.abs_map[code] & HAT != 0 {
+            this*.low[code] = caps*.info[code].minimum if caps.abs(code) else -1;
+            this*.high[code] = caps*.info[code].maximum if caps.abs(code) else 1;
+        }
+    }
 };
 
 Evdev := struct {
@@ -128,6 +228,171 @@ Evdev := struct {
     count: usize = 0,
     watch: c.int = -1,              // inotify on /dev/input
     started: bool = false,
+};
+
+// SDL's guess at a hat: both axes from -1 to 1, or neither with fuzz,
+// flat or a resolution.
+digital_hat := proc(x: ?*AbsInfo, y: ?*AbsInfo) -> bool {
+    small := true;
+    plain := true;
+    for a: in [x, y] {
+        if a? => info: {
+            if info*.minimum != -1 or info*.maximum != 1 { small = false }
+            if info*.fuzz != 0 or info*.flat != 0 or info*.resolution != 0 { plain = false }
+        }
+    }
+    return small or plain;
+};
+
+// The mapping SDL makes for a device the kernel calls a gamepad (one with
+// BTN_GAMEPAD) when no mapping line names it, into `out`.
+Device.auto_mapping := proc(this: *Self, caps: *Caps, out: *mut []u8) -> *[]u8 {
+    w := Writer{ .out = out };
+    if !caps.key(0x130) { return out[0..0] }
+    vendor := caps*.ident[1];
+    positional := vendor == 0x054c or vendor == 0x057e;     // Sony, Nintendo: BTN_WEST is the left one
+    _ = w mut&.button(this, "a"&, 0x130);
+    _ = w mut&.button(this, "b"&, 0x131);
+    _ = w mut&.button(this, "x"&, 0x134 if positional else 0x133);
+    _ = w mut&.button(this, "y"&, 0x133 if positional else 0x134);
+    _ = w mut&.button(this, "back"&, 0x13a);
+    _ = w mut&.button(this, "start"&, 0x13b);
+    _ = w mut&.button(this, "leftstick"&, 0x13d);
+    _ = w mut&.button(this, "rightstick"&, 0x13e);
+    _ = w mut&.button(this, "guide"&, 0x13c);
+    // shoulders: buttons, else the second hat, else its axes
+    left := w mut&.button(this, "leftshoulder"&, 0x136);
+    right := w mut&.button(this, "rightshoulder"&, 0x137);
+    if !(left and right) and this.hat_of(1)? => h: {
+        w mut&.hat("leftshoulder"&, h, 4);
+        w mut&.hat("rightshoulder"&, h, 2);
+        left = true;
+        right = true;
+    }
+    if !left { _ = w mut&.axis(this, "leftshoulder"&, ""&, 0x13) }
+    if !right { _ = w mut&.axis(this, "rightshoulder"&, ""&, 0x12) }
+    // triggers: the Linux gamepad spec's axes, Android's, the old ones;
+    // else the third hat, else buttons
+    left = w mut&.axis(this, "lefttrigger"&, ""&, 0x15) or w mut&.axis(this, "lefttrigger"&, ""&, 0x0a) or w mut&.axis(this, "lefttrigger"&, ""&, 0x02);
+    right = w mut&.axis(this, "righttrigger"&, ""&, 0x14) or w mut&.axis(this, "righttrigger"&, ""&, 0x09) or w mut&.axis(this, "righttrigger"&, ""&, 0x05);
+    if !(left and right) and this.hat_of(2)? => h: {
+        w mut&.hat("lefttrigger"&, h, 4);
+        w mut&.hat("righttrigger"&, h, 2);
+        left = true;
+        right = true;
+    }
+    if !left { _ = w mut&.button(this, "lefttrigger"&, 0x138) }
+    if !right { _ = w mut&.button(this, "righttrigger"&, 0x139) }
+    // the d-pad: buttons, else the first hat, else its axes, else xpad's
+    up := w mut&.button(this, "dpup"&, 0x220);
+    down := w mut&.button(this, "dpdown"&, 0x221);
+    l := w mut&.button(this, "dpleft"&, 0x222);
+    r := w mut&.button(this, "dpright"&, 0x223);
+    if !(up and down and l and r) {
+        if this.hat_of(0)? => h: {
+            w mut&.hat("dpup"&, h, 1);
+            w mut&.hat("dpdown"&, h, 4);
+            w mut&.hat("dpleft"&, h, 8);
+            w mut&.hat("dpright"&, h, 2);
+        } else if this*.abs_map[0x10] != NONE and this*.abs_map[0x11] != NONE {
+            _ = w mut&.axis(this, "dpleft"&, "-"&, 0x10);
+            _ = w mut&.axis(this, "dpright"&, "+"&, 0x10);
+            _ = w mut&.axis(this, "dpup"&, "-"&, 0x11);
+            _ = w mut&.axis(this, "dpdown"&, "+"&, 0x11);
+        } else if this*.key_map[0x2c0] != NONE and this*.key_map[0x2c1] != NONE and this*.key_map[0x2c2] != NONE and this*.key_map[0x2c3] != NONE {
+            _ = w mut&.button(this, "dpleft"&, 0x2c0);
+            _ = w mut&.button(this, "dpright"&, 0x2c1);
+            _ = w mut&.button(this, "dpup"&, 0x2c2);
+            _ = w mut&.button(this, "dpdown"&, 0x2c3);
+        }
+    }
+    if this*.abs_map[0] != NONE and this*.abs_map[1] != NONE {
+        _ = w mut&.axis(this, "leftx"&, ""&, 0);
+        _ = w mut&.axis(this, "lefty"&, ""&, 1);
+    }
+    if this*.abs_map[3] != NONE and this*.abs_map[4] != NONE {
+        _ = w mut&.axis(this, "rightx"&, ""&, 3);         // the gamepad spec, Xbox, PlayStation
+        _ = w mut&.axis(this, "righty"&, ""&, 4);
+    } else if this*.abs_map[2] != NONE and this*.abs_map[5] != NONE {
+        _ = w mut&.axis(this, "rightx"&, ""&, 2);         // Android's
+        _ = w mut&.axis(this, "righty"&, ""&, 5);
+    }
+    // the back paddles (BTN_GRIP*), else an Elite pad's on older drivers
+    p1 := w mut&.button(this, "paddle1"&, 0x225);
+    p2 := w mut&.button(this, "paddle2"&, 0x224);
+    p3 := w mut&.button(this, "paddle3"&, 0x227);
+    p4 := w mut&.button(this, "paddle4"&, 0x226);
+    if !(p1 and p2 and p3 and p4) and vendor == 0x045e and this*.key_map[0x2c4] != NONE and this*.key_map[0x2c5] != NONE and this*.key_map[0x2c6] != NONE and this*.key_map[0x2c7] != NONE {
+        _ = w mut&.button(this, "paddle1"&, 0x2c4);
+        _ = w mut&.button(this, "paddle3"&, 0x2c5);
+        _ = w mut&.button(this, "paddle2"&, 0x2c6);
+        _ = w mut&.button(this, "paddle4"&, 0x2c7);
+    }
+    _ = w mut&.button(this, "misc1"&, 0xa7);              // KEY_RECORD: an Xbox Series pad's Share
+    return out[0..w.at];
+};
+
+// The hat's number made of ABS_HAT<h>X/Y, if those are a digital hat.
+Device.hat_of := proc(this: *Self, h: usize) -> ?usize {
+    for code: in [ABS_HAT0X + h * 2, ABS_HAT0X + h * 2 + 1] {
+        m := this*.abs_map[code];
+        if m != NONE and m & HAT != 0 { return usize.from((m & 0x7f) / 2) }
+    }
+    return null;
+};
+
+// Writes "name:source," fields.
+Writer := struct {
+    out: *mut []u8,
+    at: usize = 0,
+};
+
+Writer.text := proc(this: *mut Self, s: *[]u8) {
+    for b: in s {
+        if this*.at < this*.out.len {
+            this*.out[this*.at]* = b*;
+            this*.at += 1;
+        }
+    }
+};
+
+Writer.number := proc(this: *mut Self, n: usize) {
+    digits: [8]u8 = undefined;
+    text := f"{n}".write_to(digits mut&[..]).ok orelse ""&;
+    this.text(text);
+};
+
+// "name:bN," when the device has the key; false when not.
+Writer.button := proc(this: *mut Self, d: *Device, name: *str, code: usize) -> bool {
+    b := d*.key_map[code];
+    if b == NONE { return false }
+    this.text(name);
+    this.text(":b"&);
+    this.number(usize.from(b));
+    this.text(","&);
+    return true;
+};
+
+// "name:half aN," when the device has the axis (not as a hat).
+Writer.axis := proc(this: *mut Self, d: *Device, name: *str, half: *str, code: usize) -> bool {
+    m := d*.abs_map[code];
+    if m == NONE or m & HAT != 0 { return false }
+    this.text(name);
+    this.text(":"&);
+    this.text(half);
+    this.text("a"&);
+    this.number(usize.from(m));
+    this.text(","&);
+    return true;
+};
+
+Writer.hat := proc(this: *mut Self, name: *str, hat: usize, mask: usize) {
+    this.text(name);
+    this.text(":h"&);
+    this.number(hat);
+    this.text("."&);
+    this.number(mask);
+    this.text(","&);
 };
 
 has := proc(bits: *[]u8, n: usize) -> bool {
@@ -174,34 +439,30 @@ number_of := proc(name: *[]u8) -> ?u32 {
     return n;
 };
 
-// The PadButton of a key code, null for others.
-button_of := proc(code: u16, positional: bool) -> ?usize {
-    switch code {
-        0x130 do { return 0 }                       // BTN_SOUTH (A)
-        0x131 do { return 1 }                       // BTN_EAST (B)
-        0x133 do { return 3 if positional else 2 }  // BTN_NORTH, xpad's X
-        0x134 do { return 2 if positional else 3 }  // BTN_WEST, xpad's Y
-        0x136 do { return 9 }                       // BTN_TL
-        0x137 do { return 10 }                      // BTN_TR
-        0x13a do { return 4 }                       // BTN_SELECT
-        0x13b do { return 6 }                       // BTN_START
-        0x13c do { return 5 }                       // BTN_MODE
-        0x13d do { return 7 }                       // BTN_THUMBL
-        0x13e do { return 8 }                       // BTN_THUMBR
-        0x220 do { return 11 }                      // BTN_DPAD_UP
-        0x221 do { return 12 }
-        0x222 do { return 13 }
-        0x223 do { return 14 }
-        0x0a7 do { return 15 }                      // KEY_RECORD: xpad's share
-        else { return null }
-    }
-};
-
 ioctl_bytes := proc(fd: c.int, request: c.ulong, out: *mut []u8) -> bool {
     return ioctl(fd, request, out.ptr) >= 0;
 };
 
-// Opens /dev/input/event<n> if it is a gamepad; tells `p`.
+// What /dev/input/event<n> says of itself, null when it can't be asked.
+read_caps := proc(fd: c.int) -> ?Caps {
+    caps := Caps{ };
+    if !ioctl_bytes(fd, EVIOCGBIT_EV, caps.kinds mut&[..]) or !ioctl_bytes(fd, EVIOCGBIT_KEY, caps.keys mut&[..]) or !ioctl_bytes(fd, EVIOCGBIT_ABS, caps.axes mut&[..]) {
+        return null;
+    }
+    _ = ioctl_bytes(fd, EVIOCGPROP, caps.props mut&[..]);
+    _ = ioctl_bytes(fd, EVIOCGBIT_FF, caps.ffs mut&[..]);
+    _ = ioctl(fd, EVIOCGID, ([*mut]u8).from(caps.ident mut&[0..].ptr));
+    for code: in 0..ABS {
+        if caps&.abs(code) {
+            _ = ioctl(fd, EVIOCGABS_0 + c.ulong.from(code), ([*mut]u8).from(caps.info mut&[code]));
+        }
+    }
+    _ = ioctl_bytes(fd, EVIOCGNAME, caps.name mut&[..]);
+    while caps.name_len < caps.name.len and caps.name[caps.name_len] != 0 { caps.name_len += 1 }
+    return caps;
+};
+
+// Opens /dev/input/event<n> if it is a joystick; tells `p`.
 Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32, claimed: *mut hid.Hid) {
     for d: in this*.devices&[0..this*.count] {
         if d*.number == n { return }               // (open already)
@@ -216,64 +477,40 @@ Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32, claimed: *mut
         fd = open(at, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if fd < 0 { return }
     }
-    kinds: [4]u8 = [0].repeat(4);
-    keys: [96]u8 = [0].repeat(96);
-    axes: [8]u8 = [0].repeat(8);
-    if !ioctl_bytes(fd, EVIOCGBIT_EV, kinds mut&[..]) or !ioctl_bytes(fd, EVIOCGBIT_KEY, keys mut&[..]) or !has(keys&[..], 0x130) or !ioctl_bytes(fd, EVIOCGBIT_ABS, axes mut&[..]) or !has(axes&[..], 0) {
-        _ = close(fd);                              // not a gamepad
+    found := read_caps(fd);
+    // not a joystick, or a pad media drives itself (hid.nox, through
+    // hidraw): not twice
+    if found == null or !found?&.is_joystick() or claimed.claims(p, found?.ident[1], found?.ident[2], clock.seconds()) {
+        _ = close(fd);
         return;
     }
-    d := Device{ .fd = fd, .number = n, .rumbles = rumbles and has(kinds&[..], usize.from(EV_FF)) };
-    ident: [4]u16 = [0].repeat(4);                  // bus, vendor, product, version
-    if ioctl(fd, EVIOCGID, ([*mut]u8).from(ident mut&[0..].ptr)) >= 0 {
-        d.positional = ident[1] == 0x054c or ident[1] == 0x057e;    // Sony, Nintendo
-        // a pad media drives itself (hid.nox, through hidraw): not twice
-        if claimed.claims(p, ident[1], ident[2], clock.seconds()) {
-            _ = close(fd);
-            return;
-        }
-    }
-    // which axis is which: right stick on RX/RY (xpad, hid-playstation),
-    // else on Z/RZ with the triggers on BRAKE/GAS (generic HID)
-    d.role[0] = 0;
-    d.role[1] = 1;
-    if has(axes&[..], 3) and has(axes&[..], 4) {
-        d.role[3] = 2;
-        d.role[4] = 3;
-        d.role[2] = 4;
-        d.role[5] = 5;
-    } else if has(axes&[..], 2) and has(axes&[..], 5) {
-        d.role[2] = 2;
-        d.role[5] = 3;
-        d.role[10] = 4;
-        d.role[9] = 5;
-    }
-    d.role[0x10] = HAT_X;
-    d.role[0x11] = HAT_Y;
-    for code: in 0..64 {
-        if d.role[code] != NONE and !has(axes&[..], code) {
-            d.role[code] = NONE;
-        } else if d.role[code] != NONE {
-            info := AbsInfo{ .value = 0, .minimum = 0, .maximum = 0, .fuzz = 0, .flat = 0, .resolution = 0 };
-            _ = ioctl(fd, EVIOCGABS_0 + c.ulong.from(code), ([*mut]u8).from(info mut&));
-            d.low[code] = info.minimum;
-            d.high[code] = info.maximum;
-        }
-    }
-    name: [64]u8 = [0].repeat(64);
-    _ = ioctl_bytes(fd, EVIOCGNAME, name mut&[..]);
-    length: usize = 0;
-    while length < name.len and name[length] != 0 { length += 1 }
-    if p.add(name&[0..length], ident[1], ident[2])? => id: {
-        d.id = id;
-        if p.find(id)? => g: { g*.can.rumble = d.rumbles }
+    caps := found?;
+    this*.devices[this*.count] = Device{ .fd = fd, .number = n };
+    d := this*.devices mut&[this*.count];
+    d.configure(caps&);
+    ff := rumbles and has(caps.kinds&[..], usize.from(EV_FF));
+    d*.rumbles = ff and has(caps.ffs&[..], usize.from(FF_RUMBLE));
+    if ff { d*.ffs = caps.ffs }
+    force := ff and (has(caps.ffs&[..], usize.from(FF_CONSTANT)) or has(caps.ffs&[..], usize.from(FF_SPRING)));
+    auto: [480]u8 = undefined;
+    name := caps.name&[0..caps.name_len];
+    info := pads.StickInfo{
+        .name = name, .bus = caps.ident[0], .vendor = caps.ident[1], .product = caps.ident[2], .version = caps.ident[3],
+        .guid = mapping.make_guid(caps.ident[0], caps.ident[1], caps.ident[2], caps.ident[3], name, 0, 0),
+        .buttons = d*.buttons, .axes = d*.axes, .hats = d*.hats,
+        .kind = types.joystick_kind(name, caps&.abs(8), caps&.abs(6) or caps&.abs(7)),
+        .auto = d.auto_mapping(caps&, auto mut&[..]),
+        .rumble = d*.rumbles,
+        .force = force,
+    };
+    if p.add_joystick(info)? => id: {
+        d*.stick = id;
     } else {
-        _ = close(fd);                              // MAX_PADS already
+        _ = close(fd);                              // MAX_STICKS already
         return;
     }
-    this*.devices[this*.count] = d;
     this*.count += 1;
-    this.sync(p, this*.devices mut&[this*.count - 1]);
+    this.sync(p, d);
 };
 
 // Tells `p` what `d` holds now: at the start and after the kernel dropped
@@ -281,64 +518,66 @@ Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32, claimed: *mut
 Evdev.sync := proc(this: *mut Self, p: *mut pads.Pads, d: *mut Device) {
     held: [96]u8 = [0].repeat(96);
     if ioctl_bytes(d*.fd, EVIOCGKEY, held mut&[..]) {
-        for code: in 0x130..0x13f {
-            this.key(p, d, u16.from(code), has(held&[..], code));
-        }
-        for code: in 0x220..0x224 {
-            this.key(p, d, u16.from(code), has(held&[..], code));
+        for code: in 0..KEYS {
+            if d*.key_map[code] != NONE {
+                this.key(p, d, u16.truncate(code), has(held&[..], code));
+            }
         }
     }
-    for code: in 0..64 {
-        if d*.role[code] != NONE {
+    for code: in 0..ABS {
+        if d*.abs_map[code] != NONE {
             info := AbsInfo{ .value = 0, .minimum = 0, .maximum = 0, .fuzz = 0, .flat = 0, .resolution = 0 };
             if ioctl(d*.fd, EVIOCGABS_0 + c.ulong.from(code), ([*mut]u8).from(info mut&)) >= 0 {
-                this.abs(p, d, u16.from(code), info.value);
+                this.abs(p, d, u16.truncate(code), info.value);
             }
         }
     }
 };
 
 Evdev.key := proc(this: *mut Self, p: *mut pads.Pads, d: *mut Device, code: u16, down: bool) {
-    if code == 0x138 or code == 0x139 {
-        // BTN_TL2 / BTN_TR2: the triggers, when they have no axis
-        axis: usize = 4 if code == 0x138 else 5;
-        for role: in d*.role& {
-            if role* == u8.truncate(axis) { return }
-        }
-        p.axis(d*.id, axis, 1.0 if down else 0.0);
-        return;
-    }
-    if button_of(code, d*.positional)? => b: {
-        p.button(d*.id, b, down);
+    if usize.from(code) >= KEYS { return }
+    b := d*.key_map[usize.from(code)];
+    if b != NONE {
+        p.joy_button(d*.stick, usize.from(b), down);
     }
 };
 
 Evdev.abs := proc(this: *mut Self, p: *mut pads.Pads, d: *mut Device, code: u16, value: i32) {
-    if code >= 64 { return }
-    role := d*.role[code];
-    if role == NONE { return }
-    if role == HAT_X or role == HAT_Y {
-        first: usize = 13 if role == HAT_X else 11;      // left / up
-        p.button(d*.id, first, value < 0);
-        p.button(d*.id, first + 1, value > 0);
+    if usize.from(code) >= ABS { return }
+    at := usize.from(code);
+    m := d*.abs_map[at];
+    if m == NONE { return }
+    low := f32.from(d*.low[at]);
+    span := f32.from(d*.high[at]) - low;
+    if m & HAT != 0 {
+        // a hat axis: below or above its middle (by a quarter of its range)
+        hat := usize.from(m & 0x7f);
+        middle := low + span / 2.0;
+        v := f32.from(value);
+        dir: i8 = 0;
+        if v < middle - span / 4.0 { dir = -1 } else if v > middle + span / 4.0 { dir = 1 }
+        d*.hat_at[hat] = dir;
+        h := hat / 2;
+        x := d*.hat_at[h * 2];
+        y := d*.hat_at[h * 2 + 1];
+        bits: u8 = 0;
+        if y < 0 { bits |= types.HAT_UP }
+        if x > 0 { bits |= types.HAT_RIGHT }
+        if y > 0 { bits |= types.HAT_DOWN }
+        if x < 0 { bits |= types.HAT_LEFT }
+        p.joy_hat(d*.stick, h, bits);
         return;
     }
-    low := f32.from(d*.low[code]);
-    span := f32.from(d*.high[code]) - low;
     if span <= 0.0 { return }
-    at := (f32.from(value) - low) / span;               // 0 to 1
-    if role >= 4 {
-        p.axis(d*.id, usize.from(role), std.math.clamp(at, 0.0, 1.0));
-    } else {
-        p.axis(d*.id, usize.from(role), std.math.clamp(at * 2.0 - 1.0, -1.0, 1.0));
-    }
+    at01 := (f32.from(value) - low) / span;
+    p.joy_axis(d*.stick, usize.from(m), std.math.clamp(at01 * 2.0 - 1.0, -1.0, 1.0));
 };
 
 // Closes the device at `index` (unplugged, or gone bad); tells `p`.
 Evdev.drop := proc(this: *mut Self, p: *mut pads.Pads, index: usize) {
     d := this*.devices[index];
     _ = close(d.fd);
-    p.remove(d.id);
+    p.remove_joystick(d.stick);
     for i: in index + 1..this*.count {
         this*.devices[i - 1] = this*.devices[i];
     }
@@ -447,9 +686,10 @@ Evdev.fds := proc(this: *Self, out: *mut []PollFd, n: usize) -> usize {
     return at;
 };
 
-Evdev.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, duration: f32) -> bool {
+Evdev.rumble := proc(this: *mut Self, p: *pads.Pads, pad: PadId, low: f32, high: f32, duration: f32) -> bool {
+    stick := p.stick_of_pad(pad);
     for d: in this*.devices mut&[0..this*.count] {
-        if pad == 0 or d*.id != pad { continue }
+        if stick == 0 or d*.stick != stick { continue }
         if !d*.rumbles { return false }
         effect := Effect{
             .kind = FF_RUMBLE, .id = d*.effect, .direction = 0, .trigger_button = 0, .trigger_interval = 0,
@@ -466,6 +706,111 @@ Evdev.rumble := proc(this: *mut Self, pad: PadId, low: f32, high: f32, duration:
         return write(d*.fd, ([*]u8).from(play&), InputEvent.size) == isize.from(InputEvent.size);
     }
     return false;
+};
+
+// A force (force feedback) on a joystick; false when it can't.
+Evdev.force := proc(this: *mut Self, stick: JoystickId, force: types.Force) -> bool {
+    for d: in this*.devices mut&[0..this*.count] {
+        if stick == 0 or d*.stick != stick { continue }
+        switch force {
+            .stop do {
+                for k: in 0..FORCES { remove_force(d, k) }
+                return true;
+            }
+            .constant => level: do {
+                return set_force(d, 0, FF_CONSTANT, level != 0.0, level, 0.0, 0.0);
+            }
+            .spring => s: do { return set_force(d, 1, FF_SPRING, s.strength != 0.0, s.strength, s.center, 0.0) }
+            .damper => strength: do { return set_force(d, 2, FF_DAMPER, strength != 0.0, strength, 0.0, 0.0) }
+            .friction => strength: do { return set_force(d, 3, FF_FRICTION, strength != 0.0, strength, 0.0, 0.0) }
+            .shake => s: do { return set_force(d, 4, FF_PERIODIC, s.strength != 0.0, s.strength, 0.0, s.frequency) }
+        }
+    }
+    return false;
+};
+
+// The wheel's own pull back to the middle (0: off), and how strong every
+// force is (`gain`, 0 to 1).
+Evdev.autocenter := proc(this: *mut Self, stick: JoystickId, strength: f32, gain: f32) -> bool {
+    for d: in this*.devices mut&[0..this*.count] {
+        if stick == 0 or d*.stick != stick { continue }
+        ok := true;
+        if has(d*.ffs&[..], usize.from(FF_AUTOCENTER)) {
+            ok = send_ff(d, FF_AUTOCENTER, i32.from(std.math.clamp(strength, 0.0, 1.0) * 65535.0));
+        } else if strength != 0.0 {
+            ok = false;
+        }
+        if has(d*.ffs&[..], usize.from(FF_GAIN)) {
+            ok = send_ff(d, FF_GAIN, i32.from(std.math.clamp(gain, 0.0, 1.0) * 65535.0)) and ok;
+        }
+        return ok;
+    }
+    return false;
+};
+
+// Uploads (or changes) the force of kind `k` and plays it; `on` false
+// takes it away.
+set_force := proc(d: *mut Device, k: usize, kind: u16, on: bool, strength: f32, center: f32, frequency: f32) -> bool {
+    if !on {
+        remove_force(d, k);
+        return true;
+    }
+    if !has(d*.ffs&[..], usize.from(kind)) { return false }
+    e := Effect{
+        .kind = kind, .id = d*.forces[k], .direction = 0x4000, .trigger_button = 0, .trigger_interval = 0,
+        .length = 0, .delay = 0, .pad0 = 0, .strong = 0, .weak = 0, .rest = [0].repeat(28),
+    };
+    // (the union after the header: `strong` and `weak` are its first 4 bytes)
+    u: [32]u8 = [0].repeat(32);
+    level := std.math.clamp(strength, -1.0, 1.0);
+    if kind == FF_CONSTANT {
+        // a force from the left or the right (0x4000 left, 0xc000 right, as
+        // Linux turns directions)
+        e.direction = 0xc000 if level > 0.0 else 0x4000;
+        put16(u mut&, 0, i16.from(std.math.abs(level) * 32767.0));
+    } else if kind == FF_PERIODIC {
+        put16(u mut&, 0, i16.bitcast(FF_SINE));
+        hz := std.math.clamp(frequency, 1.0, 1000.0);
+        put16(u mut&, 2, i16.bitcast(u16.from(1000.0 / hz)));       // the period, in milliseconds
+        put16(u mut&, 4, i16.from(std.math.abs(level) * 32767.0));
+    } else {
+        // a condition, on the wheel's axis (the first of two)
+        put16(u mut&, 0, i16.bitcast(u16.from(std.math.abs(level) * 65535.0)));      // right saturation
+        put16(u mut&, 2, i16.bitcast(u16.from(std.math.abs(level) * 65535.0)));      // left saturation
+        put16(u mut&, 4, i16.from(std.math.abs(level) * 32767.0));                    // right coefficient
+        put16(u mut&, 6, i16.from(std.math.abs(level) * 32767.0));                    // left coefficient
+        put16(u mut&, 10, i16.from(std.math.clamp(center, -1.0, 1.0) * 32767.0));     // the centre
+    }
+    e.strong = u16.from(u[0]) | (u16.from(u[1]) << 8);
+    e.weak = u16.from(u[2]) | (u16.from(u[3]) << 8);
+    for i: in 0..28 { e.rest[i] = u[4 + i] }
+    if ioctl(d*.fd, EVIOCSFF, ([*mut]u8).from(e mut&)) < 0 {
+        return false;
+    }
+    first := d*.forces[k] < 0;
+    d*.forces[k] = e.id;
+    if first {
+        play := InputEvent{ .seconds = 0, .microseconds = 0, .kind = EV_FF, .code = u16.bitcast(e.id), .value = 1 };
+        return write(d*.fd, ([*]u8).from(play&), InputEvent.size) == isize.from(InputEvent.size);
+    }
+    return true;                                    // (playing already: changed in place)
+};
+
+remove_force := proc(d: *mut Device, k: usize) {
+    if d*.forces[k] < 0 { return }
+    _ = ioctl(d*.fd, EVIOCRMFF, c.long.from(d*.forces[k]));
+    d*.forces[k] = -1;
+};
+
+send_ff := proc(d: *mut Device, code: u16, value: i32) -> bool {
+    e := InputEvent{ .seconds = 0, .microseconds = 0, .kind = EV_FF, .code = code, .value = value };
+    return write(d*.fd, ([*]u8).from(e&), InputEvent.size) == isize.from(InputEvent.size);
+};
+
+put16 := proc(u: *mut [32]u8, at: usize, v: i16) {
+    w := u16.bitcast(v);
+    u[at]* = u8.truncate(w);
+    u[at + 1]* = u8.truncate(w >> 8);
 };
 
 Evdev.close_all := proc(this: *mut Self) {

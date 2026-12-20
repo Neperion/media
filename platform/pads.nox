@@ -5,10 +5,13 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
+mapping := import("mapping.nox");
 
 export {
     Pads,
+    StickInfo,
     MAX_PADS,
+    MAX_STICKS,
 }
 
 Event := types.Event;
@@ -19,8 +22,36 @@ PadAxis := types.PadAxis;
 PAD_BUTTONS := types.PAD_BUTTONS;
 PAD_AXES := types.PAD_AXES;
 
+Joystick := types.Joystick;
+JoystickId := types.JoystickId;
+JOY_BUTTONS := types.JOY_BUTTONS;
+JOY_AXES := types.JOY_AXES;
+JOY_HATS := types.JOY_HATS;
+
 MAX_PADS := 8;
+MAX_STICKS := 8;
 QUEUE := 256;
+AUTO := 480;                    // room for a mapping a backend makes
+
+// What a backend knows of a joystick when it comes.
+StickInfo := struct {
+    name: *[]u8,
+    vendor: u16 = 0,
+    product: u16 = 0,
+    version: u16 = 0,
+    bus: u16 = 0,
+    guid: [16]u8 = [0].repeat(16),
+    buttons: usize = 0,
+    axes: usize = 0,
+    hats: usize = 0,
+    kind: types.JoystickKind = .other,
+    // a mapping made from what the device says of itself (the fields of
+    // SDL_GameControllerDB's lines), used when the mappings have no line
+    // for it; empty: none (only a joystick then)
+    auto: *[]u8 = ""&,
+    rumble: bool = false,
+    force: bool = false,
+};
 
 // (No `undefined` defaults here: a Result(MediaError, Window) may keep
 // its tag in a bool of these, notes/media-repros/niche_undefined.)
@@ -32,6 +63,15 @@ Pads := struct {
     queue: [QUEUE]Event = [Event{ .quit }].repeat(QUEUE),
     head: usize = 0,
     queued: usize = 0,
+    // joysticks, each with the mapping that makes it a gamepad (if any)
+    sticks: [MAX_STICKS]Joystick = [Joystick{ .id = 0 }].repeat(MAX_STICKS),
+    stick_count: usize = 0,
+    next_stick: JoystickId = 1,
+    maps: [MAX_STICKS]mapping.Mapping = [mapping.Mapping{ }].repeat(MAX_STICKS),
+    autos: [MAX_STICKS][AUTO]u8 = [[0].repeat(AUTO)].repeat(MAX_STICKS),
+    auto_lens: [MAX_STICKS]usize = [0].repeat(MAX_STICKS),
+    mappings: mapping.Store = .{ },
+    platform: *str = ""&,       // which lines of a mapping file are for here ("Linux", "Windows")
 };
 
 Pads.push := proc(this: *mut Self, e: Event) {
@@ -160,5 +200,251 @@ Pads.focus := proc(this: *mut Self, on: bool) {
         for a: in 0..PAD_AXES {
             this.tell_axis(g, a, g*.position[a] if on else 0.0);
         }
+    }
+    for i: in 0..this*.stick_count {
+        j := this*.sticks mut&[i];
+        for b: in 0..j*.button_count {
+            this.tell_stick_button(j, b, j*.held[b] if on else false);
+        }
+        for a: in 0..j*.axis_count {
+            this.tell_stick_axis(j, a, j*.position[a] if on else 0.0);
+        }
+        for h: in 0..j*.hat_count {
+            this.tell_stick_hat(j, h, j*.hat_held[h] if on else 0);
+        }
+    }
+};
+
+// ---- joysticks
+
+// The joysticks plugged in.
+Pads.joysticks := proc(this: *Self) -> *[]Joystick {
+    return this*.sticks&[0..this*.stick_count];
+};
+
+Pads.stick_slot := proc(this: *Self, id: JoystickId) -> ?usize {
+    for j: in this*.sticks&[0..this*.stick_count], i: in 0.. {
+        if j*.id == id { return i }
+    }
+    return null;
+};
+
+// The joystick a gamepad is (0: none, a pad media drives itself).
+Pads.stick_of_pad := proc(this: *Self, pad: PadId) -> JoystickId {
+    for j: in this*.sticks&[0..this*.stick_count] {
+        if j*.pad == pad and pad != 0 { return j*.id }
+    }
+    return 0;
+};
+
+// A joystick plugged in: its id, null when there are already MAX_STICKS.
+// It is a gamepad too when the mappings have a line for it, or the
+// backend made one (`info.auto`).
+Pads.add_joystick := proc(this: *mut Self, info: StickInfo) -> ?JoystickId {
+    if this*.stick_count == MAX_STICKS {
+        return null;
+    }
+    id := this*.next_stick;
+    this*.next_stick += 1;
+    slot := this*.stick_count;
+    j := this*.sticks mut&[slot];
+    j* = Joystick{ .id = id };
+    n := std.math.min(info.name.len, j*.name_bytes.len);
+    while n > 0 and n < info.name.len and info.name[n]* & 0xc0 == 0x80 {
+        n -= 1;
+    }
+    for i: in 0..n {
+        j*.name_bytes[i] = info.name[i]*;
+    }
+    j*.name_len = n;
+    j*.kind = info.kind;
+    j*.vendor = info.vendor;
+    j*.product = info.product;
+    j*.version = info.version;
+    j*.bus = info.bus;
+    j*.guid = info.guid;
+    j*.button_count = std.math.min(info.buttons, JOY_BUTTONS);
+    j*.axis_count = std.math.min(info.axes, JOY_AXES);
+    j*.hat_count = std.math.min(info.hats, JOY_HATS);
+    j*.can = .{ .rumble = info.rumble, .force = info.force };
+    this*.auto_lens[slot] = 0;
+    if info.auto.len <= AUTO {
+        for b: in info.auto, i: in 0.. {
+            this*.autos[slot][i] = b*;
+        }
+        this*.auto_lens[slot] = info.auto.len;
+    }
+    this*.maps[slot] = .{ };
+    this*.stick_count += 1;
+    this.push(.{ .joystick_added = id });
+    this.attach(slot, false);
+    return id;
+};
+
+// Makes the joystick at `slot` a gamepad if a mapping says how (again
+// after new mappings), and (`replay`) tells the gamepad what the joystick
+// holds.
+Pads.attach := proc(this: *mut Self, slot: usize, replay: bool) {
+    j := this*.sticks mut&[slot];
+    fields: *[]u8 = ""&;
+    if this*.mappings&.find(j*.guid)? => line: {
+        if mapping.parse_line(line)? => l: { fields = l.fields }
+    }
+    if fields.len == 0 {
+        fields = this*.autos&[slot][0..this*.auto_lens[slot]];
+    }
+    if fields.len == 0 {
+        return;
+    }
+    this*.maps[slot] = mapping.Mapping.parse(fields);
+    if j*.pad == 0 {
+        // (the name and numbers as the joystick's)
+        name: [64]u8 = j*.name_bytes;
+        if this.add(name&[0..j*.name_len], j*.vendor, j*.product)? => pad: {
+            j = this*.sticks mut&[slot];
+            j*.pad = pad;
+            if j*.kind == .other { j*.kind = .gamepad }
+            if this.find(pad)? => g: { g*.can.rumble = j*.can.rumble }
+        } else {
+            return;                                 // MAX_PADS already
+        }
+    }
+    if !replay { return }
+    // what it holds now, through the mapping
+    out: [4]mapping.Output = undefined;
+    for b: in 0..j*.button_count {
+        if j*.held[b] {
+            n := this*.maps mut&[slot].button(b, true, out mut&);
+            this.apply(j*.pad, out&[0..n]);
+        }
+    }
+    for a: in 0..j*.axis_count {
+        n := this*.maps mut&[slot].axis(a, j*.position[a], out mut&);
+        this.apply(j*.pad, out&[0..n]);
+    }
+    for h: in 0..j*.hat_count {
+        n := this*.maps mut&[slot].hat(h, j*.hat_held[h], out mut&);
+        this.apply(j*.pad, out&[0..n]);
+    }
+};
+
+// Says the joystick is that gamepad (a backend that makes the gamepad
+// itself, as a page's standard layout does).
+Pads.link := proc(this: *mut Self, stick: JoystickId, pad: PadId) {
+    slot := this.stick_slot(stick)? orelse return;
+    this*.sticks[slot].pad = pad;
+};
+
+Pads.unlink := proc(this: *mut Self, stick: JoystickId) {
+    slot := this.stick_slot(stick)? orelse return;
+    this*.sticks[slot].pad = 0;
+};
+
+// Adds mapping lines (SDL_GameControllerDB's file, or some lines of it)
+// for this platform; joysticks plugged in that they name become gamepads.
+// Returns how many lines were taken.
+Pads.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
+    taken := this*.mappings mut&.add(text, this*.platform);
+    if taken > 0 {
+        for slot: in 0..this*.stick_count {
+            if this*.mappings&.find(this*.sticks[slot].guid) != null {
+                this.attach(slot, true);
+            }
+        }
+    }
+    return taken;
+};
+
+Pads.remove_joystick := proc(this: *mut Self, id: JoystickId) {
+    slot := this.stick_slot(id)? orelse return;
+    pad := this*.sticks[slot].pad;
+    for j: in slot + 1..this*.stick_count {
+        this*.sticks[j - 1] = this*.sticks[j];
+        this*.maps[j - 1] = this*.maps[j];
+        this*.autos[j - 1] = this*.autos[j];
+        this*.auto_lens[j - 1] = this*.auto_lens[j];
+    }
+    this*.stick_count -= 1;
+    if pad != 0 {
+        this.remove(pad);
+    }
+    this.push(.{ .joystick_removed = id });
+};
+
+// What the system says of a joystick's button, axis (-1 to 1) or hat.
+Pads.joy_button := proc(this: *mut Self, id: JoystickId, button: usize, down: bool) {
+    slot := this.stick_slot(id)? orelse return;
+    j := this*.sticks mut&[slot];
+    if button >= j*.button_count or j*.held[button] == down { return }
+    j*.held[button] = down;
+    if this*.focused {
+        this.tell_stick_button(j, button, down);
+    }
+    if j*.pad != 0 {
+        out: [4]mapping.Output = undefined;
+        n := this*.maps mut&[slot].button(button, down, out mut&);
+        this.apply(j*.pad, out&[0..n]);
+    }
+};
+
+Pads.joy_axis := proc(this: *mut Self, id: JoystickId, axis: usize, value: f32) {
+    slot := this.stick_slot(id)? orelse return;
+    j := this*.sticks mut&[slot];
+    if axis >= j*.axis_count or j*.position[axis] == value { return }
+    j*.position[axis] = value;
+    if this*.focused {
+        this.tell_stick_axis(j, axis, value);
+    }
+    if j*.pad != 0 {
+        out: [4]mapping.Output = undefined;
+        n := this*.maps mut&[slot].axis(axis, value, out mut&);
+        this.apply(j*.pad, out&[0..n]);
+    }
+};
+
+Pads.joy_hat := proc(this: *mut Self, id: JoystickId, hat: usize, value: u8) {
+    slot := this.stick_slot(id)? orelse return;
+    j := this*.sticks mut&[slot];
+    if hat >= j*.hat_count or j*.hat_held[hat] == value { return }
+    j*.hat_held[hat] = value;
+    if this*.focused {
+        this.tell_stick_hat(j, hat, value);
+    }
+    if j*.pad != 0 {
+        out: [4]mapping.Output = undefined;
+        n := this*.maps mut&[slot].hat(hat, value, out mut&);
+        this.apply(j*.pad, out&[0..n]);
+    }
+};
+
+// What a mapping says the gamepad does.
+Pads.apply := proc(this: *mut Self, pad: PadId, outs: *[]mapping.Output) {
+    for o: in outs {
+        if o*.button {
+            this.button(pad, usize.from(o*.index), o*.down);
+        } else {
+            this.axis(pad, usize.from(o*.index), o*.value);
+        }
+    }
+};
+
+Pads.tell_stick_button := proc(this: *mut Self, j: *mut Joystick, button: usize, down: bool) {
+    if j*.buttons[button] != down {
+        j*.buttons[button] = down;
+        this.push(.{ .joystick_button = .{ .joystick = j*.id, .button = u8.truncate(button), .down = down } });
+    }
+};
+
+Pads.tell_stick_axis := proc(this: *mut Self, j: *mut Joystick, axis: usize, value: f32) {
+    if j*.axes[axis] != value {
+        j*.axes[axis] = value;
+        this.push(.{ .joystick_axis = .{ .joystick = j*.id, .axis = u8.truncate(axis), .value = value } });
+    }
+};
+
+Pads.tell_stick_hat := proc(this: *mut Self, j: *mut Joystick, hat: usize, value: u8) {
+    if j*.hats[hat] != value {
+        j*.hats[hat] = value;
+        this.push(.{ .joystick_hat = .{ .joystick = j*.id, .hat = u8.truncate(hat), .value = value } });
     }
 };

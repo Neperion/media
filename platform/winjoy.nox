@@ -1,0 +1,259 @@
+// Joysticks on Windows beyond XInput: every HID game controller (a
+// joystick, gamepad or multi-axis controller by its usage) that isn't an
+// XInput pad nor one media drives itself (hid.nox): wheels, pedals,
+// flight and arcade sticks, and pads XInput doesn't see. Their reports
+// are read through hid.dll's parser (hidjoy.nox numbers what they hold).
+// New devices are looked for once a second.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+pads := import("pads.nox");
+mapping := import("mapping.nox");
+hidwin := import("hidwin.nox");
+hidjoy := import("hidjoy.nox");
+hid := import("hid.nox");
+
+export {
+    WinJoy,
+}
+
+Ptr := hidwin.Ptr;
+JoystickId := types.JoystickId;
+
+extern "hid" HidP_GetButtonCaps: proc.callconv(.winapi)(kind: u32, caps: [*mut]u8, length: *mut u16, parsed: Ptr) -> i32;
+extern "hid" HidP_GetValueCaps: proc.callconv(.winapi)(kind: u32, caps: [*mut]u8, length: *mut u16, parsed: Ptr) -> i32;
+extern "hid" HidP_GetUsages: proc.callconv(.winapi)(kind: u32, page: u16, link: u16, usages: [*mut]u16, length: *mut u32, parsed: Ptr, report: [*mut]u8, report_length: u32) -> i32;
+extern "hid" HidP_GetUsageValue: proc.callconv(.winapi)(kind: u32, page: u16, link: u16, usage: u16, value: *mut u32, parsed: Ptr, report: [*mut]u8, report_length: u32) -> i32;
+
+INPUT: u32 = 0;                 // HidP_Input
+OK: i32 = 0x00110000;           // HIDP_STATUS_SUCCESS
+MAX := 8;
+LOOK_EVERY: f64 = 1.0;
+MAX_CAPS := 64;
+
+Stick := struct {
+    handle: hidwin.Handle = hidwin.NO_HANDLE,
+    key: u64 = 0,
+    id: JoystickId = 0,
+    parsed: ?Ptr = null,
+    length: u32 = 64,
+    layout: hidjoy.Layout = .{ },
+};
+
+WinJoy := struct {
+    sticks: [MAX]Stick = [Stick{ }].repeat(MAX),
+    count: usize = 0,
+    others: [32]u64 = [0].repeat(32),       // devices looked at that aren't joysticks
+    other_count: usize = 0,
+    looked: f64 = -10.0,
+};
+
+WinJoy.any := proc(this: *Self) -> bool {
+    return this*.count > 0;
+};
+
+// Not ours: media's own pads (hid.nox), and nothing XInput has.
+wanted := proc(vendor: u16, product: u16) -> bool {
+    return !hid.wanted(vendor, product);
+};
+
+// What changed since the last call, into `p`.
+WinJoy.update := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
+    if now - this*.looked >= LOOK_EVERY {
+        this*.looked = now;
+        this.look(p);
+    }
+    i: usize = 0;
+    while i < this*.count {
+        if this.read(p, i) {
+            i += 1;
+        } else {
+            this.drop(p, i);
+        }
+    }
+};
+
+WinJoy.look := proc(this: *mut Self, p: *mut pads.Pads) {
+    if this*.count == MAX { return }
+    held: [MAX + 32]u64 = [0].repeat(MAX + 32);
+    n: usize = 0;
+    for s: in this*.sticks&[0..this*.count] {
+        held[n] = s*.key;
+        n += 1;
+    }
+    for k: in this*.others&[0..this*.other_count] {
+        held[n] = k*;
+        n += 1;
+    }
+    found: [8]hidwin.Found = [hidwin.Found{ }].repeat(8);
+    count := hidwin.list(held&[0..n], wanted, found mut&[..]);
+    for f: in found&[0..count] {
+        // an XInput pad: XInput reads it ("IG_" in its path)
+        length: usize = 0;
+        while length < f*.path.len and f*.path[length] != 0 { length += 1 }
+        if holds_ig(f*.path&[0..length]) {
+            this.other(f*.key);
+            continue;
+        }
+        if !this.open(p, f) {
+            this.other(f*.key);
+        }
+        if this*.count == MAX { return }
+    }
+};
+
+holds_ig := proc(path: *[]u16) -> bool {
+    if path.len < 3 { return false }
+    for i: in 0..path.len - 2 {
+        a := path[i]*;
+        b := path[i + 1]*;
+        if (a == 'i' or a == 'I') and (b == 'g' or b == 'G') and path[i + 2]* == '_' { return true }
+    }
+    return false;
+};
+
+WinJoy.other := proc(this: *mut Self, key: u64) {
+    if this*.other_count < this*.others.len {
+        this*.others[this*.other_count] = key;
+        this*.other_count += 1;
+    }
+};
+
+// Opens a device if it is a game controller; tells `p`.
+WinJoy.open := proc(this: *mut Self, p: *mut pads.Pads, f: *hidwin.Found) -> bool {
+    h := hidwin.open_found(f)? orelse return false;
+    described := hidwin.describe(h);
+    if !is_controller(described) {
+        hidwin.close_handle(h);
+        return false;
+    }
+    info := described?;
+    s := Stick{ .handle = h, .key = f*.key, .parsed = info.parsed, .length = info.input_length };
+    layout_of(info.parsed, s.layout mut&);
+    maker: [128]u8 = undefined;
+    product: [128]u8 = undefined;
+    lengths := hidwin.names(h, maker mut&, product mut&);
+    // the name: the product's ("Logitech G29 Driving Force Racing Wheel")
+    name := product&[0..lengths[1]];
+    if name.len == 0 { name = "HID game controller"& }
+    // SDL's GUID for it: the CRC of "maker product"
+    both: [257]u8 = undefined;
+    at: usize = 0;
+    if lengths[0] > 0 and lengths[1] > 0 {
+        for b: in maker&[0..lengths[0]] { both[at] = b*; at += 1 }
+        both[at] = ' ';
+        at += 1;
+    }
+    for b: in name { both[at] = b*; at += 1 }
+    bus: u16 = 5 if f*.vendor == 0 or f*.bluetooth else 3;
+    info2 := pads.StickInfo{
+        .name = name, .vendor = f*.vendor, .product = f*.product, .version = f*.version, .bus = bus,
+        .guid = mapping.make_guid(bus, f*.vendor, f*.product, f*.version, both&[0..at], 0, 0),
+        .buttons = s.layout.button_count, .axes = s.layout.axis_count, .hats = s.layout.hat_count,
+        .kind = types.joystick_kind(name, s.layout.wheel, s.layout.throttle),
+    };
+    if p.add_joystick(info2)? => id: {
+        s.id = id;
+    } else {
+        hidwin.close_handle(h);
+        return false;
+    }
+    this*.sticks[this*.count] = s;
+    this*.count += 1;
+    return true;
+};
+
+// A joystick, a gamepad or a multi-axis controller (Generic Desktop's).
+is_controller := proc(info: ?hidwin.Info) -> bool {
+    if info? => i: {
+        return i.usage_page == 1 and (i.usage == 4 or i.usage == 5 or i.usage == 8);
+    }
+    return false;
+};
+
+// The buttons, axes and hats the device's input reports hold.
+layout_of := proc(parsed: Ptr, l: *mut hidjoy.Layout) {
+    caps: [MAX_CAPS * hidjoy.CAPS_SIZE]u8 = [0].repeat(MAX_CAPS * hidjoy.CAPS_SIZE);
+    n: u16 = u16.from(MAX_CAPS);
+    if HidP_GetButtonCaps(INPUT, caps mut&[0..].ptr, n mut&, parsed) == OK {
+        for i: in 0..usize.from(n) {
+            c := hidjoy.read_caps(caps&[i * hidjoy.CAPS_SIZE..(i + 1) * hidjoy.CAPS_SIZE], false);
+            if c.page != 9 { continue }
+            for u: in c.first..c.last + 1 {
+                hidjoy.add_button(l, u16.truncate(u), c.report);
+            }
+        }
+    }
+    n = u16.from(MAX_CAPS);
+    if HidP_GetValueCaps(INPUT, caps mut&[0..].ptr, n mut&, parsed) == OK {
+        for i: in 0..usize.from(n) {
+            c := hidjoy.read_caps(caps&[i * hidjoy.CAPS_SIZE..(i + 1) * hidjoy.CAPS_SIZE], true);
+            for u: in c.first..c.last + 1 {
+                hidjoy.add_value(l, c.page, u16.truncate(u), c.report, c.bits, c.low, c.high);
+            }
+        }
+    }
+    hidjoy.finish(l);
+};
+
+// Reads what the device at `i` sent; false when it is gone.
+WinJoy.read := proc(this: *mut Self, p: *mut pads.Pads, i: usize) -> bool {
+    s := this*.sticks mut&[i];
+    parsed := s*.parsed? orelse return false;
+    report: [1024]u8 = undefined;
+    while true {
+        switch hidwin.read_report(s*.handle, report mut&[..]) {
+            .nothing do { return true }
+            .gone do { return false }
+            .report => got: do {
+                length := u32.from(got);
+                id := report[0];
+                // buttons: those pressed in this report (those of other reports stay)
+                pressed: [128]u16 = [0].repeat(128);
+                count: u32 = 128;
+                if HidP_GetUsages(INPUT, 9, 0, pressed mut&[0..].ptr, count mut&, parsed, report mut&[0..].ptr, length) == OK {
+                    for b: in s*.layout.buttons&[0..s*.layout.button_count], index: in 0.. {
+                        if b*.report != id { continue }
+                        down := false;
+                        for u: in pressed&[0..usize.from(count)] {
+                            if u* == b*.usage { down = true }
+                        }
+                        p.joy_button(s*.id, index, down);
+                    }
+                }
+                for a: in s*.layout.axes&[0..s*.layout.axis_count], index: in 0.. {
+                    if a*.report != id { continue }
+                    raw: u32 = 0;
+                    if HidP_GetUsageValue(INPUT, a*.page, 0, a*.usage, raw mut&, parsed, report mut&[0..].ptr, length) == OK {
+                        p.joy_axis(s*.id, index, hidjoy.axis_value(a, raw));
+                    }
+                }
+                for h: in s*.layout.hats&[0..s*.layout.hat_count], index: in 0.. {
+                    if h*.report != id { continue }
+                    raw: u32 = 0;
+                    if HidP_GetUsageValue(INPUT, 1, 0, 0x39, raw mut&, parsed, report mut&[0..].ptr, length) == OK {
+                        p.joy_hat(s*.id, index, hidjoy.hat_bits(h, raw));
+                    }
+                }
+            }
+        }
+    }
+    return true;
+};
+
+WinJoy.drop := proc(this: *mut Self, p: *mut pads.Pads, i: usize) {
+    s := this*.sticks[i];
+    hidwin.close_handle(s.handle);
+    p.remove_joystick(s.id);
+    for j: in i + 1..this*.count {
+        this*.sticks[j - 1] = this*.sticks[j];
+    }
+    this*.count -= 1;
+};
+
+WinJoy.close_all := proc(this: *mut Self) {
+    for s: in this*.sticks&[0..this*.count] {
+        hidwin.close_handle(s*.handle);
+    }
+    this*.count = 0;
+};

@@ -1,0 +1,155 @@
+// Gamepad mappings (platform/mapping.nox): lines as SDL_GameControllerDB
+// writes them, GUIDs as SDL makes them, finding a line as SDL does, and
+// a joystick's changes through a mapping.
+//
+//     nox run tests/mapping_test.nox                      (Linux)
+//     nox run tests/mapping_test.nox -- gamecontrollerdb.txt    (every line of it read too)
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+pads := import("../platform/pads.nox");
+mapping := import("../platform/mapping.nox");
+
+static failed: usize = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+LINES := "# a comment, and a blank line\n\n030000006d0400001dc2000014400000,Logitech F310,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,\r\n03000000790000000600000000000000,G-Shark GS-GP702,a:b2,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,leftshoulder:b4,leftstick:b10,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,righttrigger:b7,rightx:a2,righty:a4,start:b9,x:b3,y:b0,platform:Windows,\n03000000790000000600000010010000,DragonRise pad,a:b2,b:b1,x:b3,y:b0,-leftx:h0.8,+leftx:h0.2,-lefty:h0.1,+lefty:h0.4,lefttrigger:-a2,righttrigger:+a2,rightx:a3~,platform:Linux,\n03000000790000000600000010010000,DragonRise pad (one name),a:b0,crc:1234,platform:Linux,\nnot a mapping\n"&;
+
+test_guids := proc() {
+    // SDL's own: SDL_crc16 of "Logitech F310" and its GUID text
+    g := mapping.make_guid(3, 0x046d, 0xc21d, 0x4014, "Logitech F310"&, 0, 0);
+    j := types.Joystick{ .id = 1, .guid = g };
+    text: [32]u8 = undefined;
+    check(j&.guid_text(text mut&)[0..4].eq("0300"&) and j&.guid_text(text mut&)[8..].eq("6d0400001dc2000014400000"&), "GUID words"&);
+    check(mapping.crc16(0, "123456789"&) == 0xbb3d, "CRC-16/ARC"&);
+    // no vendor: the name in its place
+    n := mapping.make_guid(0, 0, 0, 0, "Pad"&, 0, 0);
+    check(n[4] == 'P' and n[6] == 'd' and n[7] == 0, "named GUID"&);
+    p := mapping.parse_guid("030000006d0400001dc2000014400000"&)? orelse n;
+    check(p[4] == 0x6d and p[5] == 0x04 and p[8] == 0x1d and p[12] == 0x14, "parse bytes"&);
+    check(mapping.parse_guid("0300zz"&) == null and mapping.parse_guid("030000006d0400001dc200001440000g"&) == null, "not GUIDs"&);
+};
+
+test_store := proc() {
+    s := mapping.Store{ };
+    defer s mut&.drop();
+    check(s mut&.add(LINES, "Linux"&) == 3, "Linux's lines taken"&);
+    // the F310: an exact match, CRC left out
+    f310 := mapping.make_guid(3, 0x046d, 0xc21d, 0x4014, "Logitech Gamepad F310"&, 0, 0);
+    check(found_name(s&, f310).eq("Logitech F310"&), "exact"&);
+    // another version: the line still fits (versions ignored on the second try)
+    other := mapping.make_guid(3, 0x046d, 0xc21d, 0x0111, "Logitech Gamepad F310"&, 0, 0);
+    check(found_name(s&, other).eq("Logitech F310"&), "any version"&);
+    // a line with a crc field is only for that name
+    dragon := mapping.make_guid(3, 0x0079, 0x0006, 0x0110, "Generic USB Joystick"&, 0, 0);
+    check(found_name(s&, dragon).eq("DragonRise pad"&), "crc field elsewhere"&);
+    // Windows's line left out on Linux; on Windows it is the one
+    shark := mapping.make_guid(3, 0x0079, 0x0006, 0, "G-Shark"&, 0, 0);
+    check(found_name(s&, shark).eq("DragonRise pad"&), "Windows's line not on Linux"&);
+    w := mapping.Store{ };
+    defer w mut&.drop();
+    _ = w mut&.add(LINES, "Windows"&);
+    check(found_name(w&, shark).eq("G-Shark GS-GP702"&), "Windows's line on Windows"&);
+    // the same GUID again replaces it
+    check(s mut&.add("030000006d0400001dc2000014400000,F310 again,a:b1,platform:Linux"&, "Linux"&) == 1 and s&.count() == 3, "replaced"&);
+    check(found_name(s&, f310).eq("F310 again"&), "the new line"&);
+    check(found_name(s&, mapping.make_guid(5, 0x1234, 0x5678, 1, "x"&, 0, 0)).len == 0, "none"&);
+};
+
+found_name := proc(s: *mapping.Store, guid: [16]u8) -> *[]u8 {
+    line := s.find(guid)? orelse return ""&;
+    l := mapping.parse_line(line)? orelse return ""&;
+    return l.name;
+};
+
+// A joystick's changes through the DragonRise line: a hat as a stick,
+// a half axis per trigger, a turned axis.
+test_mapping := proc() {
+    l := mapping.parse_line("03000000790000000600000010010000,DragonRise pad,a:b2,b:b1,x:b3,y:b0,-leftx:h0.8,+leftx:h0.2,-lefty:h0.1,+lefty:h0.4,lefttrigger:-a2,righttrigger:+a2,rightx:a3~,platform:Linux,"&)? orelse return;
+    m := mapping.Mapping.parse(l.fields);
+    check(m.count == 11, "bindings"&);
+    out: [4]mapping.Output = undefined;
+    n := m mut&.hat(0, types.HAT_LEFT | types.HAT_UP, out mut&);
+    check(n == 2 and !out[0].button and out[0].index == 0 and out[0].value == -1.0 and out[1].index == 1 and out[1].value == -1.0, "hat to stick"&);
+    n = m mut&.hat(0, types.HAT_UP, out mut&);
+    check(n == 1 and out[0].index == 0 and out[0].value == 0.0, "hat let go: centred"&);
+    n = m mut&.axis(2, -1.0, out mut&);
+    check(n == 1 and out[0].index == 4 and out[0].value == 1.0, "left trigger: the axis's negative half"&);
+    n = m mut&.axis(2, 0.5, out mut&);
+    check(n == 2 and out[0].index == 4 and out[0].value == 0.0 and out[1].index == 5 and out[1].value == 0.5, "to the other half: one let go, the other pulled"&);
+    n = m mut&.axis(3, 0.25, out mut&);
+    check(n == 1 and out[0].index == 2 and out[0].value == -0.25, "turned around"&);
+    n = m mut&.button(2, true, out mut&);
+    check(n == 1 and out[0].button and out[0].index == 0 and out[0].down, "b2 is A"&);
+    check(m mut&.button(9, true, out mut&) == 0, "unmapped button"&);
+    // nonsense fields are left out
+    bad := mapping.Mapping.parse("a:q1,foo:b2,b:,leftx:a99,dpup:h9.1,x:b3"&);
+    check(bad.count == 1, "only x:b3"&);
+};
+
+// A pad first seen as a joystick, then named by a line: a gamepad then.
+test_late := proc() {
+    p := pads.Pads{ .platform = "Linux"& };
+    defer p.mappings mut&.drop();
+    g := mapping.make_guid(3, 0x046d, 0xc21d, 0x4014, "Logitech Gamepad F310"&, 0, 0);
+    id := p mut&.add_joystick(.{ .name = "Logitech Gamepad F310"&, .guid = g, .buttons = 11, .axes = 6, .hats = 1 })? orelse 0;
+    p mut&.joy_button(id, 1, true);
+    check(p&.gamepads().len == 0 and p&.joysticks()[0]*.pad == 0, "no line yet: a joystick"&);
+    _ = p mut&.add_mappings(LINES);
+    check(p&.gamepads().len == 1 and p&.joysticks()[0]*.pad == 1 and p&.joysticks()[0]*.kind == .gamepad, "a gamepad now"&);
+    check(p&.gamepads()[0].down(.east), "what it held, through the line"&);
+    p mut&.remove_joystick(id);
+    check(p&.gamepads().len == 0, "gone together"&);
+};
+
+// Every line of a mapping file read (`-- path`): each one parses, and
+// its bindings are all understood but for what media has no button for.
+test_file := proc() {
+    args := std.process.args();
+    if args.len < 2 { return }
+    a := std.heap.allocator;
+    if std.fs.read_file(std.Stream.blocking(), a, args[1]*).ok => bytes: {
+        defer a.free(bytes);
+        lines: usize = 0;
+        start: usize = 0;
+        for i: in 0..bytes.len {
+            if bytes[i]* != '\n' { continue }
+            line := bytes[start..i];
+            start = i + 1;
+            if line.len == 0 or line[0]* == '#' or line.starts_with("xinput,"&) { continue }     // (SDL's own word for XInput pads)
+            lines += 1;
+            if mapping.parse_line(line)? => l: {
+                m := mapping.Mapping.parse(l.fields);
+                if m.count == 0 { println(f"no bindings: {l.name#s}") }
+            } else {
+                println(f"not read: {line#s}");
+                failed += 1;
+            }
+        }
+        for platform: in ["Linux"&, "Windows"&, "Mac OS X"&] {
+            s := mapping.Store{ };
+            taken := s mut&.add(bytes, platform);
+            println(f"{platform#s}: {taken} lines");
+            s mut&.drop();
+        }
+        println(f"{lines} lines read");
+    } else {
+        check(false, "the file read"&);
+    }
+};
+
+main := proc() -> i32 {
+    test_guids();
+    test_store();
+    test_mapping();
+    test_late();
+    test_file();
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

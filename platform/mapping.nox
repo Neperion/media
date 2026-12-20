@@ -1,0 +1,506 @@
+// Gamepad mappings as SDL writes them (SDL_GameControllerDB's lines):
+//
+//     030000006d0400001dc2000014400000,Logitech F310,a:b0,b:b1,...,leftx:a0,dpup:h0.1,platform:Linux,
+//
+// which joystick button, axis or hat each gamepad button and axis is.
+// `Store` keeps the lines for the platform and finds one by GUID as SDL
+// does; `Mapping` is one line read, turning a joystick's changes into
+// the gamepad's.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Mapping,
+    Output,
+    Store,
+    Line,
+    parse_line,
+    parse_guid,
+    make_guid,
+    crc16,
+    MAX_BINDINGS,
+}
+
+JOY_AXES := types.JOY_AXES;
+JOY_HATS := types.JOY_HATS;
+
+MAX_BINDINGS := 40;
+
+// What a binding reads and writes.
+FROM_BUTTON: u8 = 1;
+FROM_AXIS: u8 = 2;
+FROM_HAT: u8 = 3;
+TO_BUTTON: u8 = 1;
+TO_AXIS: u8 = 2;
+
+// One `name:source` of a mapping: from a joystick's button, axis (or half
+// of one, maybe turned around) or hat direction, to a gamepad's button or
+// axis (or half of one).
+Binding := struct {
+    from: u8 = 0,
+    index: u8 = 0,          // the joystick's button, axis or hat
+    mask: u8 = 0,           // a hat's direction
+    lo: f32 = -1.0,         // the axis values read (lo above hi: turned around)
+    hi: f32 = 1.0,
+    to: u8 = 0,
+    out: u8 = 0,            // PadButton's or PadAxis's number
+    out_lo: f32 = -1.0,     // the values written (an axis)
+    out_hi: f32 = 1.0,
+};
+
+// What a change does to the gamepad: a button pressed or let go, an axis
+// moved.
+Output := struct {
+    button: bool = true,
+    index: u8 = 0,
+    down: bool = false,
+    value: f32 = 0.0,
+};
+
+Mapping := struct {
+    list: [MAX_BINDINGS]Binding = [Binding{ }].repeat(MAX_BINDINGS),
+    count: usize = 0,
+    last_axis: [JOY_AXES]u8 = [0].repeat(JOY_AXES),     // the binding an axis is in (+1), 0: none
+    last_hat: [JOY_HATS]u8 = [0].repeat(JOY_HATS),      // the directions held last
+};
+
+// A mapping from its fields ("a:b0,b:b1,leftx:a0,..."); fields it doesn't
+// know (platform, crc, hint, misc2...) are left out.
+Mapping.parse := proc(fields: *[]u8) -> Self {
+    m := Self{ };
+    start: usize = 0;
+    for i: in 0..fields.len + 1 {
+        if i < fields.len and fields[i]* != ',' { continue }
+        field := fields[start..i];
+        start = i + 1;
+        colon := field.index_of_scalar(':')? orelse continue;
+        _ = m mut&.add(field[0..colon], field[colon + 1..]);
+    }
+    return m;
+};
+
+// Adds `target:source`; false when either isn't understood.
+Mapping.add := proc(this: *mut Self, target: *[]u8, source: *[]u8) -> bool {
+    if this*.count == MAX_BINDINGS or target.len == 0 or source.len < 2 { return false }
+    b := Binding{ };
+    // the target: a half axis ("+leftx"), an axis or a button
+    name := target;
+    half_out: u8 = 0;
+    if name[0]* == '+' or name[0]* == '-' {
+        half_out = name[0]*;
+        name = name[1..];
+    }
+    if axis_named(name)? => axis: {
+        b.to = TO_AXIS;
+        b.out = axis;
+        if axis >= 4 {
+            b.out_lo = 0.0;                         // a trigger: 0 to 1
+            b.out_hi = 1.0;
+        } else if half_out == '+' {
+            b.out_lo = 0.0;
+            b.out_hi = 1.0;
+        } else if half_out == '-' {
+            b.out_lo = 0.0;
+            b.out_hi = -1.0;
+        }
+    } else if button_named(name)? => button: {
+        b.to = TO_BUTTON;
+        b.out = button;
+    } else {
+        return false;
+    }
+    // the source: "b3", "a2", "+a2", "-a2", "a2~", "h0.4"
+    s := source;
+    half_in: u8 = 0;
+    if s[0]* == '+' or s[0]* == '-' {
+        half_in = s[0]*;
+        s = s[1..];
+    }
+    turned := false;
+    if s.len > 0 and s[s.len - 1]* == '~' {
+        turned = true;
+        s = s[0..s.len - 1];
+    }
+    if s.len < 2 { return false }
+    kind := s[0]*;
+    if kind == 'h' {
+        dot := s.index_of_scalar('.')? orelse return false;
+        hat := number(s[1..dot])? orelse return false;
+        mask := number(s[dot + 1..])? orelse return false;
+        if hat >= JOY_HATS or mask == 0 or mask > 15 { return false }
+        b.from = FROM_HAT;
+        b.index = u8.truncate(hat);
+        b.mask = u8.truncate(mask);
+    } else if kind == 'b' or kind == 'a' {
+        n := number(s[1..])? orelse return false;
+        if n > 255 { return false }
+        b.index = u8.truncate(n);
+        if kind == 'b' {
+            b.from = FROM_BUTTON;
+        } else {
+            if n >= JOY_AXES { return false }
+            b.from = FROM_AXIS;
+            if half_in == '+' {
+                b.lo = 0.0;
+                b.hi = 1.0;
+            } else if half_in == '-' {
+                b.lo = 0.0;
+                b.hi = -1.0;
+            }
+            if turned {
+                t := b.lo;
+                b.lo = b.hi;
+                b.hi = t;
+            }
+        }
+    } else {
+        return false;
+    }
+    // the same binding twice (a mapping naming a button two ways): once
+    for o: in this*.list&[0..this*.count] {
+        if o*.from == b.from and o*.index == b.index and o*.mask == b.mask and o*.to == b.to and o*.out == b.out and o*.lo == b.lo and o*.hi == b.hi {
+            return true;
+        }
+    }
+    this*.list[this*.count] = b;
+    this*.count += 1;
+    return true;
+};
+
+// A joystick's axis moved to `value` (-1 to 1): what the gamepad gets,
+// into `out`; returns how many.
+Mapping.axis := proc(this: *mut Self, axis: usize, value: f32, out: *mut [4]Output) -> usize {
+    if axis >= JOY_AXES { return 0 }
+    n: usize = 0;
+    found: usize = 0;                               // the binding (+1)
+    for b: in this*.list&[0..this*.count], i: in 0.. {
+        if b*.from != FROM_AXIS or usize.from(b*.index) != axis { continue }
+        low := std.math.min(b*.lo, b*.hi);
+        high := std.math.max(b*.lo, b*.hi);
+        if value >= low and value <= high {
+            found = i + 1;
+            break;
+        }
+    }
+    last := usize.from(this*.last_axis[axis]);
+    if last != 0 and (found == 0 or !same_output(this*.list&[last - 1], this*.list&[found - 1])) {
+        out[n]* = rest_of(this*.list&[last - 1]);   // what it held before: let go
+        n += 1;
+    }
+    if found != 0 {
+        b := this*.list&[found - 1];
+        if b*.to == TO_AXIS {
+            v := value;
+            if b*.lo != b*.out_lo or b*.hi != b*.out_hi {
+                t := (value - b*.lo) / (b*.hi - b*.lo);
+                v = b*.out_lo + t * (b*.out_hi - b*.out_lo);
+            }
+            out[n]* = .{ .button = false, .index = b*.out, .value = v };
+        } else {
+            middle := b*.lo + (b*.hi - b*.lo) / 2.0;
+            down := value <= middle if b*.hi < b*.lo else value >= middle;
+            out[n]* = .{ .button = true, .index = b*.out, .down = down };
+        }
+        n += 1;
+    }
+    this*.last_axis[axis] = u8.truncate(found);
+    return n;
+};
+
+// A joystick's button: what the gamepad gets (one change, or none).
+Mapping.button := proc(this: *mut Self, button: usize, down: bool, out: *mut [4]Output) -> usize {
+    for b: in this*.list&[0..this*.count] {
+        if b*.from != FROM_BUTTON or usize.from(b*.index) != button { continue }
+        if b*.to == TO_AXIS {
+            out[0]* = .{ .button = false, .index = b*.out, .value = b*.out_hi if down else b*.out_lo };
+        } else {
+            out[0]* = .{ .button = true, .index = b*.out, .down = down };
+        }
+        return 1;
+    }
+    return 0;
+};
+
+// A joystick's hat: what the gamepad gets (each direction that changed).
+Mapping.hat := proc(this: *mut Self, hat: usize, value: u8, out: *mut [4]Output) -> usize {
+    if hat >= JOY_HATS { return 0 }
+    changed := this*.last_hat[hat] ^ value;
+    this*.last_hat[hat] = value;
+    n: usize = 0;
+    for b: in this*.list&[0..this*.count] {
+        if n == 4 { break }
+        if b*.from != FROM_HAT or usize.from(b*.index) != hat or changed & b*.mask == 0 { continue }
+        down := value & b*.mask != 0;
+        if b*.to == TO_AXIS {
+            out[n]* = .{ .button = false, .index = b*.out, .value = b*.out_hi if down else b*.out_lo };
+        } else {
+            out[n]* = .{ .button = true, .index = b*.out, .down = down };
+        }
+        n += 1;
+    }
+    return n;
+};
+
+same_output := proc(a: *Binding, b: *Binding) -> bool {
+    if a*.to != b*.to or a*.out != b*.out { return false }
+    if a*.to == TO_BUTTON { return true }
+    // halves of one axis are different outputs (+leftx and -leftx)
+    return a*.out_lo == b*.out_lo and a*.out_hi == b*.out_hi;
+};
+
+// What a binding's output is at rest.
+rest_of := proc(b: *Binding) -> Output {
+    if b*.to == TO_AXIS {
+        return .{ .button = false, .index = b*.out, .value = b*.out_lo if b*.out_lo == 0.0 or b*.out_hi == 0.0 else 0.0 };
+    }
+    return .{ .button = true, .index = b*.out, .down = false };
+};
+
+// A decimal number, null when it isn't one.
+number := proc(s: *[]u8) -> ?usize {
+    if s.len == 0 or s.len > 4 { return null }
+    n: usize = 0;
+    for c: in s {
+        if c* < '0' or c* > '9' { return null }
+        n = n * 10 + usize.from(c* - '0');
+    }
+    return n;
+};
+
+axis_named := proc(name: *[]u8) -> ?u8 {
+    names := ["leftx"&, "lefty"&, "rightx"&, "righty"&, "lefttrigger"&, "righttrigger"&];
+    for n: in names&, i: in 0.. {
+        if name.eq(n*) { return u8.truncate(i) }
+    }
+    return null;
+};
+
+// SDL's button names, as PadButton's numbers.
+button_named := proc(name: *[]u8) -> ?u8 {
+    names := [
+        "a"&, "b"&, "x"&, "y"&, "back"&, "guide"&, "start"&, "leftstick"&, "rightstick"&,
+        "leftshoulder"&, "rightshoulder"&, "dpup"&, "dpdown"&, "dpleft"&, "dpright"&,
+        "misc1"&, "touchpad"&, "paddle2"&, "paddle1"&, "paddle4"&, "paddle3"&,
+    ];
+    for n: in names&, i: in 0.. {
+        if name.eq(n*) { return u8.truncate(i) }
+    }
+    return null;
+};
+
+// ---- GUIDs
+
+// SDL's CRC-16 (the ARC one) of a name, part of a GUID.
+crc16 := proc(crc: u16, bytes: *[]u8) -> u16 {
+    c := crc;
+    for b: in bytes {
+        c ^= u16.from(b*);
+        for _ in 0..8 {
+            c = (c >> 1) ^ 0xa001 if c & 1 != 0 else c >> 1;
+        }
+    }
+    return c;
+};
+
+// The GUID SDL gives a joystick: its bus, the CRC of its name, its USB
+// numbers and version (little-endian 16-bit words); without a vendor,
+// the name itself.
+make_guid := proc(bus: u16, vendor: u16, product: u16, version: u16, name: *[]u8, signature: u8, data: u8) -> [16]u8 {
+    g: [16]u8 = [0].repeat(16);
+    crc := crc16(0, name);
+    put(g mut&, 0, bus);
+    put(g mut&, 2, crc);
+    if vendor != 0 {
+        put(g mut&, 4, vendor);
+        put(g mut&, 8, product);
+        put(g mut&, 12, version);
+        g[14] = signature;
+        g[15] = data;
+    } else {
+        room: usize = 12;
+        if signature != 0 {
+            room = 10;
+            g[14] = signature;
+            g[15] = data;
+        }
+        n := std.math.min(name.len, room - 1);      // (strlcpy: room for its 0)
+        for i: in 0..n { g[4 + i] = name[i]* }
+    }
+    return g;
+};
+
+put := proc(g: *mut [16]u8, at: usize, v: u16) {
+    g[at]* = u8.truncate(v);
+    g[at + 1]* = u8.truncate(v >> 8);
+};
+
+word := proc(g: *[16]u8, at: usize) -> u16 {
+    return u16.from(g[at]*) | (u16.from(g[at + 1]*) << 8);
+};
+
+// 32 hex digits, null when it isn't that.
+parse_guid := proc(text: *[]u8) -> ?[16]u8 {
+    if text.len != 32 { return null }
+    g: [16]u8 = [0].repeat(16);
+    for i: in 0..16 {
+        hi := hex(text[i * 2]*)? orelse return null;
+        lo := hex(text[i * 2 + 1]*)? orelse return null;
+        g[i] = (hi << 4) | lo;
+    }
+    return g;
+};
+
+hex := proc(c: u8) -> ?u8 {
+    if c >= '0' and c <= '9' { return c - '0' }
+    if c >= 'a' and c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' and c <= 'F' { return c - 'A' + 10 }
+    return null;
+};
+
+// One line of a mapping file, in pieces.
+Line := struct {
+    guid: [16]u8,
+    name: *[]u8,
+    fields: *[]u8,          // after the name
+    platform: *[]u8,        // "Linux", "Windows"... (empty: every one)
+    crc: ?u16,              // a "crc:" field: only that name's
+};
+
+parse_line := proc(line: *[]u8) -> ?Line {
+    comma := line.index_of_scalar(',')? orelse return null;
+    guid := parse_guid(line[0..comma])? orelse return null;
+    rest := line[comma + 1..];
+    comma2 := rest.index_of_scalar(',')? orelse return null;
+    l := Line{ .guid = guid, .name = rest[0..comma2], .fields = rest[comma2 + 1..], .platform = ""&, .crc = null };
+    if field(l.fields, "platform"&)? => p: { l.platform = p }
+    if field(l.fields, "crc"&)? => c: {
+        v: u16 = 0;
+        good := c.len > 0 and c.len <= 4;
+        for d: in c {
+            if hex(d*)? => h: { v = (v << 4) | u16.from(h) } else { good = false }
+        }
+        if good { l.crc = v }
+    }
+    return l;
+};
+
+// The value of `name:` among the fields.
+field := proc(fields: *[]u8, name: *[]u8) -> ?*[]u8 {
+    start: usize = 0;
+    for i: in 0..fields.len + 1 {
+        if i < fields.len and fields[i]* != ',' { continue }
+        f := fields[start..i];
+        start = i + 1;
+        if f.len > name.len and f[name.len]* == ':' and f.starts_with(name) {
+            return f[name.len + 1..];
+        }
+    }
+    return null;
+};
+
+// ---- the mappings a program has
+
+Entry := struct {
+    guid: [16]u8,
+    line: *mut []u8,        // owned (std.heap.allocator)
+};
+
+Store := struct {
+    entries: std.List(Entry) = .{ },
+};
+
+// Adds the lines of `text` for `platform` (others are left out, and lines
+// that name no platform are taken); a line for a GUID already there
+// replaces it. Returns how many were taken.
+Store.add := proc(this: *mut Self, text: *[]u8, platform: *[]u8) -> usize {
+    a := std.heap.allocator;
+    taken: usize = 0;
+    start: usize = 0;
+    for i: in 0..text.len + 1 {
+        if i < text.len and text[i]* != '\n' { continue }
+        line := text[start..i];
+        start = i + 1;
+        while line.len > 0 and (line[line.len - 1]* == '\r' or line[line.len - 1]* == ' ') {
+            line = line[0..line.len - 1];
+        }
+        if line.len == 0 or line[0]* == '#' { continue }
+        l := parse_line(line)? orelse continue;
+        if l.platform.len > 0 and !l.platform.eq(platform) { continue }
+        copy := a.alloc(u8, line.len).ok orelse break;
+        std.mem.copy(copy, line);
+        replaced := false;
+        for e: in this*.entries.elems {
+            same := e*.guid&[..].eq(l.guid&[..]);
+            if same {
+                // the same GUID and the same crc field (or none)
+                if parse_line(e*.line)? => old: { same = crc_same(old.crc, l.crc) }
+            }
+            if same {
+                a.free(e*.line);
+                e*.line = copy;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            if !this*.entries mut&.append(a, .{ .guid = l.guid, .line = copy }).ok {
+                a.free(copy);
+                break;
+            }
+        }
+        taken += 1;
+    }
+    return taken;
+};
+
+crc_same := proc(a: ?u16, b: ?u16) -> bool {
+    if a? => x: {
+        if b? => y: { return x == y }
+        return false;
+    }
+    return b == null;
+};
+
+// The line for a joystick's GUID, as SDL picks it: the version must match,
+// then not; a line with a crc field only for that name; and a line with
+// one before a line without.
+Store.find := proc(this: *Self, guid: [16]u8) -> ?*[]u8 {
+    crc := word(guid&, 2);
+    key := guid;
+    put(key mut&, 2, 0);
+    uses_version := word(guid&, 4) != 0 and word(guid&, 8) != 0;
+    for pass: in 0..2 {
+        if pass == 1 {
+            if !uses_version { break }
+            put(key mut&, 12, 0);
+        }
+        best: ?*[]u8 = null;
+        for e: in this*.entries.elems {
+            g := e*.guid;
+            if pass == 1 { put(g mut&, 12, 0) }
+            if !g&[..].eq(key&[..]) { continue }
+            l := parse_line(e*.line)? orelse continue;
+            if l.crc? => c: {
+                if c == crc { return e*.line }
+                continue;
+            }
+            if best == null { best = e*.line }
+        }
+        if best? => b: { return b }
+    }
+    return null;
+};
+
+Store.count := proc(this: *Self) -> usize {
+    return this*.entries.elems.len;
+};
+
+Store.drop := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    for e: in this*.entries.elems {
+        a.free(e*.line);
+    }
+    this*.entries mut&.drop(a);
+    this* = .{ };
+};

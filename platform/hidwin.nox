@@ -16,6 +16,10 @@ export {
     write_report,
     get_feature,
     close_handle,
+    describe,
+    names,
+    Info,
+    Ptr,
     NO_HANDLE,
 }
 
@@ -41,6 +45,8 @@ extern "hid" HidD_GetAttributes: proc.callconv(.winapi)(file: Ptr, attributes: *
 extern "hid" HidD_GetPreparsedData: proc.callconv(.winapi)(file: Ptr, data: *mut ?Ptr) -> u8;
 extern "hid" HidD_FreePreparsedData: proc.callconv(.winapi)(data: Ptr) -> u8;
 extern "hid" HidP_GetCaps: proc.callconv(.winapi)(data: Ptr, caps: *mut Caps) -> i32;
+extern "hid" HidD_GetProductString: proc.callconv(.winapi)(file: Ptr, buffer: [*mut]u8, length: u32) -> u8;
+extern "hid" HidD_GetManufacturerString: proc.callconv(.winapi)(file: Ptr, buffer: [*mut]u8, length: u32) -> u8;
 extern "hid" HidD_GetFeature: proc.callconv(.winapi)(file: Ptr, buffer: [*mut]u8, length: u32) -> u8;
 extern "setupapi" SetupDiGetClassDevsW: proc.callconv(.winapi)(guid: *Guid, enumerator: ?[*]u16, parent: ?Ptr, flags: u32) -> ?Ptr;
 extern "setupapi" SetupDiEnumDeviceInterfaces: proc.callconv(.winapi)(set: Ptr, info: ?Ptr, guid: *Guid, index: u32, data: *mut InterfaceData) -> i32;
@@ -80,6 +86,18 @@ Open := struct {
     input_length: u32 = 64,
     output_length: u32 = 64,
     feature_length: u32 = 64,
+    parsed: ?Ptr = null,            // hid.dll's report parser for it
+    usage_page: u16 = 0,
+    usage: u16 = 0,
+};
+
+// What a device is (its top-level usage), and hid.dll's parser for its
+// reports (kept while it is open).
+Info := struct {
+    usage_page: u16,
+    usage: u16,
+    parsed: Ptr,
+    input_length: u32,
 };
 
 static opened: [8]Open = [Open{ }].repeat(8);
@@ -92,6 +110,7 @@ Found := struct {
     key: u64 = 0,
     vendor: u16 = 0,
     product: u16 = 0,
+    version: u16 = 0,
     bluetooth: bool = false,
     path: [PATH]u16 = [0].repeat(PATH),
 };
@@ -164,7 +183,7 @@ list := proc(held: *[]u64, wanted: proc(u16, u16) -> bool, out: *mut []Found) ->
         _ = CloseHandle(file);
         if !ok or !wanted(attributes.vendor, attributes.product) { continue }
         f := out[count];
-        f* = .{ .key = key, .vendor = attributes.vendor, .product = attributes.product };
+        f* = .{ .key = key, .vendor = attributes.vendor, .product = attributes.product, .version = attributes.version };
         for i: in 0..length { f*.path[i] = path[i]* }
         f*.path[length] = 0;
         // the Bluetooth HID service's id in the path, or a Bluetooth LE device
@@ -193,8 +212,10 @@ open_found := proc(f: *Found) -> ?Handle {
                 o*.input_length = std.math.min(u32.from(caps.input_length), 1024);
                 o*.output_length = u32.from(caps.output_length);
                 o*.feature_length = u32.from(caps.feature_length);
+                o*.usage_page = caps.usage_page;
+                o*.usage = caps.usage;
             }
-            _ = HidD_FreePreparsedData(d);
+            o*.parsed = d;
         }
     }
     return slot;
@@ -271,5 +292,63 @@ close_handle := proc(h: Handle) {
     }
     if o*.read.event? => e: { _ = CloseHandle(e) }
     if o*.write.event? => e: { _ = CloseHandle(e) }
+    if o*.parsed? => d: { _ = HidD_FreePreparsedData(d) }
     o* = Open{ };
+};
+
+describe := proc(h: Handle) -> ?Info {
+    if h >= opened.len or !opened[h].used { return null }
+    o := opened&[h];
+    parsed := o*.parsed? orelse return null;
+    return Info{ .usage_page = o*.usage_page, .usage = o*.usage, .parsed = parsed, .input_length = o*.input_length };
+};
+
+// The device's maker and product names (UTF-8), into `out`: "maker
+// product", or the product's alone, or nothing.
+names := proc(h: Handle, maker: *mut [128]u8, product: *mut [128]u8) -> [2]usize {
+    lengths: [2]usize = [0, 0];
+    if h >= opened.len or !opened[h].used { return lengths }
+    file := opened[h].file? orelse return lengths;
+    wide: [128]u16 = [0].repeat(128);
+    if HidD_GetManufacturerString(file, ([*mut]u8).from(wide mut&[0..].ptr), 254) != 0 {
+        lengths[0] = utf8(wide&[..], maker);
+    }
+    wide = [0].repeat(128);
+    if HidD_GetProductString(file, ([*mut]u8).from(wide mut&[0..].ptr), 254) != 0 {
+        lengths[1] = utf8(wide&[..], product);
+    }
+    return lengths;
+};
+
+// UTF-16 (to its 0) as UTF-8; returns the length.
+utf8 := proc(wide: *[]u16, out: *mut [128]u8) -> usize {
+    at: usize = 0;
+    i: usize = 0;
+    while i < wide.len and wide[i]* != 0 {
+        c := u32.from(wide[i]*);
+        i += 1;
+        if c >= 0xd800 and c < 0xdc00 and i < wide.len and wide[i]* >= 0xdc00 and wide[i]* < 0xe000 {
+            c = 0x10000 + ((c - 0xd800) << 10) + (u32.from(wide[i]*) - 0xdc00);
+            i += 1;
+        }
+        need: usize = 1 if c < 0x80 else 2 if c < 0x800 else 3 if c < 0x10000 else 4;
+        if at + need > out*.len { break }
+        if need == 1 {
+            out[at]* = u8.truncate(c);
+        } else if need == 2 {
+            out[at]* = 0xc0 | u8.truncate(c >> 6);
+            out[at + 1]* = 0x80 | u8.truncate(c & 0x3f);
+        } else if need == 3 {
+            out[at]* = 0xe0 | u8.truncate(c >> 12);
+            out[at + 1]* = 0x80 | u8.truncate((c >> 6) & 0x3f);
+            out[at + 2]* = 0x80 | u8.truncate(c & 0x3f);
+        } else {
+            out[at]* = 0xf0 | u8.truncate(c >> 18);
+            out[at + 1]* = 0x80 | u8.truncate((c >> 12) & 0x3f);
+            out[at + 2]* = 0x80 | u8.truncate((c >> 6) & 0x3f);
+            out[at + 3]* = 0x80 | u8.truncate(c & 0x3f);
+        }
+        at += need;
+    }
+    return at;
 };
