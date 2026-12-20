@@ -2,7 +2,8 @@
 // glyph, measure it and draw it: head, hhea, maxp, hmtx, cmap (formats 4
 // and 12), loca and glyf (simple and composite glyphs) or CFF (cff.nox),
 // kerning from kern (format 0) or GPOS (pair adjustments), OS/2's line
-// spacing.
+// spacing. A collection (.ttc) holds several fonts sharing tables: each is
+// read by its number. Colour glyphs (emoji) are in color.nox.
 //
 // Nothing is copied: a Font points into the file's bytes, which must live
 // as long as it. Only `outline` allocates.
@@ -18,10 +19,16 @@ Builder := types.Builder;
 export {
     Font,
     is_font,
+    font_count,
+    find_table,
+    u16_at,
+    i16_at,
+    u32_at,
 }
 
 Font := struct {
     data: *[]u8,
+    dir: usize = 0,         // where its table directory starts (a collection's fonts: further in)
     units_per_em: f32,
     ascent: f32,            // above the baseline, font units
     descent: f32,           // below it, positive
@@ -42,11 +49,26 @@ Font := struct {
     gpos_lookups: usize = 0,    // GPOS's lookup list
 };
 
-// Whether the bytes start like a TrueType or OpenType font.
+// Whether the bytes start like a TrueType or OpenType font, or a collection of them.
 is_font := proc(bytes: *[]u8) -> bool {
     if bytes.len < 4 { return false }
     tag := u32_at(bytes, 0);
+    return is_single(tag) or tag == TTCF;
+};
+
+TTCF: u32 = 0x74746366;     // 'ttcf'
+
+is_single := proc(tag: u32) -> bool {
     return tag == 0x00010000 or tag == 0x74727565 or tag == 0x4f54544f;  // 1.0, 'true', 'OTTO'
+};
+
+// How many fonts the bytes hold: a collection's count, 1 for a font, 0 for
+// anything else.
+font_count := proc(bytes: *[]u8) -> u32 {
+    if bytes.len < 12 { return 0 }
+    tag := u32_at(bytes, 0);
+    if tag == TTCF { return u32_at(bytes, 8) }
+    return 1 if is_single(tag) else 0;
 };
 
 // Reads past the end give 0: a damaged font draws wrong, never reads out of bounds.
@@ -64,13 +86,14 @@ u32_at := proc(b: *[]u8, at: usize) -> u32 {
     return u16_at(b, at) << 16 | u16_at(b, at + 2);
 };
 
-// The offset and length of a table, by its tag.
-find_table := proc(b: *[]u8, tag: *str) -> ?(usize, usize) {
-    count := usize.from(u16_at(b, 4));
-    if b.len < 12 + count * 16 { return null }
+// The offset and length of a table, by its tag, in the font whose table
+// directory is at `dir`.
+find_table := proc(b: *[]u8, dir: usize, tag: *str) -> ?(usize, usize) {
+    count := usize.from(u16_at(b, dir + 4));
+    if b.len < dir + 12 + count * 16 { return null }
     want := u32_at(tag, 0);
     for i: in 0..count {
-        rec := 12 + i * 16;
+        rec := dir + 12 + i * 16;
         if u32_at(b, rec) == want {
             off := usize.from(u32_at(b, rec + 8));
             len := usize.from(u32_at(b, rec + 12));
@@ -81,39 +104,56 @@ find_table := proc(b: *[]u8, tag: *str) -> ?(usize, usize) {
     return null;
 };
 
-need := proc(b: *[]u8, tag: *str) -> Result(TextError, (usize, usize)) {
-    if find_table(b, tag)? => t: { return t }
+need := proc(b: *[]u8, dir: usize, tag: *str) -> Result(TextError, (usize, usize)) {
+    if find_table(b, dir, tag)? => t: { return t }
     return .{ .corrupt = "a table the font needs is missing (head, hhea, maxp, hmtx or cmap)"& };
 };
 
+// The font in `bytes` (a collection's first).
 Font.parse := proc(bytes: *[]u8) -> Result(TextError, Self) {
+    return Self.parse_index(bytes, 0);
+};
+
+// Font `index` of a collection (.ttc; 0 for a single font).
+Font.parse_index := proc(bytes: *[]u8, index: u32) -> Result(TextError, Self) {
     if !is_font(bytes) { return .unknown_format }
     if bytes.len < 12 { return .truncated }
     b := bytes;
-    (head:, head_len:) = try need(b, "head"&);
-    (hhea:, hhea_len:) = try need(b, "hhea"&);
-    (maxp:, _) = try need(b, "maxp"&);
-    (hmtx:, _) = try need(b, "hmtx"&);
-    (cmap:, cmap_len:) = try need(b, "cmap"&);
+    dir: usize = 0;
+    if u32_at(b, 0) == TTCF {
+        if index >= u32_at(b, 8) { return .{ .corrupt = "no font of that number in the collection"& } }
+        dir = usize.from(u32_at(b, 12 + usize.from(index) * 4));
+        if dir + 12 > b.len or !is_single(u32_at(b, dir)) { return .{ .corrupt = "a collection's font is not where it says"& } }
+    } else if index != 0 {
+        return .{ .corrupt = "no font of that number in the collection"& };
+    }
+    (head:, head_len:) = try need(b, dir, "head"&);
+    (hhea:, hhea_len:) = try need(b, dir, "hhea"&);
+    (maxp:, _) = try need(b, dir, "maxp"&);
+    (hmtx:, _) = try need(b, dir, "hmtx"&);
+    (cmap:, cmap_len:) = try need(b, dir, "cmap"&);
     loca: usize = 0;
     glyf: usize = 0;
     glyf_len: usize = 0;
     outlines: ?cff_mod.Cff = null;
-    if find_table(b, "CFF "&)? => t: {
+    if find_table(b, dir, "CFF "&)? => t: {
         (at:, len:) = t;
         outlines = try cff_mod.Cff.parse(b, at, len);
-    } else if find_table(b, "CFF2"&) != null {
+    } else if find_table(b, dir, "CFF2"&) != null {
         return .{ .unsupported = "fonts with CFF2 outlines (variable OpenType fonts) are not read"& };
-    } else {
-        (l:, _) = try need(b, "loca"&);
-        (g:, g_len:) = try need(b, "glyf"&);
+    } else if find_table(b, dir, "glyf"&) != null {
+        (l:, _) = try need(b, dir, "loca"&);
+        (g:, g_len:) = try need(b, dir, "glyf"&);
         loca = l;
         glyf = g;
         glyf_len = g_len;
+    } else if find_table(b, dir, "CBDT"&) == null and find_table(b, dir, "sbix"&) == null {
+        return .{ .corrupt = "the font has no glyphs: no glyf, CFF, CBDT or sbix table"& };
     }
     if head_len < 54 or hhea_len < 36 { return .truncated }
     font := Self{
         .data = bytes,
+        .dir = dir,
         .units_per_em = f32.from(u16_at(b, head + 18)),
         .ascent = f32.from(i16_at(b, hhea + 4)),
         .descent = -f32.from(i16_at(b, hhea + 6)),
@@ -133,7 +173,7 @@ Font.parse := proc(bytes: *[]u8) -> Result(TextError, Self) {
     };
     if font.units_per_em == 0.0 or font.num_hmetrics == 0 { return .{ .corrupt = "the font's header is wrong"& } }
     // OS/2's typographic spacing, when the font asks for it (USE_TYPO_METRICS)
-    if find_table(b, "OS/2"&)? => os2: {
+    if find_table(b, dir, "OS/2"&)? => os2: {
         (at:, len:) = os2;
         if len >= 78 and u16_at(b, at + 62) & 0x80 != 0 {
             font.ascent = f32.from(i16_at(b, at + 68));
@@ -161,7 +201,7 @@ Font.parse := proc(bytes: *[]u8) -> Result(TextError, Self) {
     }
     if best == 0 { return .{ .unsupported = "the font has no Unicode character map of format 4 or 12"& } }
     // kerning pairs (the old kern table; GPOS isn't read yet)
-    if find_table(b, "kern"&)? => k: {
+    if find_table(b, dir, "kern"&)? => k: {
         (at:, len:) = k;
         if len >= 18 and u16_at(b, at) == 0 and u16_at(b, at + 2) >= 1 {
             sub := at + 4;
@@ -177,7 +217,7 @@ Font.parse := proc(bytes: *[]u8) -> Result(TextError, Self) {
     }
     // kerning pairs from GPOS: the lookups of its first 'kern' feature
     if font.kern_pairs == 0 {
-        if find_table(b, "GPOS"&)? => g: {
+        if find_table(b, dir, "GPOS"&)? => g: {
             (at:, len:) = g;
             if len >= 10 {
                 features := at + usize.from(u16_at(b, at + 6));
@@ -464,6 +504,8 @@ Font.outline := proc(this: *Self, a: Allocator, glyph: u32) -> Result(TextError,
     r: Result(TextError) = .ok;
     if this*.cff? => c: {
         r = c&.outline(this*.data, glyph, builder mut&);
+    } else if this*.glyf == 0 {
+        r = .ok;                    // (a font of colour bitmaps only: no outlines)
     } else {
         r = add_glyph(this, builder mut&, glyph, .{ }, 0);
     }
