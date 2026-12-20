@@ -680,6 +680,8 @@ Event := union {
     // (on the program's other windows too, which get the press as well),
     // or the program lost the keyboard: close it
     dismissed:,
+    woken:,                 // `Window.wake` was called (from any thread)
+    fd_ready: i32,          // a file `Window.watch_fd` watches can be read (Linux)
 };
 
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):
@@ -725,6 +727,17 @@ Appearance := struct {
     known: bool = false,            // the system said (false: it didn't, and `dark` is false)
     accent: ?u32 = null,            // the accent colour, 0xRRGGBB, where the system has one
     high_contrast: bool = false,
+    reduce_motion: bool = false,    // the user asked for less movement (animations, parallax...)
+    // the user's text size on top of the screen's scale (1: as the scale
+    // makes it; 1.5: half again as big), for programs that size text themselves
+    text_scale: f32 = 1.0,
+};
+
+// Whether two looks are the same in all they say.
+Appearance.same := proc(this: *Self, other: Self) -> bool {
+    o := other;
+    return this*.dark == o.dark and this*.known == o.known and this*.accent == o.accent and this*.high_contrast == o.high_contrast and
+        this*.reduce_motion == o.reduce_motion and this*.text_scale == o.text_scale;
 };
 
 // Where the computer's power comes from: `media.power()`.

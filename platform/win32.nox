@@ -114,6 +114,7 @@ extern "user32" GetClipboardFormatNameW: proc.callconv(.winapi)(format: u32, nam
 extern "user32" IsClipboardFormatAvailable: proc.callconv(.winapi)(format: u32) -> i32;
 extern "user32" AddClipboardFormatListener: proc.callconv(.winapi)(hwnd: Handle) -> i32;
 extern "user32" RemoveClipboardFormatListener: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "user32" PostMessageW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> i32;
 extern "user32" RegisterWindowMessageW: proc.callconv(.winapi)(name: [*]u16) -> u32;
 extern "kernel32" GlobalSize: proc.callconv(.winapi)(memory: Handle) -> usize;
 extern "kernel32" WideCharToMultiByte: proc.callconv(.winapi)(page: u32, flags: u32, wide: [*]u16, len: i32, out: ?[*mut]u8, room: i32, default: ?*u8, used: ?*mut i32) -> i32;
@@ -209,6 +210,7 @@ WM_SETCURSOR: u32 = 0x0020;
 WM_NCHITTEST: u32 = 0x0084;
 WM_DISPLAYCHANGE: u32 = 0x007e;
 WM_CLIPBOARDUPDATE: u32 = 0x031d;
+WM_WAKE: u32 = 0x8002;                  // WM_APP + 2 (wintray's WM_TRAY is + 1): `wake`
 WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
 WM_SIZING: u32 = 0x0214;
 WS_EX_LAYERED: isize = 0x00080000;
@@ -1209,6 +1211,19 @@ clip_and_center := proc(s: *mut State) {
     _ = SetCursorPos((screen.left + screen.right) / 2, (screen.top + screen.bottom) / 2);
 };
 
+// Makes a waiting `wait` return with `.woken`: from any thread (a
+// message posted to the window; a `poll` sees it too).
+Window.wake := proc(this: *Self) {
+    _ = PostMessageW(this*.state*.hwnd, WM_WAKE, 0, 0);
+};
+
+// The program's own files can't join a wait on Windows (wake from a
+// thread that waits on them instead): false.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    _ = this; _ = fd; _ = on;
+    return false;
+};
+
 Window.handle := proc(this: *Self) -> WindowHandle {
     return .{ .win32 = .{ .hinstance = this*.state*.instance, .hwnd = this*.state*.hwnd } };
 };
@@ -1492,6 +1507,10 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             if s*.tray mut&.message(wparam, lparam)? => e: { s.push(e) }
             return 0;
         }
+        WM_WAKE do {
+            s.push(.woken);
+            return 0;
+        }
         WM_CLIPBOARDUPDATE do {
             s.push(.clipboard_changed);
             return 0;
@@ -1533,7 +1552,7 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             was := s*.look;
             s*.look = look;
             if look.dark != was.dark { winsystem.dark_title_bar(hwnd, look.dark) }
-            if s*.watching_look and (look.dark != was.dark or look.known != was.known or look.accent != was.accent or look.high_contrast != was.high_contrast) {
+            if s*.watching_look and !was&.same(look) {
                 s.push(.{ .appearance = look });
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);

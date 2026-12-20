@@ -461,6 +461,26 @@ Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     return got;
 };
 
+// Makes a waiting `wait` return with `.woken`: from any thread (a
+// `poll` sees it too). Several wakes before the wait may be one event.
+Window.wake := proc(this: *Self) {
+    switch this*.b {
+        .x11 => w: do { w&.wake() }
+        .wayland => w: do { w&.wake() }
+    }
+};
+
+// Watches the program's own file `fd` (a socket, a pipe...) while
+// waiting, `on` (false: no more): a `.fd_ready` with it when it can be
+// read; read it before the next wait, or it says so again. At most 8
+// files; false when full.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    switch this*.b {
+        .x11 mut& => w: do { return w.watch_fd(fd, on) }
+        .wayland mut& => w: do { return w.watch_fd(fd, on) }
+    }
+};
+
 // Moves the pointer to `x`, `y` in the window, in pixels (a `.motion`
 // follows). False when it can't.
 Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {

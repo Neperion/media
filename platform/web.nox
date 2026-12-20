@@ -32,6 +32,7 @@ SoundOptions := types.SoundOptions;
 extern "media" media_window_open: proc(title: [*]u8, title_len: u32, width: u32, height: u32, resizable: bool, scaled: bool) -> u32;
 extern "media" media_window_close: proc(id: u32);
 extern "media" media_window_float: proc(id: u32, parent: u32, kind: u32, x: i32, y: i32, placed: bool, modal: bool);
+extern "media" media_window_wake: proc(id: u32);
 extern "media" media_window_title: proc(id: u32, title: [*]u8, title_len: u32);
 extern "media" media_window_size: proc(id: u32, out: [*mut]u32);
 extern "media" media_window_capture: proc(id: u32, on: bool);
@@ -698,8 +699,11 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
 
 // Opens `url` in a new tab (only soon after a click or a key: else the
 // browser blocks it, and this says so).
-look_of := proc(known: f64, dark: f64, accent: f64, contrast: f64) -> types.Appearance {
-    return .{ .known = known != 0.0, .dark = dark != 0.0, .accent = null if accent < 0.0 else u32.from(accent), .high_contrast = contrast != 0.0 };
+// (`flags`: 1 high contrast, 2 reduce motion)
+look_of := proc(known: f64, dark: f64, accent: f64, flags: f64, text_scale: f64) -> types.Appearance {
+    bits := u32.from(std.math.clamp(flags, 0.0, 3.0));
+    return .{ .known = known != 0.0, .dark = dark != 0.0, .accent = null if accent < 0.0 else u32.from(accent), .high_contrast = bits & 1 != 0,
+        .reduce_motion = bits & 2 != 0, .text_scale = f32.from(std.math.clamp(text_scale, 0.5, 4.0)) };
 };
 
 // How the page should look (CSS's prefers-color-scheme and
@@ -708,9 +712,9 @@ look_of := proc(known: f64, dark: f64, accent: f64, contrast: f64) -> types.Appe
 // changes.
 Window.appearance := proc(this: *mut Self) -> types.Appearance {
     _ = this;
-    r: [4]f64 = [0.0].repeat(4);
+    r: [5]f64 = [0.0].repeat(5);
     media_appearance(r mut&[0..].ptr);
-    return look_of(r[0], r[1], r[2], r[3]);
+    return look_of(r[0], r[1], r[2], r[3], r[4]);
 };
 
 // The battery, where the browser tells (Chrome and Edge).
@@ -749,6 +753,18 @@ Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
     return .ok;
 };
 
+// Gives the next `poll` a `.woken` (the page's waits are polls: it
+// only says that `wake` was called).
+Window.wake := proc(this: *Self) {
+    media_window_wake(this*.id);
+};
+
+// A page has no files to watch: false.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    _ = this; _ = fd; _ = on;
+    return false;
+};
+
 // A page can't wait: the same as `poll`.
 Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     return this.poll(events);
@@ -784,12 +800,13 @@ decode := proc(r: *[6]f64) -> ?Event {
         14 do { return .drag_left }
         15 do { return Event{ .drop = [f32.from(r*[1]), f32.from(r*[2])] } }
         16 do { return Event{ .chosen = r*[1] != 0.0 } }
-        17 do { return Event{ .appearance = look_of(r*[1], r*[2], r*[3], r*[4]) } }
+        17 do { return Event{ .appearance = look_of(r*[1], r*[2], r*[3], r*[4], r*[5]) } }
         18 do { return .screen_changed }
         19 do { return .screens_changed }
         20 do { return Event{ .occluded = r*[1] != 0.0 } }
         21 do { return .clipboard_changed }
         23 do { return .dismissed }
+        26 do { return .woken }
         22 do { return Event{ .notification = .{ .id = u32.from(r*[1]), .action = .clicked if r*[2] == 0.0 else .closed } } }
         else { return null }
     }

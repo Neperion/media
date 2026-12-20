@@ -57,6 +57,7 @@ jobs:
           nox run tests/system_test.nox
           nox run tests/shell_test.nox
           nox run tests/camera_test.nox
+          nox run tests/wake_test.nox
       - name: Cameras (a pretend /dev/video0)
         working-directory: media
         run: |

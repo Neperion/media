@@ -83,6 +83,14 @@ test_appearance := proc() {
     w mut&.text("color-scheme"&);
     w mut&.signature("s"&);
     w mut&.text("prefer-light"&);
+    w mut&.align(8);
+    w mut&.text("text-scaling-factor"&);
+    w mut&.signature("d"&);
+    w mut&.f64(1.25);
+    w mut&.align(8);
+    w mut&.text("enable-animations"&);
+    w mut&.signature("b"&);
+    w mut&.u32(0);
     end_array(w mut&, other);
     w mut&.align(8);
     w mut&.text("org.freedesktop.appearance"&);
@@ -107,6 +115,8 @@ test_appearance := proc() {
     check(look.known and look.dark, f"dark: known {look.known} dark {look.dark}");
     check(look.accent == 0xff8000, f"accent {look.accent}");
     check(look.high_contrast, "high contrast");
+    check(look.text_scale == 1.25, f"GNOME's text size: {look.text_scale}");
+    check(look.reduce_motion, "GNOME's animations off: less motion");
     // light, no accent
     v := dbus.Writer{ };
     defer v mut&.drop();
@@ -118,11 +128,17 @@ test_appearance := proc() {
     v mut&.text("color-scheme"&);
     v mut&.signature("u"&);
     v mut&.u32(2);                              // light
+    v mut&.align(8);
+    v mut&.text("reduced-motion"&);
+    v mut&.signature("u"&);
+    v mut&.u32(1);                              // reduce
     end_array(v mut&, light_dict);
     end_array(v mut&, light_all);
     light := portal.read_appearance(v.bytes.elems);
     check(light.known and !light.dark, "light");
     check(light.accent == null and !light.high_contrast, "light: no accent, no contrast");
+    check(light.reduce_motion and light.text_scale == 1.0, "the portal's reduced motion; text as the scale makes it");
+    check(!look&.same(light) and light&.same(light), "Appearance.same");
 };
 
 test_launcher := proc() {

@@ -41,7 +41,7 @@ const BUTTON = [1, 2, 3, 4, 5];
 
 const QUIT = 1, KEY = 2, TEXT = 3, MOTION = 4, BUTTON_EVENT = 5, WHEEL = 6, RESIZED = 7, FOCUS = 8, SCALE = 9, COMPOSITION = 10, POINTER_INSIDE = 11, SOUND_DEVICES = 12,
     DRAG_OVER = 13, DRAG_LEFT = 14, DROP = 15, CHOSEN = 16, APPEARANCE = 17, SCREEN_CHANGED = 18, SCREENS_CHANGED = 19, OCCLUDED = 20,
-    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23;
+    CLIPBOARD_CHANGED = 21, NOTIFICATION = 22, DISMISSED = 23, WOKEN = 26;
 // WindowKind's tags
 const DIALOG = 1, POPUP_MENU = 2, TOOLTIP = 3;
 
@@ -106,7 +106,7 @@ export class Media {
         // the look, followed once the program asks (Window.appearance)
         this.watchingLook = false;
         this.look = null;
-        for (const query of ["(prefers-color-scheme: dark)", "(prefers-color-scheme: light)", "(prefers-contrast: more)", "(forced-colors: active)"]) {
+        for (const query of ["(prefers-color-scheme: dark)", "(prefers-color-scheme: light)", "(prefers-contrast: more)", "(forced-colors: active)", "(prefers-reduced-motion: reduce)"]) {
             matchMedia(query).addEventListener?.("change", () => this.lookChanged());
         }
         // hidden (another tab, minimized) or shown again
@@ -166,6 +166,10 @@ export class Media {
                 },
                 media_window_close(id) { self.closeWindow(id); },
                 media_window_float(id, parent, kind, x, y, placed, modal) { self.floatWindow(id, parent, kind, x, y, Boolean(placed), Boolean(modal)); },
+                media_window_wake(id) {
+                    const w = self.windows[id];
+                    if (w && w.events.length < 4096 && !w.events.some(e => e[0] === WOKEN)) w.events.push([WOKEN]);
+                },
                 media_window_title(id, title, titleLen) {
                     const w = self.windows[id];
                     if (w) w.title = document.title = text(title, titleLen);
@@ -260,7 +264,7 @@ export class Media {
                 media_appearance(out) {
                     self.watchingLook = true;
                     self.look = self.readLook();
-                    new Float64Array(self.memory.buffer, out >>> 0, 4).set(self.look);
+                    new Float64Array(self.memory.buffer, out >>> 0, 5).set(self.look);
                 },
                 media_power(out) {
                     // [state, percent (-1: not known), seconds (-1)]: media.PowerState's numbers
@@ -1107,7 +1111,8 @@ export class Media {
         if (w && w.events.length < 4096) w.events.push(record);
     }
 
-    // How the page should look: [known, dark, accent (-1: none), high contrast].
+    // How the page should look: [known, dark, accent (-1: none), flags (1 high
+    // contrast, 2 reduce motion), text scale (the browser's font size over 16 px)].
     readLook() {
         const dark = matchMedia("(prefers-color-scheme: dark)").matches;
         const light = matchMedia("(prefers-color-scheme: light)").matches;
@@ -1122,7 +1127,9 @@ export class Media {
             probe.remove();
             if (m) accent = (Number(m[1]) << 16) | (Number(m[2]) << 8) | Number(m[3]);
         }
-        return [dark || light ? 1 : 0, dark ? 1 : 0, accent, contrast ? 1 : 0];
+        const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const size = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+        return [dark || light ? 1 : 0, dark ? 1 : 0, accent, (contrast ? 1 : 0) | (still ? 2 : 0), size / 16];
     }
 
     lookChanged() {

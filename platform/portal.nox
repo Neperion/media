@@ -117,6 +117,7 @@ Portal.take := proc(this: *mut Self) -> ?types.Event {
 
 SETTINGS := "org.freedesktop.portal.Settings"&;
 APPEARANCE := "org.freedesktop.appearance"&;
+INTERFACE := "org.gnome.desktop.interface"&;        // (GNOME's text size and animations, where the portal has them)
 
 // How the desktop looks (dark or light, accent, contrast), read the
 // first time and followed from then on: the portal's SettingChanged
@@ -125,19 +126,23 @@ Portal.watch_appearance := proc(this: *mut Self) -> types.Appearance {
     if this*.watching or this*.tried and this*.bus.fd < 0 { return this*.appearance }
     if !this.connect() { return this*.appearance }
     this*.watching = true;
-    match := "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'"&;
-    rule := dbus.Writer{ };
-    defer rule mut&.drop();
-    rule mut&.text(match);
-    if this*.bus mut&.call_wait("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "AddMatch"&, "s"&, rule.bytes.elems, 1000)? => m: {
-        copy := m;
-        copy mut&.free();
+    matches := ["type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'"&,
+        "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.gnome.desktop.interface'"&];
+    for match: in matches& {
+        rule := dbus.Writer{ };
+        defer rule mut&.drop();
+        rule mut&.text(match*);
+        if this*.bus mut&.call_wait("org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"&, "AddMatch"&, "s"&, rule.bytes.elems, 1000)? => m: {
+            copy := m;
+            copy mut&.free();
+        }
     }
     // ReadAll(as namespaces) -> a{sa{sv}}
     body := dbus.Writer{ };
     defer body mut&.drop();
     names := begin_array(body mut&, 4);
     body mut&.text(APPEARANCE);
+    body mut&.text(INTERFACE);
     end_array(body mut&, names);
     reply := this*.bus mut&.call_wait(DESKTOP, DESKTOP_PATH, SETTINGS, "ReadAll"&, "as"&, body.bytes.elems, 1000)? orelse return this*.appearance;
     copy := reply;
@@ -163,7 +168,7 @@ read_appearance := proc(body: *[]u8) -> types.Appearance {
             r mut&.align(8);
             key := r mut&.text();
             kind := r mut&.signature();
-            if space.eq(APPEARANCE) {
+            if space.eq(APPEARANCE) or space.eq(INTERFACE) {
                 read_setting(r mut&, key, kind, out mut&);
             } else {
                 r mut&.skip(kind);
@@ -196,6 +201,14 @@ read_setting := proc(r: *mut dbus.Reader, key: *[]u8, kind: *[]u8, out: *mut typ
         }
     } else if key.eq("contrast"&) and k.eq("u"&) {
         out*.high_contrast = r.u32() == 1;
+    } else if key.eq("reduced-motion"&) and k.eq("u"&) {
+        out*.reduce_motion = r.u32() == 1;
+    } else if key.eq("enable-animations"&) and k.eq("b"&) {
+        out*.reduce_motion = r.u32() == 0;          // (GNOME's switch, where the portal shows it)
+    } else if key.eq("text-scaling-factor"&) and k.eq("d"&) {
+        r.align(8);
+        v := r.f64();
+        out*.text_scale = f32.from(v) if v >= 0.5 and v <= 4.0 else 1.0;
     } else {
         r.skip(k);
     }
@@ -207,11 +220,10 @@ Portal.setting_changed := proc(this: *mut Self, body: *[]u8) {
     space := r mut&.text();
     key := r mut&.text();
     kind := r mut&.signature();
-    if !space.eq(APPEARANCE) or !r.ok { return }
+    if !(space.eq(APPEARANCE) or space.eq(INTERFACE)) or !r.ok { return }
     was := this*.appearance;
     read_setting(r mut&, key, kind, this*.appearance mut&);
-    now := this*.appearance;
-    if was.dark != now.dark or was.known != now.known or was.accent != now.accent or was.high_contrast != now.high_contrast {
+    if !was&.same(this*.appearance) {
         this*.appearance_news = true;
     }
 };

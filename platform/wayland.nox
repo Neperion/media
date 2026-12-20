@@ -23,6 +23,7 @@ keymap := import("keymap.nox");
 xcursor := import("xcursor.nox");
 sndwatch := import("sndwatch.nox");
 portal := import("portal.nox");
+waker := import("waker.nox");
 system := import("system.nox");
 xkb := import("xkb.nox");
 decor := import("decor.nox");
@@ -335,6 +336,7 @@ State := struct {
     hid: hid.Hid = .{ },
     portal: portal.Portal = .{ },
     sound_watch: sndwatch.SoundWatch = .{ },
+    waker: waker.Waker = .{ },          // `wake` and `watch_fd`
     token: ?*mut Proxy = null,
     frame: ?*mut Proxy = null,              // the last picture's frame callback, until the compositor says it's shown
     // several windows: the first window's State has the connection, the
@@ -1794,6 +1796,7 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     if std.os.getenv("SDL_GAMECONTROLLERCONFIG"&)? => lines: {
         _ = state*.pads mut&.add_mappings(lines);
     }
+    _ = state*.waker mut&.ready();
     return this;
 };
 
@@ -2009,6 +2012,7 @@ Window.close := proc(this: *mut Self) {
     s*.pads.mappings mut&.drop();
     s*.hid mut&.close_all();
     s*.sound_watch mut&.close();
+    s*.waker mut&.close();
     s*.file_list mut&.drop(a);
     s*.portal mut&.close();
     s*.preedit mut&.drop(a);
@@ -2550,11 +2554,12 @@ State.pump := proc(this: *mut Self, ms: i32) {
     display := this*.display;
     while wl_display_prepare_read(display) != 0 { _ = wl_display_dispatch_pending(display) }
     _ = wl_display_flush(display);
-    fds: [1 + evdev.MAX_DEVICES + 3]evdev.PollFd = undefined;
+    fds: [1 + evdev.MAX_DEVICES + 3 + 1 + waker.MAX_WATCHED]evdev.PollFd = undefined;
     fds[0] = .{ .fd = wl_display_get_fd(display), .events = evdev.POLLIN, .revents = 0 };
     count: usize = 1;
     if ms != 0 {
-        count = this*.evdev&.fds(fds mut&[0..fds.len - 2], 1);
+        count = this.hub()*.waker&.fds(fds mut&[0..], count);     // (the first window's: wakes are its)
+        count = this*.evdev&.fds(fds mut&[0..fds.len - 2], count);
         dialog := this*.portal&.fd();
         if dialog >= 0 {
             fds[count] = .{ .fd = c.int.from(dialog), .events = evdev.POLLIN, .revents = 0 };
@@ -2573,6 +2578,28 @@ State.pump := proc(this: *mut Self, ms: i32) {
         wl_display_cancel_read(display);
     }
     _ = wl_display_dispatch_pending(display);
+};
+
+// The wakes' and watched files' events, into the queue.
+State.take_wakes := proc(this: *mut Self) {
+    got: [1 + waker.MAX_WATCHED]Event = undefined;
+    n := this*.waker mut&.take(got mut&);
+    for e: in got&[0..n] { this.push(e*) }
+};
+
+// Makes a waiting `wait` return with `.woken` (from any thread; a
+// `poll` sees it too).
+Window.wake := proc(this: *Self) {
+    this*.s.hub()*.waker&.wake();
+};
+
+// Watches `fd` too while waiting (`on`; false: no more): a `.fd_ready`
+// when it can be read (read it before the next wait, or it says so
+// again). At most 8; false when full.
+Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
+    s := this*.s.hub();
+    _ = s*.waker mut&.ready();
+    return s*.waker mut&.watch(fd, on);
 };
 
 // Takes the events that came since the last call, as many as `events`
@@ -2594,6 +2621,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
     s.pump(0);
     typing := hub*.keyboard_to? orelse hub;     // the window whose held key repeats
     typing.repeat_keys(clock.seconds());
+    hub.take_wakes();
     // a wait ends when an event comes for any of the windows (the program
     // then looks at each)
     pushes := hub*.pushes;
@@ -2609,6 +2637,7 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         s.pump(ms);
         typing = hub*.keyboard_to? orelse hub;
         typing.repeat_keys(clock.seconds());
+        hub.take_wakes();
         if first {
             s*.hid mut&.update(s*.pads mut&, clock.seconds());
             s*.evdev mut&.update(s*.pads mut&, s*.hid mut&);
