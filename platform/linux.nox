@@ -388,6 +388,7 @@ Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, rig
     switch this*.b {
         .x11 mut& => w: do { return w.rumble_triggers(pad, left, right, duration) }
         .wayland mut& => w: do { return w.rumble_triggers(pad, left, right, duration) }
+        .kms mut& => w: do { return w.rumble_triggers(pad, left, right, duration) }
     }
 };
 

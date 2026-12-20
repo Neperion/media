@@ -1837,6 +1837,12 @@ Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4
     return false;
 };
 
+// Trigger motors aren't driven on macOS yet: false.
+Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, right: f32, duration: f32) -> bool {
+    _ = this; _ = pad; _ = left; _ = right; _ = duration;
+    return false;
+};
+
 // A DualShock 4's or DualSense's light (GCDeviceLight, macOS 11 on).
 Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
     _ = this;
