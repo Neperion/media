@@ -249,7 +249,9 @@ check_color := proc(a: Allocator, s: std.Stream) -> Result(Error) {
 };
 
 main := proc() -> Result(Error) {
-    a := std.heap.allocator;
+    // (it says so when something is freed with another size than it was made with)
+    debug := std.heap.DebugAllocator{ .child = std.heap.allocator, .traces = false };
+    a := debug mut&.allocator();
     s := std.Stream.blocking();
     try check_font(a, s, "Go-Regular"&, "ttf"&);
     try check_font(a, s, "Go-Bold"&, "ttf"&);
