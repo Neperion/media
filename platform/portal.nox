@@ -437,7 +437,6 @@ Patterns := struct {
     count: usize = 0,
 };
 
-ArrayStart := dbus.ArrayStart;
 begin_array := dbus.begin_array;
 end_array := dbus.end_array;
 entry := dbus.entry;
