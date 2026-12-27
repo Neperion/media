@@ -55,6 +55,7 @@ channels_of := proc(color: u8) -> usize {
     }
 };
 
+// Reads a PNG picture; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     if !bytes.starts_with(SIGNATURE&) {
         return .unknown_format;

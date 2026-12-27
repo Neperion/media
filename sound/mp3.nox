@@ -1458,6 +1458,7 @@ looks_like := proc(bytes: *[]u8) -> bool {
     return at == 0 or (tagged and at < 4096);
 };
 
+// Reads an MP3 or MP2 file; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
     data := without_end_tags(types.after_id3(bytes));
     d := a.create(Decoder).ok orelse return .out_of_memory;

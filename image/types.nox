@@ -14,8 +14,10 @@ export {
 // premultiplied).
 Rgba := struct.ordered { r: u8, g: u8, b: u8, a: u8 };
 
+// The formats of `image.decode`.
 Format := union { qoi:, bmp:, png:, jpeg:, gif:, tga:, ico:, hdr:, webp: };
 
+// Why a picture could not be read or written.
 ImageError := union {
     unknown_format:,
     truncated:,                 // the file ends too soon
@@ -25,6 +27,7 @@ ImageError := union {
     out_of_memory:,
 };
 
+// What went wrong, in a sentence to show.
 ImageError.describe := proc(self: Self) -> *str {
     switch self {
         .unknown_format do { return "not a picture format this library knows"& }
@@ -55,11 +58,13 @@ Image.new := proc(a: std.mem.Allocator, width: u32, height: u32) -> Result(Image
     return Self{ .width = width, .height = height, .pixels = pixels };
 };
 
+// Frees the pixels, with the allocator they came from.
 Image.drop := proc(this: *mut Self, a: std.mem.Allocator) {
     a.free(this*.pixels);
     this* = undefined;
 };
 
+// The pixel at column `x` and row `y`, both from 0.
 Image.at := proc(this: *Self, x: u32, y: u32) -> Rgba {
     return this*.pixels[usize.from(y) * usize.from(this*.width) + usize.from(x)]*;
 };

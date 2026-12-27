@@ -50,5 +50,7 @@ _ = win mut&.rumble(pad, 0.5, 0.25, 0.2);
 <a href="@/demos/pictures.html"><b>Pictures</b><span>PNG, JPEG, WebP, GIF and six more formats, read and written. Drop one of yours and zoom in to its pixels.</span></a>
 <a href="@/demos/sounds.html"><b>Sound files</b><span>The same tune as WAV, FLAC, Vorbis, Opus and MP3. Switch while it plays.</span></a>
 <a href="@/demos/letters.html"><b>Letters</b><span>Fonts down to the points of their curves. Type anything and pull the weight.</span></a>
+<a href="@/tutorials/index.html"><b>Tutorials</b><span>Make a small game in six steps. Each one runs beside its code, and the page builds what you change.</span></a>
 <a href="@/guide/index.html"><b>The guide</b><span>Windows, dialogs, the clipboard, notifications, force feedback and the rest, part by part.</span></a>
+<a href="@/reference/index.html"><b>Reference</b><span>Every public name, with what it is for and a link to its source.</span></a>
 </div>

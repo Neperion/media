@@ -45,6 +45,7 @@ Channel.get := proc(self: Self, v: u32, otherwise: u8) -> u8 {
     return u8.from((u64.from(x) * 255 + max / 2) / max);
 };
 
+// Reads a BMP picture; `drop` it with the same allocator.
 decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     if bytes.len < 14 + 40 {
         return .truncated;

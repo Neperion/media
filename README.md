@@ -6,7 +6,9 @@ system's own interfaces, with no SDL or other C library in between.
 
 **[Try it in your browser](https://neperion.github.io/media/)**: test your
 controller, keyboard, mouse, touch screen, microphone or camera, with the
-programs in `testers/`.
+programs in `testers/`. The [tutorials](https://neperion.github.io/media/tutorials/)
+make a small game step by step, and the
+[reference](https://neperion.github.io/media/reference/) has every public name.
 
 | Where | Window, input | Sound | State |
 |---|---|---|---|
@@ -1198,7 +1200,7 @@ headless Chrome and keeps a picture of it.
   popup menu (right click) and a tooltip (rest on the blue square).
 - `examples/touch.nox`: draw with fingers and pens (pressure, eraser); their events printed.
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
-- `site/`: the website. `gen/site.nox` makes its pages from `content/` and this README, `demos/` are programs of its own, `static/bench.js` runs programs in the pages, `build.sh` builds it all and `check.mjs` tries the result in Chrome. `.github/workflows/pages.yml` publishes it.
+- `site/`: the website. `gen/site.nox` makes its pages from `content/` and this README, `demos/` are programs of its own, `tutorials/game/` the tutorial's game after each step, `static/bench.js` runs programs in the pages, `static/lesson.js` a step beside its code, `build.sh` builds it all and `check.mjs` tries the result in Chrome. `.github/workflows/pages.yml` publishes it. The reference is made from the comments in the source: every public name needs one right above it, the comment lines in `media.nox`'s export list are its headings, a comment that ends with the line `Internal.` keeps a name out, and so does `// Internal.` between a struct's fields for the ones after it.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
   loops, HDR within 3 levels of the floats read in Python), and what the

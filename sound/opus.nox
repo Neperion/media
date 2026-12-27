@@ -462,6 +462,7 @@ Head := struct {
     mapping: [255]u8,
 };
 
+// Whether the bytes start as an Ogg Opus file does.
 looks_like := proc(bytes: *[]u8) -> bool {
     return bytes.len >= 36 and bytes.starts_with("OggS"&) and bytes[28..36].eq("OpusHead"&);
 };

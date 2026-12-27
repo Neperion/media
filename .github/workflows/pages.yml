@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths: [site/**, README.md, js/**, testers/**, media.nox, platform/web.nox, .github/workflows/pages.yml]
+    paths: [site/**, README.md, js/**, testers/**, '*.nox', platform/**, image/**, sound/**, text/**, .github/workflows/pages.yml]
   schedule:
     - cron: "32 4 * * *"
   workflow_dispatch:

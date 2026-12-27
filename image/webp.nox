@@ -34,6 +34,7 @@ le32 := proc(b: *[]u8, at: usize) -> u32 {
     return le16(b, at) | le16(b, at + 2) << 16;
 };
 
+// Whether the bytes start as a WebP picture does.
 looks_like := proc(bytes: *[]u8) -> bool {
     return bytes.len >= 12 and bytes.starts_with("RIFF"&) and bytes[8..12].eq("WEBP"&);
 };

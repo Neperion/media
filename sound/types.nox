@@ -10,8 +10,10 @@ export {
     MAX_SAMPLES,
 }
 
+// The formats of `sound.decode`.
 Format := union { wav:, flac:, ogg:, opus:, mpeg: };
 
+// Why a sound could not be read or written.
 SoundError := union {
     unknown_format:,
     truncated:,
@@ -21,6 +23,7 @@ SoundError := union {
     out_of_memory:,
 };
 
+// What went wrong, in a sentence to show.
 SoundError.describe := proc(self: Self) -> *str {
     switch self {
         .unknown_format do { return "not a sound format this library knows"& }
@@ -42,6 +45,7 @@ Sound := struct {
     samples: *mut []f32,
 };
 
+// A silent sound of this many frames; its samples are not set.
 Sound.new := proc(a: std.mem.Allocator, rate: u32, channels: u32, frames: u64) -> Result(SoundError, Self) {
     n := frames * u64.from(channels);
     if n > MAX_SAMPLES {
@@ -51,15 +55,18 @@ Sound.new := proc(a: std.mem.Allocator, rate: u32, channels: u32, frames: u64) -
     return Self{ .rate = rate, .channels = channels, .samples = samples };
 };
 
+// Frees the samples, with the allocator they came from.
 Sound.drop := proc(this: *mut Self, a: std.mem.Allocator) {
     a.free(this*.samples);
     this* = undefined;
 };
 
+// How many frames it has (a frame is one sample for each channel).
 Sound.frames := proc(this: *Self) -> usize {
     return this*.samples.len / usize.from(this*.channels);
 };
 
+// How long it lasts.
 Sound.seconds := proc(this: *Self) -> f64 {
     return f64.from(this.frames()) / f64.from(this*.rate);
 };

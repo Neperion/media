@@ -69,9 +69,20 @@ Voice := struct {
     stopping: bool = false,
 };
 
+// Sounds in memory played together, each with its own volume, pan, pitch
+// and looping, up to 64 at once. Speakers call its `render` for each block;
+// the program calls the rest, from any thread.
+//
+//     mixer := sound.Mixer.new(48000, 2);
+//     speakers := try media.Speakers.open(.{ }, mixer mut&, sound.Mixer.render);
+//     id := mixer mut&.play(clip&, .{ .volume = 0.8, .pan = -0.5 });
+//
+// A clip must stay where it is while a voice plays it (until `playing(id)` is
+// false, or the speakers are closed).
 Mixer := struct {
     rate: u32,
     channels: u32,
+    // Internal.
     // program -> sound thread
     lock: atomic.SpinLock = .{ },
     commands: [COMMANDS]Command = undefined,
@@ -124,26 +135,32 @@ Mixer.stop := proc(this: *mut Self, id: VoiceId) {
     this.send(.{ .stop = id });
 };
 
+// Stops every voice, with a short fade.
 Mixer.stop_all := proc(this: *mut Self) {
     this.send(.stop_all);
 };
 
+// Changes how loud a voice is: 1 is the clip as it is.
 Mixer.set_volume := proc(this: *mut Self, id: VoiceId, volume: f32) {
     this.send(.{ .set = .{ .id = id, .what = .volume, .value = volume } });
 };
 
+// Moves a voice, from -1 (left) to 1 (right).
 Mixer.set_pan := proc(this: *mut Self, id: VoiceId, pan: f32) {
     this.send(.{ .set = .{ .id = id, .what = .pan, .value = pan } });
 };
 
+// Plays a voice faster and higher: 2 is an octave up, 0.5 one down.
 Mixer.set_pitch := proc(this: *mut Self, id: VoiceId, pitch: f32) {
     this.send(.{ .set = .{ .id = id, .what = .pitch, .value = pitch } });
 };
 
+// Holds a voice where it is, until `resume`.
 Mixer.pause := proc(this: *mut Self, id: VoiceId) {
     this.send(.{ .set = .{ .id = id, .what = .paused, .value = 1.0 } });
 };
 
+// Goes on with a paused voice.
 Mixer.resume := proc(this: *mut Self, id: VoiceId) {
     this.send(.{ .set = .{ .id = id, .what = .paused, .value = 0.0 } });
 };
@@ -158,6 +175,7 @@ Mixer.peak_level := proc(this: *Self) -> f32 {
     return f32.bitcast(this*.peak&.load(.relaxed));
 };
 
+// Internal.
 Mixer.send := proc(this: *mut Self, command: Command) {
     this*.lock mut&.lock();
     defer this*.lock mut&.unlock();
@@ -165,6 +183,7 @@ Mixer.send := proc(this: *mut Self, command: Command) {
 };
 
 // Into the ring (the lock held): false when it is full.
+// Internal.
 Mixer.push := proc(this: *mut Self, command: Command) -> bool {
     at := this*.written&.load(.relaxed);
     if at - this*.read&.load(.acquire) >= COMMANDS { return false }
@@ -201,6 +220,7 @@ Mixer.render := proc(this: *mut Self, block: *mut []f32) {
     this*.peak mut&.store(u32.bitcast(peak), .relaxed);
 };
 
+// Internal.
 Mixer.take_commands := proc(this: *mut Self) {
     end := this*.written&.load(.acquire);
     at := this*.read&.load(.relaxed);
@@ -237,6 +257,7 @@ Mixer.take_commands := proc(this: *mut Self) {
 };
 
 // The voice with this id, while it plays.
+// Internal.
 Mixer.voice := proc(this: *mut Self, id: VoiceId) -> ?*mut Voice {
     if usize.from(id.slot) >= VOICES { return null }
     v := this*.voices[usize.from(id.slot)] mut&;
@@ -245,6 +266,7 @@ Mixer.voice := proc(this: *mut Self, id: VoiceId) -> ?*mut Voice {
 };
 
 // Ends a voice: its slot free for `play` again.
+// Internal.
 Mixer.end := proc(this: *mut Self, v: *mut Voice) {
     v*.on = false;
     v*.clip = null;
@@ -257,6 +279,7 @@ target_gains := proc(play: Play) -> [2]f32 {
     return [std.math.cos(angle) * play.volume * SQRT2, std.math.sin(angle) * play.volume * SQRT2];
 };
 
+// Internal.
 Mixer.mix := proc(this: *mut Self, v: *mut Voice, block: *mut []f32, frames: usize, channels: usize, ease: f32, fade: f32) {
     if v*.clip == null {
         this.end(v);

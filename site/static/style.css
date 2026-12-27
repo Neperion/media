@@ -180,6 +180,28 @@ th { background: var(--code-bg); font-weight: 600; }
 footer { padding: 1.4rem 1.5rem 2rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; text-align: center; }
 footer p { margin: .3rem 0; }
 
+/* the library, name by name (gen/library.nox) */
+main.doc h1 > code { background: none; border: 0; padding: 0; font-size: .92em; }
+p.from { margin-top: -.6rem; font-size: .85rem; }
+p.from a, a.source { color: var(--muted); }
+ul.index { list-style: none; padding: .8rem 1rem; margin: 1.6rem 0; border: 1px solid var(--line); border-radius: 10px; font-size: .92rem; line-height: 1.75; }
+ul.index li { margin: 0; padding-left: 1.6rem; text-indent: -1.6rem; }
+ul.index code { background: none; border: 0; padding: 0; text-indent: 0; }
+ul.index a + a { margin-left: .35rem; }
+ul.index a.of { color: var(--muted); }
+nav.toc code { background: none; padding: 0; }
+a.source { float: right; margin-top: .35em; font-size: .8rem; font-weight: 400; }
+h3 a.source { margin-top: .15em; }
+main.doc h2 > code, main.doc h3 > code { background: none; border: 0; padding: 0; overflow-wrap: anywhere; }
+pre.sig { margin: .7rem 0; padding: .6rem .9rem; }
+pre.sig a { text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: .2em; }
+table.names { width: 100%; }
+table.names td { vertical-align: top; }
+table.names td p { margin: 0; }
+table.names td:first-child { white-space: nowrap; }
+div.table { overflow-x: auto; margin: 1rem 0; }
+div.table > table { display: table; margin: 0; }
+
 /* ---- the search (search.js) */
 dialog.search-box { width: min(44rem, calc(100vw - 2rem)); max-width: none; max-height: min(38rem, calc(100dvh - 5rem)); margin: 3.5rem auto auto; padding: 0; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 1rem 3rem rgb(0 0 0 / .3); }
 dialog.search-box[open] { display: flex; flex-direction: column; }
@@ -214,6 +236,10 @@ mark { background: none; color: inherit; font-weight: 700; text-decoration: unde
   .split { grid-template-columns: minmax(0, 1fr); margin-top: 3rem; }
 }
 @media (max-width: 760px) {
+  table.names :is(tr, td) { display: block; }
+  table.names td { border-width: 0 1px; padding-top: 0; }
+  table.names td:first-child { padding: .5rem .7rem .1rem; border-top-width: 1px; }
+  table.names tr:last-child td:last-child { border-bottom-width: 1px; }
   .home, .sheet, .lesson { width: min(100% - 1.4rem, 80rem); padding-top: 1.4rem; }
   .unit { padding: .7rem; border-radius: 18px; }
   .screen { padding: .35rem; }

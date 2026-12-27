@@ -22,16 +22,12 @@ export {
 
 power := system.power;
 languages := system.languages;
+// What the key between Control and Alt is called on this system: "Super",
+// "Win" or "Cmd", to write a shortcut as the person knows it.
 super_name := proc() -> *str { return "Super"& };
 // A message box (zenity's or kdialog's): the button chosen, null when it
 // was closed or there is no way to show one.
 message_box := portal.message_box;
-
-// The same, over this window.
-Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
-    _ = this;
-    return portal.message_box(box);
-};
 
 Event := types.Event;
 MediaError := types.MediaError;
@@ -44,11 +40,18 @@ Backend := union {
     kms: kms.Window,                // the screen itself, no desktop
 };
 
+// A window: `Window.open`, then `poll` (or `wait`) for what happens in it,
+// and `present` for a picture, or `handle` for a GPU library to draw in it.
+// `captured` says whether it holds the pointer (`Window.capture`).
 Window := struct {
-    b: Backend,
     captured: bool = false,         // the pointer is held (`capture`)
+    // Internal.
+    b: Backend,
 };
 
+// Opens a window. Linux: on Wayland when there is a compositor, else on
+// X11, else on the whole screen of a console; `MEDIA_VIDEO` ("wayland",
+// "x11" or "kms") in the environment picks one.
 Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     choice: *[]u8 = std.os.getenv("MEDIA_VIDEO"&)? orelse ""&;
     if !choice.eq("x11"&) and (choice.eq("wayland"&) or wayland.available()) {
@@ -97,6 +100,7 @@ Window.on_wayland := proc(this: *Self) -> bool {
     return this*.b == .wayland;
 };
 
+// Internal.
 Window.sync := proc(this: *mut Self) {
     switch this*.b {
         .x11 => w: do { this*.captured = w.captured }
@@ -161,6 +165,7 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
     }
 };
 
+// Closes the window, with what it holds of the system.
 Window.close := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.close(); }
@@ -256,6 +261,8 @@ Window.keep_awake := proc(this: *mut Self, on: bool) {
     }
 };
 
+// Makes the window as large as the desktop lets it be; `Window.restore`
+// brings it back.
 Window.maximize := proc(this: *mut Self) {
     switch this*.b {
         .x11 mut& => w: do { w.maximize(); }
@@ -487,6 +494,7 @@ Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
     }
 };
 
+// Changes the title.
 Window.set_title := proc(this: *Self, title: *str) {
     switch this*.b {
         .x11 => w: do { w&.set_title(title) }
@@ -753,4 +761,10 @@ Window.primary := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaErr
         .wayland mut& => w: do { return w.primary(a) }
         .kms mut& => w: do { return w.primary(a) }
     }
+};
+
+// `media.message_box`, over this window.
+Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
+    _ = this;
+    return portal.message_box(box);
 };

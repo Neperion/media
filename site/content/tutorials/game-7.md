@@ -16,7 +16,7 @@ nox build catch.nox -O fast -o catch
 This makes one file for the system you are on. The picture and the font are
 inside it.
 
-One command makes the Windows version, also on Linux:
+One command makes the Windows version, also on Linux, where it needs MinGW-w64:
 
 ```sh
 nox build catch.nox --target x86_64-windows -O fast -o catch.exe

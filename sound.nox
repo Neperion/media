@@ -44,6 +44,7 @@ Mixer := mixer.Mixer;
 Play := mixer.Play;
 VoiceId := mixer.VoiceId;
 
+// Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {
     if bytes.len >= 12 and bytes.starts_with("RIFF"&) and bytes[8..12].eq("WAVE"&) {
         return .wav;
@@ -63,6 +64,8 @@ format_of := proc(bytes: *[]u8) -> ?Format {
     return null;
 };
 
+// Reads a sound in any format this library knows; `drop` it with the same
+// allocator.
 decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
     format := format_of(bytes)? orelse return .unknown_format;
     switch format {

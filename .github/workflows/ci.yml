@@ -91,7 +91,7 @@ jobs:
       - name: Build the examples and testers (Linux, Windows, page)
         working-directory: media
         run: |
-          for f in examples/*.nox testers/*.nox site/demos/{pictures,sounds,letters}.nox; do
+          for f in examples/*.nox testers/*.nox site/demos/{pictures,sounds,letters}.nox site/tutorials/game/*.nox; do
             nox build "$f" -o /tmp/out
             nox build "$f" --target x86_64-windows -o /tmp/out.exe
             nox build "$f" --target wasm32-freestanding -O fast -o /tmp/out.wasm

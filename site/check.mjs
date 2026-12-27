@@ -1,7 +1,8 @@
 // The built site (site/build.sh) in Chrome: every page loads without an
 // error or a dead link, fits a computer and a phone, and its program runs;
 // the pretend hardware reaches the programs, once asked for; the keyboard
-// drawn is the person's; the home page's panel follows what is used.
+// drawn is the person's; the home page's panel follows what is used;
+// a tutorial's program plays, and can be changed.
 //
 //     PLAYWRIGHT=.../playwright-core/index.mjs CHROME=/usr/bin/google-chrome node site/check.mjs _site [pictures-folder]
 import http from "node:http";
@@ -235,6 +236,39 @@ const UNTOLD = () => Object.defineProperty(navigator, "keyboard", { value: undef
     await test.evaluate(() => dispatchEvent(Object.assign(new Event("gamepadconnected"), { gamepad: { mapping: "standard" } })));
     check("test/gamepad: a real controller sends the pretend one away", await until(test, () => document.querySelector(".tag").hidden && !document.querySelector(".sim").open));
     await test.context().close();
+}
+
+// the steps of the tutorial play, and rest when the page is used
+for (const n of [1, 2, 3, 4, 5, 6]) {
+    const name = `tutorials/game-${n}.html`, page = await open(name), play = page.locator(".start");
+    check(`${name}: shows a picture and waits`, await runs(page) && await play.waitFor({ timeout: 15000 }).then(() => true, () => false));
+    const rest = await picture(page);
+    check(`${name}: rests`, await picture(page) === rest);
+    await play.click();
+    await page.keyboard.down("ArrowLeft");
+    if (n > 1) check(`${name}: plays`, await picture(page) !== rest);
+    await page.keyboard.up("ArrowLeft");
+    await page.locator("h1").click();
+    check(`${name}: pauses`, await play.isVisible());
+    await keep(page, `game-${n}`);
+    await page.context().close();
+}
+// the last one is changed: built in the page, its mistakes told
+{
+    const name = "tutorials/game-6.html", page = await open(name), area = page.locator(".editor textarea");
+    const said = (text) => page.waitForFunction((text) => document.querySelector(".said").textContent.includes(text), text, { timeout: 60000 }).then(() => true, () => false);
+    await runs(page);
+    const source = await area.inputValue();
+    check(`${name}: no mark of the site in the program`, !source.includes("//#"));
+    await area.fill(source.replace("media.seconds()", "media.secondz()"));
+    check(`${name}: a mistake is told`, await said("'secondz'"));
+    check(`${name}: with its line`, await said("Line "));
+    await area.fill(source.replace("0xe8743b", "0x40c0ff"));
+    check(`${name}: a change is built`, await said("your version"));
+    await keep(page, "game-changed");
+    await page.locator("button", { hasText: "Undo my changes" }).click();
+    check(`${name}: and undone`, await said("as it was") && await area.inputValue() === source);
+    await page.context().close();
 }
 
 await browser.close();

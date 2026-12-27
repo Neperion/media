@@ -10,6 +10,7 @@ export {
     Builder,
 }
 
+// Why a font could not be read, or a glyph not drawn.
 TextError := union {
     unknown_format:,
     truncated:,
@@ -19,6 +20,7 @@ TextError := union {
     out_of_memory:,
 };
 
+// What went wrong, in a sentence to show.
 TextError.describe := proc(self: Self) -> *str {
     switch self {
         .unknown_format do { return "not a font format this library knows"& }
@@ -47,6 +49,7 @@ Outline := struct {
     y_max: f32,
 };
 
+// Frees its steps, with the allocator they came from.
 Outline.drop := proc(this: *mut Self, a: Allocator) {
     if this*.cmds.len > 0 { a.free(this*.cmds) }
     this* = undefined;
@@ -63,6 +66,7 @@ Bitmap := struct {
     pixels: *mut []u8,
 };
 
+// Frees the pixels, with the allocator they came from.
 Bitmap.drop := proc(this: *mut Self, a: Allocator) {
     if this*.pixels.len > 0 { a.free(this*.pixels) }
     this* = undefined;

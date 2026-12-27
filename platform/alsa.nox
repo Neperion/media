@@ -80,10 +80,11 @@ Shared := struct {
 // to 1, which it must fill: whatever it reads from `state` it must share
 // with the program's own threads safely.
 Speakers := struct {
-    shared: *mut Shared,
-    worker: thread.Thread,
     rate: u32,
     channels: u32,
+    // Internal.
+    shared: *mut Shared,
+    worker: thread.Thread,
 };
 
 // The device `options` asks for, opened for `stream` with its format set:
@@ -125,6 +126,8 @@ open_pcm := proc(options: SoundOptions, stream: c.int) -> Result(MediaError, (*m
 };
 
 with T: type {
+    // Opens the speakers `options` names and starts to call
+    // `render(state, block)`. `state` has to stay where it is until `close`.
     Speakers.open := proc(options: SoundOptions, state: *mut T, render: proc(*mut T, *mut []f32)) -> Result(MediaError, Self) {
         a := std.heap.allocator;
         (device:, period:) = try open_pcm(options, PLAYBACK);
@@ -297,13 +300,16 @@ card_name := proc(card: c.int, out: *mut [32]u8) {
 // -1 to 1, as they come; it must share what it keeps with the program's
 // own threads safely.
 Microphone := struct {
-    shared: *mut Shared,
-    worker: thread.Thread,
     rate: u32,
     channels: u32,
+    // Internal.
+    shared: *mut Shared,
+    worker: thread.Thread,
 };
 
 with T: type {
+    // Opens the microphone `options` names and starts to call
+    // `capture(state, block)`. `state` has to stay where it is until `close`.
     Microphone.open := proc(options: SoundOptions, state: *mut T, capture: proc(*mut T, *[]f32)) -> Result(MediaError, Self) {
         a := std.heap.allocator;
         (device:, period:) = try open_pcm(options, CAPTURE);

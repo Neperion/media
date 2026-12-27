@@ -29,8 +29,8 @@ arrive one after another. A star is faster when the score is higher.
 
 <!-- code fall -->
 
-A star counts as caught when it is above the basket's width and has reached its
-height. It isn't removed: it goes back to the top, so there are always four.
+A star is caught when it is over the basket and has come down to it. It isn't
+removed: it goes back to the top, so there are always four.
 
 ## The score
 
