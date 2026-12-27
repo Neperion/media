@@ -36,6 +36,7 @@ extern "media" media_window_wake: proc(id: u32);
 extern "media" media_window_title: proc(id: u32, title: [*]u8, title_len: u32);
 extern "media" media_window_size: proc(id: u32, out: [*mut]u32);
 extern "media" media_window_capture: proc(id: u32, on: bool);
+extern "media" media_page_focused: proc() -> bool;
 extern "media" media_window_captured: proc(id: u32) -> bool;
 extern "media" media_window_cursor: proc(id: u32, shape: u32);
 extern "media" media_window_icon: proc(id: u32, pixels: [*]u32, width: u32, height: u32);
@@ -412,7 +413,7 @@ Window.poll := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
             events[n]* = e;
             n += 1;
             switch e {
-                .focus => on: do { this*.pads mut&.focus(on) }
+                .focus => on: do { this*.pads mut&.focus(on or media_page_focused()) }
                 .composition do {
                     caret: u32 = 0;
                     n := media_window_composition(this*.id, this*.composing mut&[0..].ptr, u32.from(this*.composing.len), caret mut&);

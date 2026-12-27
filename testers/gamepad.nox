@@ -131,6 +131,21 @@ TRAIL := 40;
 Stick := struct {
     trail: [TRAIL][2]f32 = [[0.0, 0.0]].repeat(TRAIL),
     at: usize = 0,
+    // where it rests: how far from the middle it stays when let go
+    last: [2]f32 = [0.0, 0.0],
+    still_since: f64 = 0.0,
+    rest: ?f32 = null,
+};
+
+// Seen at `now`: a stick that hasn't moved for half a second near the
+// middle was let go, and rests there.
+Stick.settle := proc(this: *mut Self, x: f32, y: f32, now: f64) {
+    if kit.length(x - this*.last[0], y - this*.last[1]) > 0.015 {
+        this*.last = [x, y];
+        this*.still_since = now;
+    }
+    off := kit.length(x, y);
+    if now - this*.still_since > 0.5 and off < 0.35 { this*.rest = off }
 };
 
 Stick.add := proc(this: *mut Self, x: f32, y: f32) {
@@ -158,6 +173,11 @@ App := struct {
     hd_pitch: f32 = 0.35,           // 0..1: 40 to 1250 Hz
     hd_strength: f32 = 0.7,
     told_pad: media.PadId = 0,      // the pad the lights were set on
+    // the check of this pad: what worked so far
+    tried: [media.PAD_BUTTONS]bool = [false].repeat(media.PAD_BUTTONS),
+    pulled: [2]f32 = [0.0, 0.0],    // how far each trigger went
+    waiting: String = .{ },         // what is left to press
+    copied_at: f64 = -10.0,         // when the report was copied
     motors: ?media.Speakers = null, // a wired DualSense's sound card, once asked
     motors_failed: bool = false,
     // the pictures' boxes this frame
@@ -223,8 +243,18 @@ App.step := proc(this: *mut Self) -> bool {
         // a new pad: show it as player 1, in the chosen colour
         if p*.id != this*.told_pad {
             this*.told_pad = p*.id;
+            this*.tried = [false].repeat(media.PAD_BUTTONS);
+            this*.pulled = [0.0, 0.0];
+            this*.sticks = [Stick{ }, Stick{ }];
             this.lights();
         }
+        for down: in p*.buttons&, tried: in this*.tried mut& {
+            if down* { tried* = true }
+        }
+        this*.pulled[0] = kit.maxf(this*.pulled[0], p.axis(.left_trigger));
+        this*.pulled[1] = kit.maxf(this*.pulled[1], p.axis(.right_trigger));
+        this*.sticks[0] mut&.settle(p.axis(.left_x), p.axis(.left_y), s*.now);
+        this*.sticks[1] mut&.settle(p.axis(.right_x), p.axis(.right_y), s*.now);
     }
     s*.animate = moving;
     if s.wants_frame() {
@@ -245,7 +275,7 @@ App.step := proc(this: *mut Self) -> bool {
 
 describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
     s := this*.shell mut&;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 8.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
             pads := s*.win&.gamepads();
@@ -258,14 +288,15 @@ describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
                 }
             }
         });
-        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
-            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0) }), proc() {
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .min_height = 220.0, .padding = ui.Insets.all(12.0) }), proc() {
                 this*.stage_box = s.place("stage"&, .{ .width = .grow, .height = .grow });
+                if pad? => p: { this.check(u, p) }
             });
-            u.column(.{ .width = .{ .fixed = 300.0 }, .height = .grow, .gap = 16.0 }, proc() {
+            u.column(.{ .width = s.side(300.0), .height = .fit if s.narrow() else .grow, .gap = 16.0 }, proc() {
                 u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                     u.heading("Sticks");
-                    this*.sticks_box = s.place("sticks"&, .{ .width = .grow, .height = .{ .fixed = 150.0 } });
+                    this*.sticks_box = s.place("sticks"&, .{ .width = .grow, .height = .{ .fixed = 156.0 } });
                 });
                 u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                     u.heading("Triggers");
@@ -306,6 +337,118 @@ describe := proc(this: *mut App, u: *mut ui.Ui, pad: ?*media.Gamepad) {
     });
 };
 
+// A button to try, and what is printed on it ("" for the pad's own label).
+Want := struct { button: media.PadButton, name: *str = ""& };
+
+// The buttons every whole pad has (the guide button often stays with the
+// system, so it isn't waited for).
+WHOLE := [Want{ .button = .south }, Want{ .button = .east }, Want{ .button = .west }, Want{ .button = .north }, Want{ .button = .back }, Want{ .button = .start },
+    Want{ .button = .left_stick }, Want{ .button = .right_stick }, Want{ .button = .left_shoulder }, Want{ .button = .right_shoulder },
+    Want{ .button = .dpad_up }, Want{ .button = .dpad_down }, Want{ .button = .dpad_left }, Want{ .button = .dpad_right }];
+
+// One Joy-Con alone, held sideways: in the order of `Half`'s buttons
+// (bottom, right, left, top; SL, SR; L or R; minus or plus; the stick;
+// capture or home). A browser turns their names with it; the drivers here
+// keep the names it has upright.
+PAGE_LEFT := [Want{ .button = .south, .name = "Left"& }, Want{ .button = .east, .name = "Down"& }, Want{ .button = .west, .name = "Up"& }, Want{ .button = .north, .name = "Right"& },
+    Want{ .button = .left_shoulder, .name = "SL"& }, Want{ .button = .right_shoulder, .name = "SR"& }, Want{ .button = .back, .name = "L"& }, Want{ .button = .start, .name = "−"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Capture"& }];
+UPRIGHT_LEFT := [Want{ .button = .dpad_left, .name = "Left"& }, Want{ .button = .dpad_down, .name = "Down"& }, Want{ .button = .dpad_up, .name = "Up"& }, Want{ .button = .dpad_right, .name = "Right"& },
+    Want{ .button = .left_paddle2, .name = "SL"& }, Want{ .button = .right_paddle2, .name = "SR"& }, Want{ .button = .left_shoulder, .name = "L"& }, Want{ .button = .back, .name = "−"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .misc, .name = "Capture"& }];
+PAGE_RIGHT := [Want{ .button = .south, .name = "A"& }, Want{ .button = .east, .name = "X"& }, Want{ .button = .west, .name = "B"& }, Want{ .button = .north, .name = "Y"& },
+    Want{ .button = .left_shoulder, .name = "SL"& }, Want{ .button = .right_shoulder, .name = "SR"& }, Want{ .button = .back, .name = "R"& }, Want{ .button = .start, .name = "+"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Home"& }];
+UPRIGHT_RIGHT := [Want{ .button = .east, .name = "A"& }, Want{ .button = .north, .name = "X"& }, Want{ .button = .south, .name = "B"& }, Want{ .button = .west, .name = "Y"& },
+    Want{ .button = .left_paddle, .name = "SL"& }, Want{ .button = .right_paddle, .name = "SR"& }, Want{ .button = .right_shoulder, .name = "R"& }, Want{ .button = .start, .name = "+"& }, Want{ .button = .right_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Home"& }];
+
+half_buttons := proc(left: bool) -> *[]Want {
+    if left { return PAGE_LEFT&[..] if kit.WEB else UPRIGHT_LEFT&[..] }
+    return PAGE_RIGHT&[..] if kit.WEB else UPRIGHT_RIGHT&[..];
+};
+
+// Half a pad: a Joy-Con alone.
+is_half := proc(p: *media.Gamepad) -> bool { return p*.kind == .joycon_left or p*.kind == .joycon_right };
+
+wanted := proc(p: *media.Gamepad) -> *[]Want {
+    switch p*.kind {
+        // (all but the last: it often stays with the system)
+        .joycon_left do { return half_buttons(true)[0..9] }
+        .joycon_right do { return half_buttons(false)[0..9] }
+        else { return WHOLE&[..] }
+    }
+};
+
+// Whether the pad has this trigger (0 left, 1 right).
+has_trigger := proc(p: *media.Gamepad, side: usize) -> bool {
+    return !(p*.kind == .joycon_right and side == 0) and !(p*.kind == .joycon_left and side == 1);
+};
+
+// A Joy-Con's stick as it is held: sideways.
+half_stick := proc(p: *media.Gamepad) -> [2]f32 {
+    if kit.WEB { return [p.axis(.left_x), p.axis(.left_y)] }
+    if p*.kind == .joycon_left { return [p.axis(.left_y), -p.axis(.left_x)] }
+    return [-p.axis(.right_y), p.axis(.right_x)];
+};
+
+App.has_tried := proc(this: *Self, b: media.PadButton) -> bool {
+    return this*.tried[usize.from(media.PadButton.tag_of(b))];
+};
+
+// The buttons and triggers of `p` not seen working yet, by its own names
+// for them, into `waiting`; how many.
+App.still_to_press := proc(this: *mut Self, p: *media.Gamepad) -> usize {
+    a := std.heap.allocator;
+    t := this*.waiting mut&;
+    t.clear();
+    left: usize = 0;
+    for b: in wanted(p) {
+        if this.has_tried(b*.button) { continue }
+        if left > 0 { _ = t.append(a, ", "&) }
+        _ = t.append(a, b*.name if b*.name.len > 0 else p.label(b*.button));
+        left += 1;
+    }
+    for far: in this*.pulled&, axis: in [media.PadAxis{ .left_trigger }, media.PadAxis{ .right_trigger }], side: usize in 0.. {
+        if far* >= 0.95 or !has_trigger(p, side) { continue }
+        if left > 0 { _ = t.append(a, ", "&) }
+        _ = t.append(a, p.axis_label(axis));
+        left += 1;
+    }
+    return left;
+};
+
+// How the check of this pad goes, under its picture: what is left to
+// press, and a report to paste somewhere.
+App.check := proc(this: *mut Self, u: *mut ui.Ui, p: *media.Gamepad) {
+    s := this*.shell mut&;
+    all := wanted(p).len + (1 if is_half(p) else 2);
+    left := this.still_to_press(p);
+    u.row(.{ .width = .grow, .align_y = .center, .gap = 12.0, .padding = ui.Insets.all(6.0) }, proc() {
+        u.column(.{ .width = .grow, .gap = 3.0 }, proc() {
+            if left == 0 {
+                u.heading("Every button and trigger works");
+            } else {
+                u.heading(f"{all - left} of {all} work");
+                u.paragraph(f"Still to press: {this*.waiting.text}");
+            }
+        });
+        if u.button("Copied" if s*.now - this*.copied_at < 1.5 else "Copy a report") { this.copy_report(p, all, left) }
+    });
+};
+
+// What the check found, as text on the clipboard.
+App.copy_report := proc(this: *mut Self, p: *media.Gamepad, all: usize, left: usize) {
+    a := std.heap.allocator;
+    r: String = .{ };
+    defer r mut&.drop(a);
+    _ = r mut&.print(a, f"{p.name()#s}");
+    if p*.vendor != 0 { _ = r mut&.print(a, f" ({p*.vendor#04x}:{p*.product#04x})") }
+    _ = r mut&.print(a, f"\nButtons and triggers: {all - left} of {all} work\n");
+    if left > 0 { _ = r mut&.print(a, f"Not seen working: {this*.waiting.text}\n") }
+    for st: in this*.sticks&, side: in ["Left"&, "Right"&], i: usize in 0.. {
+        if is_half(p) and i != (0 if kit.WEB or p*.kind == .joycon_left else 1) { continue }
+        if st*.rest? => off: { _ = r mut&.print(a, f"{side} stick at rest: {off * 100.0#.0f}% off centre\n") }
+    }
+    if this*.shell.win mut&.set_clipboard(r.text) == .ok { this*.copied_at = this*.shell.now }
+};
+
 COLOURS: [6]u32 = [0x3d6dff, 0xff3b5c, 0x29d17a, 0xffb020, 0xb062ff, 0xffffff];
 EFFECTS: [4]*str = ["Off"&, "Resistance"&, "Weapon"&, "Vibration"&];
 
@@ -315,15 +458,15 @@ extras := proc(this: *mut App, u: *mut ui.Ui, p: *media.Gamepad) {
     s := this*.shell mut&;
     can := p*.can;
     if !can.motion and !can.light and !can.player_lights and !can.trigger_effects and !can.hd_rumble { return }
-    u.row(.{ .width = .grow, .height = .{ .fixed = 192.0 }, .gap = 16.0 }, proc() {
+    s.panels(.{ .width = .grow, .height = .fit if s.narrow() else .{ .fixed = 192.0 }, .gap = 16.0 }, proc() {
         if can.motion {
-            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+            u.box(kit.card(.{ .width = .grow, .height = s.fill(192.0), .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                 u.heading("Motion");
                 this*.motion_box = s.place("motion"&, .{ .width = .grow, .height = .grow });
             });
         }
         if can.light or can.player_lights {
-            u.box(kit.card(.{ .width = .{ .fixed = 270.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+            u.box(kit.card(.{ .width = s.side(270.0), .height = .fit if s.narrow() else .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                 u.heading("Lights");
                 if can.light {
                     u.row(.{ .width = .grow, .height = .{ .fixed = 30.0 }, .gap = 8.0 }, proc() {
@@ -356,7 +499,7 @@ extras := proc(this: *mut App, u: *mut ui.Ui, p: *media.Gamepad) {
             });
         }
         if can.trigger_effects {
-            u.box(kit.card(.{ .width = .{ .fixed = 380.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+            u.box(kit.card(.{ .width = s.side(380.0), .height = .fit if s.narrow() else .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                 u.heading("Trigger feel");
                 u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
                     for e: in 0..EFFECTS.len {
@@ -389,7 +532,7 @@ extras := proc(this: *mut App, u: *mut ui.Ui, p: *media.Gamepad) {
                 }
             });
         } else if can.hd_rumble {
-            u.box(kit.card(.{ .width = .{ .fixed = 380.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+            u.box(kit.card(.{ .width = s.side(380.0), .height = .fit if s.narrow() else .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                 u.heading("HD rumble");
                 u.row(.{ .width = .grow, .gap = 8.0, .align_y = .center }, proc() {
                     u.label("Pitch");
@@ -508,19 +651,21 @@ draw_still := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     s := this*.shell&;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / s*.u.scale, tr.h / s*.u.scale);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .gamepad);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Gamepad");
     if pad? => p: {
-        _ = t&.bytes(64.0, 47.0, 13.0, .regular, L.dim, p.name());
+        kit.title(t&, tr.w / s*.u.scale - 130.0, .gamepad, "Gamepad"&, L.dim, f"{p.name()#s}");
         fresh := kit.clamp01(1.0 - f32.from(s*.now - this*.connected_at) / 1.5);
         kit.pill(t&, tr.w / s*.u.scale - 4.0, 28.0, "Connected"&, L.good, fresh);
     } else {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Waiting for a controller");
+        kit.title(t&, tr.w / s*.u.scale - 150.0, .gamepad, "Gamepad"&, L.dim, "Waiting for a controller");
         kit.pill(t&, tr.w / s*.u.scale - 4.0, 28.0, "Not connected"&, L.faint, 0.0);
     }
     if !this*.shaking {
         pc := this.stage(c);
-        body(pc&, 1.0 if pad != null else 0.35, style_of(pad));
+        if pad? => p: {
+            if is_half(p) { half_body(pc&, p*.kind == .joycon_left) } else { body(pc&, 1.0, style_of(pad)) }
+        } else {
+            body(pc&, 0.35, .xbox);
+        }
     }
 };
 
@@ -530,8 +675,13 @@ draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     pc := this.stage(c);
     style := style_of(pad);
     if pad? => p: {
-        if this*.shaking { body(pc&, 1.0, style) }
-        controller(this, pc&, p, style, 1.0);
+        if is_half(p) {
+            if this*.shaking { half_body(pc&, p*.kind == .joycon_left) }
+            half(this, pc&, p);
+        } else {
+            if this*.shaking { body(pc&, 1.0, style) }
+            controller(this, pc&, p, style, 1.0);
+        }
         if this*.shaking { waves(this, pc&, f32.from(s*.now)) }
     } else {
         idle := Pad0;
@@ -545,7 +695,12 @@ draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     st := s.rect_of(this*.sticks_box);
     sc := c.fit(st, st.w / k, st.h / k);
     w := st.w / k;
-    if pad? => p: {
+    one := (pad? orelse Pad0&);
+    if is_half(one) {
+        xy := half_stick(one);
+        i: usize = 0 if kit.WEB or one*.kind == .joycon_left else 1;
+        stick_plot(sc&, w * 0.5, 62.0, this*.sticks[i]&, xy[0], xy[1], one.down(.left_stick) or one.down(.right_stick), "Sideways"&);
+    } else if pad? => p: {
         stick_plot(sc&, w * 0.25, 62.0, this*.sticks[0]&, p.axis(.left_x), p.axis(.left_y), p.down(.left_stick), "Left"&);
         stick_plot(sc&, w * 0.75, 62.0, this*.sticks[1]&, p.axis(.right_x), p.axis(.right_y), p.down(.right_stick), "Right"&);
     } else {
@@ -562,8 +717,8 @@ draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
         rt = p.axis(.right_trigger);
     }
     shown := pad? orelse Pad0&;
-    kit.meter(tc&, 0.0, 0.0, tg.w / k, shown.axis_label(.left_trigger), lt);
-    kit.meter(tc&, 0.0, 32.0, tg.w / k, shown.axis_label(.right_trigger), rt);
+    if has_trigger(shown, 0) { kit.meter(tc&, 0.0, 0.0, tg.w / k, shown.axis_label(.left_trigger), lt) }
+    if has_trigger(shown, 1) { kit.meter(tc&, 0.0, 32.0 if has_trigger(shown, 0) else 0.0, tg.w / k, shown.axis_label(.right_trigger), rt) }
 
     if pad? => p: {
         // the battery, left of the "Connected" pill
@@ -650,6 +805,79 @@ controller := proc(this: *mut App, c: *Canvas, p: *media.Gamepad, style: Style, 
     guide(c, at.guide[0], at.guide[1], lit(.guide), alpha, style);
     small(c, at.back[0], at.back[1], lit(.back), alpha, style, .back);
     small(c, at.start[0], at.start[1], lit(.start), alpha, style, .start);
+};
+
+// ---- half a pad: a Joy-Con held sideways, its rail up
+
+half_sd := proc(x: f32, y: f32) -> f32 {
+    // flat along the rail, round below
+    round := kit.sd_box(x, y, 320.0, 150.0, 220.0, 130.0, 84.0);
+    return kit.maxf(round, kit.sd_box(x, y, 320.0, 200.0, 220.0, 80.0, 12.0));
+};
+
+// Where its stick and its four buttons are.
+half_places := proc(left: bool) -> [2]f32 {
+    if left { return [226.0, 372.0] }
+    return [330.0, 446.0];
+};
+
+half_body := proc(c: *Canvas, left: bool) {
+    tint := rgb(0x2f9fe0) if left else rgb(0xf0564a);
+    c.soft(80.0, 100.0, 560.0, 330.0, proc(x: f32, y: f32) -> f32 { return half_sd(x, y - 16.0) }, 26.0, rgba(0x00000090));
+    c.shape_fade(90.0, 110.0, 550.0, 290.0, half_sd, L.body_top.mix(tint, 0.55), L.body_bottom.mix(tint, 0.35));
+    c.edge(90.0, 110.0, 550.0, 290.0, half_sd, 1.6, L.body_edge.mix(tint, 0.6));
+    c.rect(130.0, 121.0, 380.0, 9.0, 3.0, L.well);          // the rail
+    well(c, half_places(left)[0], 204.0, 1.0);
+};
+
+half := proc(this: *mut App, c: *Canvas, p: *media.Gamepad) {
+    left := p*.kind == .joycon_left;
+    wants := half_buttons(left);
+    lit := proc(i: usize) -> f32 { return this*.light[usize.from(media.PadButton.tag_of(wants[i]*.button))] };
+    stick_x := half_places(left)[0];
+    face_x := half_places(left)[1];
+    xy := half_stick(p);
+    stick(c, stick_x, 204.0, xy[0], xy[1], lit(8), 1.0);
+    // the four: bottom, right, left, top
+    places: [4][2]f32 = [[0.0, 34.0], [36.0, 0.0], [-36.0, 0.0], [0.0, -34.0]];
+    for at: in places&, i: usize in 0.. {
+        cx := face_x + at[0]*;
+        cy := 204.0 + at[1]*;
+        v := lit(i);
+        if v > 0.0 { c.glow(cx, cy, 18.0, 16.0, L.accent.fade(0.55 * v)) }
+        c.circle(cx, cy, 18.0, L.part.mix(L.accent, v));
+        c.ring(cx, cy, 18.0, 1.4, L.part_edge.mix(L.accent, v));
+        mark := L.text.mix(rgb(0xffffff), v);
+        if left {
+            // arrows, turned with it: what is up when upright points left now
+            dx: f32 = 0.0 if i == 0 or i == 3 else 1.0 if i == 1 else -1.0;
+            dy: f32 = 0.0 if i == 1 or i == 2 else 1.0 if i == 0 else -1.0;
+            c.triangle(cx + dx * 7.0, cy + dy * 7.0, cx - dy * 6.5 - dx * 4.0, cy + dx * 6.5 - dy * 4.0, cx + dy * 6.5 - dx * 4.0, cy - dx * 6.5 - dy * 4.0, mark);
+        } else {
+            c.label(cx, cy, 15.0, .bold, mark, .center, wants[i]*.name*);
+        }
+    }
+    key := proc(x: f32, y: f32, w: f32, h: f32, name: *str, v: f32) {
+        if v > 0.0 { c.glow(x + w / 2.0, y + h / 2.0, h / 2.0, 14.0, L.accent.fade(0.5 * v)) }
+        c.rect(x, y, w, h, 7.0, L.part.mix(L.accent, v));
+        c.frame(x, y, w, h, 7.0, 1.4, L.part_edge.mix(L.accent, v));
+        c.label(x + w / 2.0, y + h / 2.0, 12.5, .bold, L.dim.mix(rgb(0xffffff), v), .center, name*);
+    };
+    // on the rail, then at the end that was its top
+    key(180.0, 86.0, 64.0, 28.0, "SL"&, lit(4));
+    key(396.0, 86.0, 64.0, 28.0, "SR"&, lit(5));
+    pull := p.axis(.left_trigger) if left else p.axis(.right_trigger);
+    if left {
+        key(52.0, 150.0, 42.0, 34.0, "L"&, lit(6));
+        key(52.0, 194.0, 42.0, 50.0, "ZL"&, pull);
+        small(c, 136.0, 160.0, lit(7), 1.0, .nintendo, .back);
+        small(c, 478.0, 236.0, lit(9), 1.0, .nintendo, .misc);
+    } else {
+        key(546.0, 150.0, 42.0, 34.0, "R"&, lit(6));
+        key(546.0, 194.0, 42.0, 50.0, "ZR"&, pull);
+        small(c, 516.0, 160.0, lit(7), 1.0, .nintendo, .start);
+        guide(c, 250.0, 236.0, lit(9), 1.0, .nintendo);
+    }
 };
 
 // The guide button: Xbox's big round one, PlayStation's and Nintendo's small
@@ -1043,6 +1271,12 @@ stick_plot := proc(c: *Canvas, cx: f32, cy: f32, s: *Stick, x: f32, y: f32, pres
     c.glow(px, py, 6.0, 8.0, col.fade(0.5));
     c.circle(px, py, 6.0, col);
     c.label(cx, cy + r + 16.0, 12.0, .regular, L.dim, .center, f"{name}  {x#+.2f}, {y#+.2f}");
+    // let go, a good stick comes back to the middle: past 8% it drifts,
+    // and a game that ignores less than that sees it move by itself
+    if s*.rest? => off: {
+        drifts := off > 0.08;
+        c.label(cx, cy + r + 34.0, 12.0, .bold, L.warn if drifts else L.good, .center, f"{"Drifts"& if drifts else "Rests"&} {off * 100.0#.0f}% off");
+    }
 };
 
 static app: App = undefined;

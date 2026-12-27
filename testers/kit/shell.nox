@@ -28,6 +28,7 @@ ui := import("../../../ui/ui.nox");
 canvas := import("canvas.nox");
 
 export {
+    web,
     Shell,
     Rect,
     Look,
@@ -266,6 +267,40 @@ same_cmd := proc(a: ui.Cmd, b: ui.Cmd) -> bool {
 // Draw the base again at the next frame (what is still changed).
 Shell.invalidate := proc(this: *mut Self) {
     this*.stale = true;
+};
+
+// Too narrow for panels side by side (a phone): the testers put them
+// under each other then.
+Shell.narrow := proc(this: *Self) -> bool {
+    return f32.from(this*.size[0]) < 720.0 * this*.u.scale;
+};
+
+// Panels side by side, or under each other in a narrow window.
+Shell.panels := proc(this: *mut Self, b: ui.Box, body: proc()) {
+    bb := b;
+    bb.direction = .column if this.narrow() else .row;
+    this*.u mut&.box(bb, body);
+};
+
+// The other way round: panels under each other beside a big one, side by
+// side when that one is above them.
+Shell.panels_beside := proc(this: *mut Self, b: ui.Box, body: proc()) {
+    bb := b;
+    bb.direction = .row if this.narrow() else .column;
+    this*.u mut&.box(bb, body);
+};
+
+// The width of a panel beside another: `w`, or all of a narrow window's.
+Shell.side := proc(this: *Self, w: f32) -> ui.Size {
+    if this.narrow() { return .grow }
+    return .{ .fixed = w };
+};
+
+// The height of a panel that fills what the window has left, `h` when
+// panels are under each other.
+Shell.fill := proc(this: *Self, h: f32) -> ui.Size {
+    if this.narrow() { return .{ .fixed = h } }
+    return .grow;
 };
 
 // The canvas on the base, in pixels: for what doesn't move (after `end_ui`

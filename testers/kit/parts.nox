@@ -11,6 +11,7 @@ export {
     card,
     icon_badge,
     pill,
+    title,
     meter,
     message,
     maxf,
@@ -37,7 +38,7 @@ card := proc(b: ui.Box) -> ui.Box {
     return c;
 };
 
-Icon := union { gamepad:, keyboard:, mouse:, window:, sound:, files:, joystick: };
+Icon := union { gamepad:, keyboard:, mouse:, window:, sound:, files:, joystick:, camera:, touch: };
 
 // The tester's badge: a rounded square in the accent colour, its picture in white.
 icon_badge := proc(c: *Canvas, x: f32, y: f32, size: f32, icon: Icon) {
@@ -102,6 +103,21 @@ icon_badge := proc(c: *Canvas, x: f32, y: f32, size: f32, icon: Icon) {
             i&.rect(9.0, 18.0, 30.0, 21.0, 3.5, w);
             i&.rect(9.0, 24.0, 30.0, 1.6, 0.0, blue.fade(0.35));
         }
+        .camera do {
+            // a body, its lens, the little light
+            blue := rgb(0x5f8df4);
+            i&.rect(18.0, 11.0, 12.0, 8.0, 2.5, w);
+            i&.rect(8.0, 15.0, 32.0, 22.0, 4.5, w);
+            i&.circle(24.0, 26.0, 7.5, blue);
+            i&.circle(24.0, 26.0, 4.0, w);
+            i&.circle(35.0, 20.0, 1.5, blue);
+        }
+        .touch do {
+            // a fingertip and the rings it makes
+            i&.ring(24.0, 19.0, 12.0, 1.8, w.fade(0.5));
+            i&.ring(24.0, 19.0, 7.5, 2.0, w.fade(0.8));
+            i&.rect(20.0, 15.5, 8.0, 25.0, 4.0, w);
+        }
         .joystick do {
             // a flight stick: its base, the stick leaning, the ball on top
             blue := rgb(0x5f8df4);
@@ -112,6 +128,45 @@ icon_badge := proc(c: *Canvas, x: f32, y: f32, size: f32, icon: Icon) {
             i&.rect(29.0, 34.0, 6.0, 2.0, 1.0, blue);
         }
     }
+};
+
+// The tester's name beside its badge and a line about it, in what
+// `width` leaves: a line too long for it goes on under itself.
+title := proc(c: *Canvas, width: f32, icon: Icon, name: *str, color: Color, line: Format) {
+    // beside wide buttons on a phone: the name alone, smaller if it must be
+    if width - 64.0 < c.measure(16.0, .bold, name) {
+        fits := 22.0 * width / c.measure(22.0, .bold, name);
+        size := fits if fits < 22.0 else 22.0;
+        c.label(0.0, 28.0, size, .bold, L.text, .left, name*);
+        return;
+    }
+    icon_badge(c, 0.0, 4.0, 48.0, icon);
+    buf: [512]u8 = undefined;
+    text: *[]u8 = line.write_to(buf mut&[..]).ok orelse ""&;
+    room := width - 64.0;
+    if c.measure(13.0, .regular, text) <= room {
+        _ = c.text(64.0, 26.0, 22.0, .bold, L.text, f"{name}");
+        _ = c.bytes(64.0, 47.0, 13.0, .regular, color, text);
+        return;
+    }
+    // the last space where the first line still fits
+    cut: usize = 0;
+    for b: in text, i: usize in 0.. {
+        if b* == ' ' {
+            if c.measure(12.0, .regular, text[0..i]) > room { break }
+            cut = i;
+        }
+    }
+    from: usize = cut + 1 if cut > 0 else 0;
+    if cut == 0 or c.measure(12.0, .regular, text[from..]) > room {
+        fits := 22.0 * room / c.measure(22.0, .bold, name);
+        size := fits if fits < 22.0 else 22.0;
+        c.label(64.0, 28.0, size, .bold, L.text, .left, name*);
+        return;
+    }
+    _ = c.text(64.0, 20.0, 20.0, .bold, L.text, f"{name}");
+    _ = c.bytes(64.0, 37.0, 12.0, .regular, color, text[0..cut]);
+    _ = c.bytes(64.0, 52.0, 12.0, .regular, color, text[from..]);
 };
 
 // A status pill whose right end is at x: a dot of `color` and the text.
@@ -147,6 +202,13 @@ meter := proc(c: *Canvas, x: f32, y: f32, w: f32, name: *str, v: f32) {
 message := proc(c: *Canvas, cx: f32, cy: f32, title: *str, body: *str) {
     w := maxf(c.measure(20.0, .bold, title), c.measure(14.0, .regular, body)) + 56.0;
     h: f32 = 92.0;
+    // smaller where it would stick out of its picture
+    if cx > 0.0 and w > 2.0 * cx and w > 60.0 {
+        z := 2.0 * cx / w;
+        v := c.view(cx, cy, z);
+        message(v&, 0.0, 0.0, title, body);
+        return;
+    }
     c.shadow(cx - w / 2.0, cy - h / 2.0 + 8.0, w, h, 18.0, 24.0, rgba(0x00000080));
     c.rect(cx - w / 2.0, cy - h / 2.0, w, h, 18.0, rgba(0x1d222ef2));
     c.frame(cx - w / 2.0, cy - h / 2.0, w, h, 18.0, 1.0, L.card_edge);

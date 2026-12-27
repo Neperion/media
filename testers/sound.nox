@@ -216,6 +216,7 @@ Synth.render := proc(this: *mut Self, block: *mut []f32) {
 // ---------------------------------------------------------------- the app
 
 WAVES := ["Sine"&, "Square"&, "Saw"&, "Triangle"&, "Noise"&];
+WAVES_SHORT := ["Sin"&, "Sqr"&, "Saw"&, "Tri"&, "Noise"&];
 FIRST_NOTE: u32 = 60;       // C4
 NOTES := 24;
 
@@ -280,6 +281,7 @@ App.step := proc(this: *mut Self) -> bool {
         switch e* {
             .key => k: do {
                 if k.repeat { continue }
+                if k.down and k.key == .enter { this*.listening = !this*.listening }     // the microphone
                 n := media.Key.tag_of(k.key);
                 for m: in KEYMAP& {
                     if u16.from(m[0]*) == n { this.note(u32.from(m[1]*), k.down) }
@@ -423,15 +425,15 @@ App.test := proc(this: *mut Self, pan: usize) {
 
 describe := proc(this: *mut App, u: *mut ui.Ui) {
     s := this*.shell mut&;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
         });
-        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
+        u.box(kit.card(.{ .width = .grow, .height = s.fill(110.0), .padding = ui.Insets.all(16.0) }), proc() {
             this*.scope_box = s.place("scope"&, .{ .width = .grow, .height = .grow });
         });
-        u.row(.{ .width = .grow, .gap = 16.0 }, proc() {
-            u.box(kit.card(.{ .width = .{ .fixed = 430.0 }, .height = .{ .fixed = 176.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+        s.panels(.{ .width = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = s.side(430.0), .height = .{ .fixed = 176.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                 u.heading("Speakers");
                 u.row(.{ .width = .grow, .height = .grow, .gap = 10.0 }, proc() {
                     names := ["left"&, "both"&, "right"&];
@@ -442,13 +444,13 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                     }
                 });
             });
-            u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 176.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .{ .fixed = 176.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0, .scroll_x = s.narrow() }), proc() {
                 u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() {
                     u.heading("Tone");
                     u.spacer();
                     _ = u.checkbox("Playing", this*.tone mut&);
                 });
-                _ = u.tabs("wave"&, WAVES&[..], this*.wave mut&);
+                _ = u.tabs("wave"&, WAVES_SHORT&[..] if s.narrow() else WAVES&[..], this*.wave mut&);
                 u.row(.{ .width = .grow, .gap = 10.0, .align_y = .center }, proc() {
                     u.box(.{ .width = .{ .fixed = 60.0 } }, proc() { u.label("Pitch") });
                     _ = u.slider("pitch"&, this*.pitch mut&, 0.0, 1.0);
@@ -463,8 +465,8 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 });
             });
         });
-        u.row(.{ .width = .grow, .gap = 16.0 }, proc() {
-            u.box(kit.card(.{ .width = .{ .fixed = 330.0 }, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+        s.panels(.{ .width = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = s.side(330.0), .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                 u.row(.{ .width = .grow, .align_y = .center }, proc() {
                     u.heading("Mixer");
                     u.spacer();
@@ -491,7 +493,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 });
                 this*.ear_box = s.place("ear"&, .{ .width = .grow, .height = .grow });
             });
-            u.box(kit.card(.{ .width = .{ .fixed = 300.0 }, .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 4.0 }), proc() {
+            u.box(kit.card(.{ .width = s.side(300.0), .height = .{ .fixed = 150.0 }, .padding = ui.Insets.all(16.0), .gap = 4.0 }), proc() {
                 u.heading("Devices");
                 // two of each (the default first), and how many more
                 more: usize = 0;
@@ -652,13 +654,11 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     k := s*.u.scale;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / k, tr.h / k);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .sound);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Sound");
     if this*.speakers != null {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "48,000 samples a second, two channels. Play the piano with the mouse or the keys A to ' (and W, E, T... for black keys).");
-        kit.pill(t&, tr.w / k - 4.0, 28.0, "Speakers ready"&, L.good, 0.0);
+        kit.title(t&, tr.w / k - (90.0 if s.narrow() else 150.0), .sound, "Sound"&, L.dim, "Play the piano with the mouse or the keys A to ' (W, E, T... for the black ones).");
+        kit.pill(t&, tr.w / k - 4.0, 28.0, "Ready"& if s.narrow() else "Speakers ready"&, L.good, 0.0);
     } else {
-        _ = t&.bytes(64.0, 47.0, 13.0, .regular, L.bad, this*.problem&[0..this*.problem_len]);
+        kit.title(t&, tr.w / k - 120.0, .sound, "Sound"&, L.bad, f"{this*.problem&[0..this*.problem_len]#s}");
         kit.pill(t&, tr.w / k - 4.0, 28.0, "No sound"&, L.bad, 0.0);
     }
 };
@@ -704,7 +704,7 @@ draw_ear := proc(this: *mut App, c: *Canvas) {
         return;
     }
     if this*.microphone == null {
-        p&.label(mw / 2.0, h / 2.0 + 4.0, 12.0, .regular, L.dim, .center, "Tick Listening to hear the microphone");
+        p&.label(mw / 2.0, h / 2.0 + 4.0, 12.0, .regular, L.dim, .center, "Tick Listening, or press Enter");
         this*.mic_peak = 0.0;
         return;
     }

@@ -232,11 +232,11 @@ base_name := proc(path: *[]u8) -> *[]u8 {
 
 describe := proc(this: *mut App, u: *mut ui.Ui) {
     s := this*.shell mut&;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
         });
-        u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() {
+        u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0, .wrap = true }, proc() {
             if u.button_primary("Open files…") { this.ask(.open) }
             if u.button("Open a folder…") { this.ask(.folder) }
             if u.button("Save as…") { this.ask(.save) }
@@ -248,8 +248,8 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
             }
             this*.status_box = s.place("status"&, .{ .width = .grow, .height = .{ .fixed = 32.0 } });
         });
-        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
-            u.box(kit.card(.{ .width = .{ .fixed = 320.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = s.side(320.0), .height = s.fill(170.0), .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                 u.heading("Dropped or chosen");
                 this*.list_box = s.place("list"&, .{ .width = .grow, .height = .grow });
             });
@@ -265,9 +265,7 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     k := s*.u.scale;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / k, tr.h / k);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .files);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Files");
-    _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Drag files or text onto the window, or open them. The first picture shows: PNG, JPEG, GIF, BMP, QOI.");
+    kit.title(t&, tr.w / k, .files, "Files"&, L.dim, "Drop files or text here, or open them. The first picture is shown.");
 };
 
 draw_moving := proc(this: *mut App, c: *Canvas) {

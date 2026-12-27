@@ -156,6 +156,7 @@ App := struct {
     // the pictures' boxes
     title_box: u32 = 0,
     board_box: u32 = 0,
+    most: u32 = 0,              // keys held at once, the most so far
     text_box: u32 = 0,
     last_box: u32 = 0,
 };
@@ -204,6 +205,12 @@ App.on_key := proc(this: *mut Self, k: media.KeyEvent) {
     this*.held[n] = k.down;
     if k.down {
         this*.last = k;
+        down: u32 = 0;
+        for h: in this*.held& { if h* { down += 1 } }
+        if down > this*.most {
+            this*.most = down;
+            this*.shell mut&.invalidate();
+        }
         if !this*.tested[n] {
             this*.tested[n] = true;
             this*.shell mut&.invalidate();
@@ -277,26 +284,34 @@ App.tested_count := proc(this: *Self) -> (u32, u32) {
 
 // ---------------------------------------------------------------- UI
 
+// The keyboard's layout, and forgetting what was tested.
+App.controls := proc(this: *mut Self, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.box(.{ .width = .{ .fixed = 150.0 } }, proc() {
+        if u.tabs("layout"&, LAYOUTS&[..], this*.layout mut&) { s.invalidate() }
+    });
+    if u.button("Start again") {
+        this*.tested = [false].repeat(KEYS);
+        this*.learned = [0].repeat(KEYS);
+        this*.typed_len = 0;
+        this*.most = 0;
+        this*.last = null;
+        s.invalidate();
+    }
+};
+
 describe := proc(this: *mut App, u: *mut ui.Ui) {
     s := this*.shell mut&;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
-            u.box(.{ .width = .{ .fixed = 150.0 } }, proc() {
-                if u.tabs("layout"&, LAYOUTS&[..], this*.layout mut&) { s.invalidate() }
-            });
-            if u.button("Start again") {
-                this*.tested = [false].repeat(KEYS);
-                this*.learned = [0].repeat(KEYS);
-                this*.typed_len = 0;
-                this*.last = null;
-                s.invalidate();
-            }
+            if !s.narrow() { this.controls(u) }
         });
-        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(18.0) }), proc() {
+        if s.narrow() { u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() { this.controls(u) }) }
+        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(8.0 if s.narrow() else 18.0) }), proc() {
             this*.board_box = s.place("board"&, .{ .width = .grow, .height = .grow });
         });
-        u.row(.{ .width = .grow, .height = .{ .fixed = 150.0 }, .gap = 16.0 }, proc() {
+        s.panels(.{ .width = .grow, .height = .{ .fixed = 276.0 if s.narrow() else 150.0 }, .gap = 16.0 }, proc() {
             u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                 u.row(.{ .width = .grow, .align_y = .center }, proc() {
                     u.heading("Typed");
@@ -305,7 +320,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 });
                 this*.text_box = s.place("typed"&, .{ .width = .grow, .height = .grow });
             });
-            u.box(kit.card(.{ .width = .{ .fixed = 420.0 }, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
+            u.box(kit.card(.{ .width = s.side(420.0), .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
                 this*.last_box = s.place("last"&, .{ .width = .grow, .height = .grow });
             });
         });
@@ -323,15 +338,14 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     k := s*.u.scale;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / k, tr.h / k);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .keyboard);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Keyboard");
+    tw := tr.w / k;
     (done:, total:) = this.tested_count();
     if done == 0 {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Press any key. Keys light up while held and stay marked once tested.");
+        kit.title(t&, tw, .keyboard, "Keyboard"&, L.dim, "Press any key. Keys light up while held and stay marked once tested.");
     } else if done == total {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.good, f"All {total} keys tested");
+        kit.title(t&, tw, .keyboard, "Keyboard"&, L.good, f"All {total} keys tested");
     } else {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, f"{done} of {total} keys tested");
+        kit.title(t&, tw, .keyboard, "Keyboard"&, L.dim, f"{done} of {total} keys tested, at most {this*.most} held at once");
     }
     b := board(this, c);
     for list: in this.caps()& {

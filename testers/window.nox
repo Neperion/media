@@ -30,6 +30,8 @@ Happening := struct {
 
 App := struct {
     shell: kit.Shell,
+    colour: ?usize = null,          // of COLOURS, filling the screen
+    tallest: u32 = 0,               // the window's height while it does
     full: bool = false,
     focused: bool = true,
     title: String = .{ },
@@ -67,9 +69,55 @@ App.note := proc(this: *mut Self, f: Format, color: Color) {
     this*.log_at = (this*.log_at + 1) % LOG;
 };
 
+// One plain colour after another over the whole screen: a pixel that
+// stays dark on all of them is dead, one with a colour of its own stuck.
+COLOURS: [5]Color = [rgb(0xffffff), rgb(0x000000), rgb(0xff0000), rgb(0x00ff00), rgb(0x0000ff)];
+
+App.show_colours := proc(this: *mut Self) {
+    this*.colour = 0;
+    this*.tallest = 0;
+    if !this*.full { this.toggle_full() }
+};
+
+App.end_colours := proc(this: *mut Self) {
+    this*.colour = null;
+    if this*.full { this.toggle_full() }
+    this*.shell mut&.invalidate();
+};
+
+// What happens while a colour shows: a click or a key for the next one,
+// Escape (or the system leaving fullscreen) for the end.
+App.colour_event := proc(this: *mut Self, e: media.Event) {
+    now := this*.colour? orelse return;
+    next := false;
+    switch e {
+        .button => b: do { next = b.down }
+        .key => k: do {
+            if k.down and k.key == .escape {
+                this.end_colours();
+                return;
+            }
+            next = k.down and !k.repeat;
+        }
+        .resized => r: do {
+            if r[1] < this*.tallest {
+                this.end_colours();
+                return;
+            }
+            this*.tallest = r[1];
+        }
+        else { }
+    }
+    if next { this*.colour = (now + 1) % COLOURS.len }
+};
+
 App.step := proc(this: *mut Self) -> bool {
     s := this*.shell mut&;
     for e: in s.poll() {
+        if this*.colour != null {
+            this.colour_event(e*);
+            continue;
+        }
         switch e* {
             .resized => r: do {
                 this*.resizes += 1;
@@ -120,6 +168,14 @@ App.step := proc(this: *mut Self) -> bool {
     }
     newest := this*.log[(this*.log_at + LOG - 1) % LOG].t;
     s*.animate = s*.now - newest < 61.0;     // ("2 s ago" counts up)
+    if this*.colour? => i: {
+        if s.wants_frame() {
+            c := s.frame();
+            c&.wash(0.0, f32.from(s*.size[1]), COLOURS[i], COLOURS[i]);
+            s.present();
+        }
+        return s.next();
+    }
     if s.wants_frame() {
         u := s.begin_ui();
         describe(this, u);
@@ -308,14 +364,15 @@ App.toggle_full := proc(this: *mut Self) {
 describe := proc(this: *mut App, u: *mut ui.Ui) {
     s := this*.shell mut&;
     a := std.heap.allocator;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
-            if u.button_primary("Leave fullscreen (F11)" if this*.full else "Fullscreen (F11)") { this.toggle_full() }
+            if u.button("Colours") { this.show_colours() }
+            if u.button_primary("Leave" if this*.full else "Fullscreen" if s.narrow() else "Fullscreen (F11)") { this.toggle_full() }
         });
-        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
-            u.column(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
-                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0) }), proc() {
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.column(.{ .width = .grow, .height = .fit if s.narrow() else .grow, .gap = 16.0 }, proc() {
+                u.box(kit.card(.{ .width = .grow, .height = s.fill(200.0), .padding = ui.Insets.all(20.0) }), proc() {
                     this*.size_box = s.place("size"&, .{ .width = .grow, .height = .grow });
                 });
                 u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
@@ -348,7 +405,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                         u.label(f"Power: {state}");
                     }
                     u.label(f"Languages: {(*str).from_unchecked(this*.langs&[0..this*.langs_len])}");
-                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                    u.row(.{ .width = .grow, .gap = 6.0, .wrap = true }, proc() {
                         if u.button_styled("See-through", u*.theme.primary if this*.faded else u*.theme.button) {
                             this*.faded = !this*.faded;
                             s*.win mut&.set_opacity(0.75 if this*.faded else 1.0);
@@ -357,7 +414,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                         if u.button("Message box") { this.ask() }
                         if u.button_styled("Own pointer", u*.theme.primary if this*.picture else u*.theme.button) { this.toggle_picture() }
                     });
-                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                    u.row(.{ .width = .grow, .gap = 6.0, .wrap = true }, proc() {
                         if u.button_styled("Tray icon", u*.theme.primary if this*.tray else u*.theme.button) {
                             if this*.tray {
                                 _ = s*.win mut&.set_tray(null);
@@ -374,7 +431,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                     this*.log_box = s.place("log"&, .{ .width = .grow, .height = .grow });
                 });
             });
-            u.column(.{ .width = .{ .fixed = 330.0 }, .height = .grow, .gap = 16.0 }, proc() {
+            u.column(.{ .width = s.side(330.0), .height = .fit if s.narrow() else .grow, .gap = 16.0 }, proc() {
                 u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                     u.heading("Title");
                     u.caption("Enter sets it.");
@@ -385,12 +442,12 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 });
                 u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                     u.heading("Window");
-                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                    u.row(.{ .width = .grow, .gap = 6.0, .wrap = true }, proc() {
                         if u.button("Minimize") { s*.win mut&.minimize() }
                         if u.button("Maximize") { s*.win mut&.maximize() }
                         if u.button("Restore") { s*.win mut&.restore() }
                     });
-                    u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                    u.row(.{ .width = .grow, .gap = 6.0, .wrap = true }, proc() {
                         if u.button_styled("Borderless", u*.theme.primary if this*.borderless else u*.theme.button) {
                             this*.borderless = !this*.borderless;
                             s*.win mut&.set_borderless(this*.borderless);
@@ -407,7 +464,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                     });
                     if u.button("Flash in 3 s (switch away)") { this*.flash_at = s*.now + 3.0 }
                 });
-                u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+                u.box(kit.card(.{ .width = .grow, .height = s.fill(240.0), .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
                     u.heading("Clipboard");
                     u.caption("Copy or paste through the system.");
                     _ = u.text_field("clip"&, this*.clip mut&);
@@ -455,9 +512,7 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     k := s*.u.scale;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / k, tr.h / k);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .window);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Window");
-    _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Resize it, move it to another screen, go fullscreen. The marks in the corners sit on its edges.");
+    kit.title(t&, tr.w / k, .window, "Window"&, L.dim, "The marks sit on its edges. Colours finds dead pixels.");
     // what was pasted
     pr := s.rect_of(this*.paste_box);
     if pr.w > 0.0 {
@@ -511,7 +566,8 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
     pw := s*.size[0];
     ph := s*.size[1];
     cy := h / 2.0 - 30.0;
-    p&.label(w / 2.0, cy, 56.0, .bold, L.text, .center, f"{pw} × {ph}");
+    roomy := w > 420.0;
+    p&.label(w / 2.0, cy, 56.0 if roomy else 32.0, .bold, L.text, .center, f"{pw} × {ph}");
     p&.label(w / 2.0, cy + 46.0, 14.0, .regular, L.dim, .center, "pixels drawn");
     nw := f32.from(pw) / k;
     nh := f32.from(ph) / k;
@@ -519,21 +575,29 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
     chips: [3][48]u8 = undefined;
     texts: [3]*str = [
         f"Scale {pct}%".write_to(chips[0] mut&[..]).ok orelse ""&,
-        f"{nw#.0f} × {nh#.0f} normal pixels".write_to(chips[1] mut&[..]).ok orelse ""&,
-        ("Focused"& if this*.focused else "In the background"&),
+        f"{nw#.0f} × {nh#.0f}{" normal pixels"& if roomy else ""&}".write_to(chips[1] mut&[..]).ok orelse ""&,
+        ("Focused"& if this*.focused else "In the background"& if roomy else "Behind"&),
     ];
     colors: [3]Color = [L.warn, L.accent, L.good if this*.focused else L.faint];
     total: f32 = 0.0;
-    for t: in texts& { total += p&.measure(13.0, .bold, t*) + 34.0 + 10.0 }
+    // (narrow: without the middle one, the size again)
+    for t: in texts&, i: usize in 0.. {
+        if i == 1 and !roomy { continue }
+        total += p&.measure(13.0, .bold, t*) + 34.0 + 10.0;
+    }
     x := w / 2.0 - (total - 10.0) / 2.0;
-    for t: in texts&, col: in colors& {
+    for t: in texts&, col: in colors&, i: usize in 0.. {
+        if i == 1 and !roomy { continue }
         cw := p&.measure(13.0, .bold, t*) + 34.0;
         kit.pill(p&, x + cw, cy + 88.0, t*, col*, 0.0);
         x += cw + 10.0;
     }
-    // single device pixels: lines and a checkerboard (grey when blurred)
-    patch := c.view(r.x + r.w - 96.0 * k - 8.0 * k, r.y + 8.0 * k, 1.0);
-    size := i32.from(88.0 * k);
+    // single device pixels: lines and a checkerboard (grey when blurred),
+    // smaller and in the corner where there's little room
+    side: f32 = 88.0 if roomy else 28.0;
+    inset: f32 = 8.0 if roomy else 0.0;
+    patch := c.view(r.x + r.w - (side + inset * 2.0) * k, r.y + inset * k, 1.0);
+    size := i32.from(side * k);
     stride := usize.from(s*.size[0]);
     ox := i32.from(patch.ox);
     oy := i32.from(patch.oy);
@@ -547,7 +611,7 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
             c*.pixels[usize.from(py) * stride + usize.from(px)]* = 0xe8ecf4 if on else 0x101318;
         }
     }
-    p&.label(w - 52.0, 112.0, 11.0, .regular, L.faint, .center, "pixel test");
+    if roomy { p&.label(w - 52.0, 112.0, 11.0, .regular, L.faint, .center, "pixel test") }
     // what happened lately, the newest first
     lr := s.rect_of(this*.log_box);
     lc := c.fit(lr, lr.w / k, lr.h / k);

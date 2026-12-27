@@ -1,0 +1,236 @@
+// Pictures: one picture in several formats, each file read again when it
+// is picked: its size, how long that took, and what the format lost. The
+// wheel zooms, a drag moves. Drop a picture to see it.
+//
+//     nox run site/demos/pictures.nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../../media.nox");
+ui := import("../../../ui/ui.nox");
+kit := import("../../testers/kit/kit.nox");
+list := import("list.nox");
+
+image := media.image;
+Canvas := kit.Canvas;
+L := kit.LOOK;
+
+PNG := builtin.read_file("assets/evening.png");
+JPEG := builtin.read_file("assets/evening.jpg");
+JPEG_SMALL := builtin.read_file("assets/evening-small.jpg");
+WEBP := builtin.read_file("assets/evening.webp");
+
+YOURS := 7;                 // the row of a picture dropped here
+
+App := struct {
+    shell: kit.Shell,
+    rows: [8]list.Row,
+    files: [8]*[]u8,
+    count: usize = 7,
+    chosen: usize = 3,
+    original: image.Image,          // of the first rows
+    shown: ?image.Image = null,
+    lost: ?image.Image = null,      // the difference from the original, 8 times
+    took: f64 = 0.0,                // seconds to read it
+    problem: ?*str = null,
+    show_lost: bool = false,
+    zoom: f32 = 1.0,                // 1: all of it fits
+    centre: [2]f32 = [0.5, 0.5],    // the picture's point in the middle
+    held: bool = false,
+    mouse: [2]f32 = [0.0, 0.0],
+    boxes: [8]u32 = [0].repeat(8),
+    title_box: u32 = 0,
+    view_box: u32 = 0,
+};
+
+App.pick := proc(this: *mut Self, which: usize) {
+    a := std.heap.allocator;
+    if this*.shown mut&*? => old: { copy := old; copy mut&.drop(a) }
+    if this*.lost mut&*? => old: { copy := old; copy mut&.drop(a) }
+    this*.shown = null;
+    this*.lost = null;
+    this*.problem = null;
+    this*.chosen = which;
+    start := media.seconds();
+    switch image.decode(a, this*.files[which]) {
+        .ok => pic: do { this*.shown = pic }
+        .err => why: do { this*.problem = why.describe() }
+    }
+    this*.took = media.seconds() - start;
+    this*.shell mut&.invalidate();
+};
+
+// The difference from the original, made visible.
+App.compare := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    pic := this*.shown? orelse return;
+    if this*.lost != null or this*.chosen == YOURS { return }
+    out := image.Image.new(a, pic.width, pic.height).ok orelse return;
+    far := proc(x: u8, y: u8) -> u8 {
+        d := u32.from(x) - u32.from(y) if x > y else u32.from(y) - u32.from(x);
+        return u8.from(std.math.min(d * 8, 255));
+    };
+    for o: in out.pixels, p: in pic.pixels, q: in this*.original.pixels {
+        o* = .{ .r = far(p*.r, q*.r), .g = far(p*.g, q*.g), .b = far(p*.b, q*.b), .a = 255 };
+    }
+    this*.lost = out;
+};
+
+App.move := proc(this: *mut Self, zoom: f32, x: f32, y: f32) {
+    this*.zoom = std.math.clamp(zoom, 1.0, 40.0);
+    half := 0.5 / this*.zoom;
+    this*.centre = [std.math.clamp(x, half, 1.0 - half), std.math.clamp(y, half, 1.0 - half)];
+};
+
+// Zooms `times`, the picture's point under the pointer staying there.
+App.zoom_at := proc(this: *mut Self, times: f32) {
+    p := this.placed();
+    fx := std.math.clamp((this*.mouse[0] - p.x) / p.w, 0.0, 1.0);
+    fy := std.math.clamp((this*.mouse[1] - p.y) / p.h, 0.0, 1.0);
+    z := std.math.clamp(this*.zoom * times, 1.0, 40.0);
+    k := this*.zoom / z;
+    this.move(z, fx + (this*.centre[0] - fx) * k, fy + (this*.centre[1] - fy) * k);
+};
+
+// Where the whole picture would be drawn, in pixels.
+App.placed := proc(this: *Self) -> kit.Rect {
+    r := this*.shell&.rect_of(this*.view_box);
+    pic := this*.shown? orelse return r;
+    w := f32.from(pic.width);
+    h := f32.from(pic.height);
+    z := kit.minf(r.w / w, r.h / h) * this*.zoom;
+    return .{ .x = r.x + r.w / 2.0 - this*.centre[0] * w * z, .y = r.y + r.h / 2.0 - this*.centre[1] * h * z, .w = w * z, .h = h * z };
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .wheel => w: do {
+                if s.rect_of(this*.view_box).contains(this*.mouse[0], this*.mouse[1]) { this.zoom_at(1.3 if w.dy > 0.0 else 1.0 / 1.3) }
+            }
+            .button => b: do {
+                this*.mouse = [b.x, b.y];
+                if b.button == .left { this*.held = b.down and s.rect_of(this*.view_box).contains(b.x, b.y) }
+            }
+            .motion => m: do {
+                if this*.held {
+                    p := this.placed();
+                    this.move(this*.zoom, this*.centre[0] - (m.x - this*.mouse[0]) / p.w, this*.centre[1] - (m.y - this*.mouse[1]) / p.h);
+                }
+                this*.mouse = [m.x, m.y];
+            }
+            .drop do { this.take() }
+            .chosen => got: do { if got { this.take() } }
+            else { }
+        }
+    }
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+// A picture given to the program, on a row of its own.
+App.take := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    if this*.shell.win mut&.files().paths.len == 0 { return }
+    bytes := this*.shell.win mut&.read_file(0, a).ok orelse return;
+    if this*.count > YOURS { a.free(this*.files[YOURS]) }
+    this*.files[YOURS] = bytes;
+    this*.rows[YOURS] = .{ .name = "Yours"&, .bytes = bytes.len };
+    this*.count = YOURS + 1;
+    this.move(1.0, 0.5, 0.5);
+    this.pick(YOURS);
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 8.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            if u.button("Open yours…") {
+                filters := [media.FileFilter{ .name = "Pictures"&, .patterns = "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.qoi;*.tga;*.ico;*.cur;*.hdr"& }];
+                _ = s*.win mut&.choose_file(.{ .title = "Open a picture"&, .filters = filters& });
+            }
+        });
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(1.0) }), proc() {
+                this*.view_box = s.place("view"&, .{ .width = .grow, .height = .grow });
+            });
+            u.box(kit.card(.{ .width = s.side(270.0), .height = .fit if s.narrow() else .grow, .padding = ui.Insets.all(12.0), .gap = 10.0 }), proc() {
+                if list.describe(s, this*.rows&[0..this*.count], this*.boxes mut&[0..])? => which: { this.pick(which) }
+                u.row(.{ .width = .grow, .align_y = .center, .gap = 8.0, .wrap = true }, proc() {
+                    if u.button("−") { this.move(this*.zoom / 1.5, this*.centre[0], this*.centre[1]) }
+                    if u.button("+") { this.move(this*.zoom * 1.5, this*.centre[0], this*.centre[1]) }
+                    if u.button("All of it") { this.move(1.0, 0.5, 0.5) }
+                });
+                if this*.chosen != YOURS { _ = u.checkbox("What was lost", this*.show_lost mut&) }
+            });
+        });
+    });
+};
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    ms := this*.took * 1000.0;
+    if this*.problem? => why: {
+        kit.title(t&, tr.w / k, .files, "Pictures"&, L.warn, f"Can't read it: {why}");
+    } else if this*.shown? => pic: {
+        kit.title(t&, tr.w / k, .files, "Pictures"&, L.dim, f"{pic.width} × {pic.height}, opened in {ms#.1f} ms");
+    }
+    list.draw(s, c, this*.rows&[0..this*.count], this*.boxes&[0..], this*.chosen);
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    r := s.rect_of(this*.view_box);
+    k := s*.u.scale;
+    v := c.cut(r.x, r.y, r.w, r.h);
+    if this*.show_lost { this.compare() }
+    pic := this*.shown? orelse return;
+    p := this.placed();
+    if this*.show_lost and this*.lost != null { pic = this*.lost? }
+    v&.picture(p.x, p.y, p.w, p.h, ([*]u8).from(pic.pixels.ptr)[0..pic.pixels.len * 4], pic.width, pic.height);
+    if this*.show_lost and this*.chosen < 4 {
+        n := c.view(r.x, r.y, k);
+        kit.message(n&, r.w / k / 2.0, r.h / k / 2.0, "Nothing was lost"&, "Every pixel is as it was."&);
+    }
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    original := image.decode(a, PNG&).ok orelse return 1;
+    // the formats without loss are written here, by media
+    app = .{
+        .shell = kit.Shell.open("Pictures"&, [1080, 720])? orelse return 1,
+        .original = original,
+        .files = [
+            image.bmp.encode(a, original&).ok orelse return 1,
+            image.tga.encode(a, original&).ok orelse return 1,
+            image.qoi.encode(a, original&).ok orelse return 1,
+            PNG&, WEBP&, JPEG&, JPEG_SMALL&, PNG&,
+        ],
+        .rows = [list.Row{ .name = "BMP"& }, list.Row{ .name = "TGA"& }, list.Row{ .name = "QOI"& }, list.Row{ .name = "PNG"& },
+            list.Row{ .name = "WebP, quality 60"& }, list.Row{ .name = "JPEG, quality 60"& }, list.Row{ .name = "JPEG, quality 12"& }, list.Row{ .name = "Yours"& }],
+    };
+    for r: in app.rows mut&, f: in app.files& { r*.bytes = f*.len }
+    app mut&.pick(5);
+    media.run(app mut&, App.step);
+    return 0;
+};

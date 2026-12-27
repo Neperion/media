@@ -191,7 +191,7 @@ App.add_point := proc(this: *mut Self, x: f32, y: f32, t: f64) {
 
 describe := proc(this: *mut App, u: *mut ui.Ui) {
     s := this*.shell mut&;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
             if s*.win.captured {
@@ -200,15 +200,15 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 if u.button_primary("Capture (C)") { s*.win mut&.capture(true) }
             }
         });
-        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
             u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(1.0) }), proc() {
                 this*.pad_box = s.place("pad"&, .{ .width = .grow, .height = .grow });
             });
-            u.column(.{ .width = .{ .fixed = 280.0 }, .height = .grow, .gap = 16.0 }, proc() {
+            s.panels_beside(.{ .width = s.side(280.0), .height = s.fill(250.0), .gap = 16.0 }, proc() {
                 u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
                     this*.mouse_box = s.place("mouse"&, .{ .width = .grow, .height = .grow });
                 });
-                u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+                u.box(kit.card(.{ .width = .grow, .height = .grow if s.narrow() else .fit, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                     u.heading("Speed");
                     this*.speed_box = s.place("speed"&, .{ .width = .grow, .height = .{ .fixed = 84.0 } });
                 });
@@ -223,7 +223,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                 u.caption("Hover a name to see it.");
             });
             for line: in 0..2 {
-                u.row(.{ .width = .grow, .gap = 6.0 }, proc() {
+                u.row(.{ .width = .grow, .gap = 6.0, .wrap = true }, proc() {
                     from: usize = 0 if line == 0 else 7;
                     to: usize = 7 if line == 0 else SHAPES.len;
                     for i: in from..to {
@@ -249,12 +249,10 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     k := s*.u.scale;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / k, tr.h / k);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .mouse);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Mouse");
     if s*.win.captured {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Captured: moves come as distances, without edges. Esc releases it.");
+        kit.title(t&, tr.w / k, .mouse, "Mouse"&, L.dim, "Captured: moves come as distances, without edges. Esc releases it.");
     } else {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Move, click and scroll in the area. C captures the pointer.");
+        kit.title(t&, tr.w / k, .mouse, "Mouse"&, L.dim, "Move, click and scroll. C captures the pointer.");
     }
     // the play area: a grid of dots
     pr := s.rect_of(this*.pad_box);

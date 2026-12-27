@@ -5,6 +5,8 @@ shell := import("shell.nox");
 parts := import("parts.nox");
 
 export {
+    WEB,
+    blend,
     Shell,
     Rect,
     Look,
@@ -29,12 +31,14 @@ export {
     card,
     icon_badge,
     pill,
+    title,
     meter,
     message,
     maxf,
     minf,
 }
 
+WEB := shell.web;              // built for a page
 Shell := shell.Shell;
 Rect := shell.Rect;
 Look := shell.Look;
@@ -53,12 +57,14 @@ sd_triangle := canvas.sd_triangle;
 smin := canvas.smin;
 length := canvas.length;
 clamp01 := canvas.clamp01;
+blend := canvas.blend;
 absf := canvas.absf;
 smooth := canvas.smooth;
 Icon := parts.Icon;
 card := parts.card;
 icon_badge := parts.icon_badge;
 pill := parts.pill;
+title := parts.title;
 meter := parts.meter;
 message := parts.message;
 maxf := parts.maxf;

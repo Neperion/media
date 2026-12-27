@@ -11,7 +11,7 @@ const out = process.argv[3] ?? "/tmp";
 const dpr = Number(process.argv[4] ?? "1");
 const padId = process.argv[5] ?? "Xbox Wireless Controller (STANDARD GAMEPAD)";
 const browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--autoplay-policy=no-user-gesture-required", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
-const context = await browser.newContext({ viewport: { width: 1180, height: 760 }, deviceScaleFactor: dpr, permissions: ["clipboard-read", "clipboard-write", "microphone", "notifications"] });
+const context = await browser.newContext({ viewport: { width: 1180, height: 760 }, deviceScaleFactor: dpr, permissions: ["clipboard-read", "clipboard-write", "microphone", "camera", "notifications"] });
 await context.addInitScript((padId) => {
     window.fakePads = [];
     window.rumbles = [];
@@ -45,7 +45,7 @@ await context.addInitScript((padId) => {
     }
 }, padId);
 let failed = 0;
-for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", "joystick"]) {
+for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", "joystick", "camera", "touch"]) {
     const page = await context.newPage();
     const logs = [];
 
@@ -136,6 +136,26 @@ for (const name of ["gamepad", "keyboard", "mouse", "sound", "window", "files", 
     if (name === "joystick") {
         await page.evaluate(() => fakeStick({ buttons: { 2: 1, 7: 1 }, axes: [-0.4, 1, -0.6, 0.2, 0, 0] }));
         await page.waitForTimeout(600);
+    }
+    if (name === "camera") {
+        // Chrome's made-up camera, once "Turn on" is pressed
+        await page.mouse.click(1105, 100);
+        await page.waitForTimeout(1500);
+        const width = await page.evaluate(() => window.noxMedia.cameras[1]?.video.videoWidth ?? 0);
+        if (!width) logs.push("FAIL the camera didn't start");
+    }
+    if (name === "touch") {
+        const cdp = await page.context().newCDPSession(page);
+        for (let i = 0; i < 24; i++) {
+            const touchPoints = [0, 1, 2].map((n) => ({ x: 200 + n * 180 + i * 6, y: 250 + n * 90 + Math.sin(i / 4 + n) * 60, id: n, force: 0.5 }));
+            await cdp.send("Input.dispatchTouchEvent", { type: i ? "touchMove" : "touchStart", touchPoints });
+            await page.waitForTimeout(16);
+        }
+        await page.evaluate(() => {
+            const c = document.querySelector("canvas");
+            for (let i = 0; i < 30; i++) c.dispatchEvent(new PointerEvent(i ? "pointermove" : "pointerdown", { bubbles: true, cancelable: true, pointerId: 77, pointerType: "pen", isPrimary: true, clientX: 300 + i * 12, clientY: 620 - i * 3, pressure: i / 30, tiltX: 30, tiltY: -12, twist: 40, buttons: 1, button: 0 }));
+        });
+        await page.waitForTimeout(100);
     }
     if (name === "window") {
         await page.setViewportSize({ width: 1100, height: 720 });
