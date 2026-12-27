@@ -450,7 +450,8 @@ through AudioQueue (devices by name), cameras through AVFoundation;
 - Not yet: rumble, raw joysticks and force feedback.
 - Run on a Mac (Apple silicon, macOS 26): the tests that aren't for Linux
   only, the hello and windows examples, and the testers, with its camera
-  and microphone. Not tried there yet: controllers, pens. For `x86_64-macos`
+  and microphone. Not tried there yet: controllers, pens, an
+  input method for Japanese or Chinese. For `x86_64-macos`
   everything is only compiled against Apple's headers and linked.
 
 ### Files: drops, dialogs, links

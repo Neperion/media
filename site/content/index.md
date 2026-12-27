@@ -14,11 +14,9 @@ summary: Test a controller, keyboard, mouse, touch screen, microphone or camera 
 ## The same program on the desktop
 
 Everything on that screen is a Nox program. It draws its own pixels and
-reads its events the same way in this page as in a window on Linux or
-Windows. media speaks to each system directly, with no SDL or other C
+reads its events the same way in this page as in a window on Linux,
+Windows or macOS. media speaks to each system directly, with no SDL or other C
 library in between.
-
-macOS builds too, but nobody has run it on a Mac yet.
 
 <a class="go" href="@/guide/getting-started.html">Get started</a>
 
