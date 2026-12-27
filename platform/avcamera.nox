@@ -92,9 +92,10 @@ YES: u8 = 1;
 NO: u8 = 2;
 static answer: atomic.Value(u8) = .{ .raw = 0 };
 
-// A block as the Objective-C runtime lays one out, one that holds nothing.
-BlockSize := struct { reserved: usize = 0, size: usize };
-Block := struct {
+// A block as the Objective-C runtime lays one out (its fields in this order),
+// one that holds nothing.
+BlockSize := struct.ordered { reserved: usize = 0, size: usize };
+Block := struct.ordered {
     isa: usize,
     flags: i32,
     reserved: i32 = 0,
