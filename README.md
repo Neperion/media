@@ -831,8 +831,9 @@ if cam mut&.frame(pixels mut&[0..n]) {
 - `frame(pixels)` copies the newest picture since the last call
   (0xFFRRGGBB, rows from the top, as `present` takes them) and says
   whether one came; call it each frame. `state()` is `.starting`, `.on`,
-  `.denied` (refused: the browser's question, Windows' camera privacy
-  setting) or `.gone` (unplugged).
+  `.denied` (refused: the browser's or macOS's question, Windows' camera
+  privacy setting) or `.gone` (unplugged). macOS asks the person the first
+  time; the pictures start once they say yes.
 - The camera gives the size and rate it has nearest to those asked for.
 - Linux: Video4Linux2 spoken to by media itself (ioctls on
   `/dev/video<n>`, four mapped buffers): YUYV, or Motion JPEG for sizes
