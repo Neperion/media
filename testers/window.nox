@@ -44,6 +44,7 @@ App := struct {
     on_top: bool = false,
     awake: bool = false,
     flash_at: f64 = -1.0,           // when to ask for attention (-1: not asked)
+    ago: i32 = 0,                   // the age shown for the newest event, in seconds
     look: media.Appearance = .{ },
     power: media.Power = .{ },
     langs: [64]u8 = [0].repeat(64),
@@ -167,7 +168,12 @@ App.step := proc(this: *mut Self) -> bool {
         this.note("Asked for attention" if !this*.focused else "Had the focus: no need to ask", L.accent);
     }
     newest := this*.log[(this*.log_at + LOG - 1) % LOG].t;
-    s*.animate = s*.now - newest < 61.0;     // ("2 s ago" counts up)
+    // a new line glows for a moment; then "2 s ago" counts up for a minute,
+    // one frame a second
+    age := s*.now - newest;
+    ago := i32.from(age) if age < 61.0 else 61;
+    s*.animate = age < 1.6 or ago != this*.ago;
+    this*.ago = ago;
     if this*.colour? => i: {
         if s.wants_frame() {
             c := s.frame();

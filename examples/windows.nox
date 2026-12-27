@@ -6,6 +6,7 @@
 //     nox run examples/windows.nox       (Escape or the close button quits)
 std := import("std.nox");
 using std.prelude;
+builtin := import("builtin");
 media := import("../media.nox");
 math := std.math;
 
@@ -31,6 +32,7 @@ App := struct {
     on_box: bool = false,
     picked: u32 = 0,                    // the last menu item chosen + 1
     running: bool = true,
+    changed: bool = true,               // the pictures must be drawn again
 };
 
 static app: App = undefined;
@@ -84,6 +86,7 @@ App.events_of := proc(this: *mut Self, pane: *mut Pane, name: *str) {
     events: [64]media.Event = undefined;
     for e: in w.poll(events mut&[..]) {
         println(f"{name}: {e*}");
+        this*.changed = true;
         switch e* {
             .quit do { this.close(pane); return }
             .dismissed do { this.close(pane); return }
@@ -129,6 +132,7 @@ App.step := proc(this: *mut Self) -> bool {
     events: [64]media.Event = undefined;
     for e: in this*.main mut&.poll(events mut&[..]) {
         println(f"main: {e*}");
+        this*.changed = true;
         switch e* {
             .quit do { return this.finish() }
             .key => k: do {
@@ -158,10 +162,19 @@ App.step := proc(this: *mut Self) -> bool {
         options := media.WindowOptions{ .title = "Tip"&, .size = [140, 28], .kind = .tooltip,
             .position = [i32.from(this*.pointer[0]) + 12, i32.from(this*.pointer[1]) + 16] };
         switch this*.main mut&.open_window(options) {
-            .ok => w: do { this*.tip = .{ .win = w, .open = true } }
+            .ok => w: do {
+                this*.tip = .{ .win = w, .open = true };
+                this*.changed = true;
+            }
             .err do { }
         }
     }
+    if !this*.changed {
+        // (nothing to draw: a quick look for events every 8 ms; a page calls at its own pace)
+        if builtin.target.arch != .wasm32 { _ = std.Stream.blocking().sleep(8_000_000) }
+        return true;
+    }
+    this*.changed = false;
     size := this*.main&.size();
     w := math.min(size[0], 1280);
     h := math.min(size[1], 800);
