@@ -160,6 +160,7 @@ App := struct {
     look_at: f64 = 0.0,                         // when to ask the system again
     super_name: *str = "Super"&,
     mac: bool = false,                          // Option and Cmd: other names, and the other way round
+    focused: bool = builtin.target.os != .macos,    // (a Mac tells of the first focus too)
     blink: bool = false,                        // the caret shows
     layout: usize = 0,                          // 0 ANSI, 1 ISO
     last: ?media.KeyEvent = null,
@@ -280,6 +281,7 @@ App.step := proc(this: *mut Self) -> bool {
             .key => k: do { this.on_key(k) }
             .text => ch: do { this.on_text(ch) }
             .focus => on: do {
+                this*.focused = on;
                 if !on { this*.held = [false].repeat(KEYS) }
             }
             else { }
@@ -296,9 +298,9 @@ App.step := proc(this: *mut Self) -> bool {
             moving = true;
         }
     }
-    // (a caret that blinks is two frames a second)
+    // (a caret that blinks is four frames a second, while it has the focus)
     turn := s*.now * 1.8;
-    blink := turn - f64.from(i64.from(turn)) < 0.55;
+    blink := this*.focused and turn - f64.from(i64.from(turn)) < 0.55;
     s*.animate = moving or blink != this*.blink;
     this*.blink = blink;
     if s.wants_frame() {

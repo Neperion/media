@@ -1211,11 +1211,19 @@ Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
 };
 
 typed_by := proc(code: u16, shift: bool) -> ?u32 {
-    copy := objc.sym("TISCopyCurrentKeyboardLayoutInputSource\x00"&);
-    property := objc.sym("TISGetInputSourceProperty\x00"&);
-    key_name := objc.sym("kTISPropertyUnicodeKeyLayoutData\x00"&);
-    translate := objc.sym("UCKeyTranslate\x00"&);
-    kind := objc.sym("LMGetKbdType\x00"&);
+    // (found once: programs ask for every key at a time)
+    static copy: usize = 0;
+    static property: usize = 0;
+    static key_name: usize = 0;
+    static translate: usize = 0;
+    static kind: usize = 0;
+    if copy == 0 {
+        copy = objc.sym("TISCopyCurrentKeyboardLayoutInputSource\x00"&);
+        property = objc.sym("TISGetInputSourceProperty\x00"&);
+        key_name = objc.sym("kTISPropertyUnicodeKeyLayoutData\x00"&);
+        translate = objc.sym("UCKeyTranslate\x00"&);
+        kind = objc.sym("LMGetKbdType\x00"&);
+    }
     if copy == 0 or property == 0 or key_name == 0 or translate == 0 or kind == 0 { return null }
     source := (*proc.callconv(.C)() -> usize).from(copy)*();
     if source == 0 { return null }
