@@ -441,8 +441,8 @@ through AudioQueue (devices by name), cameras through AVFoundation;
 - Not yet: input methods (typed characters come as `.text`, dead keys
   too, nothing is composed), rumble, raw joysticks and force feedback.
 - Run on a Mac (Apple silicon, macOS 26): the tests that aren't for Linux
-  only, the hello and windows examples, and the testers but the camera's.
-  Not tried there yet: cameras, controllers, pens. For `x86_64-macos`
+  only, the hello and windows examples, and the testers, with its camera
+  and microphone. Not tried there yet: controllers, pens. For `x86_64-macos`
   everything is only compiled against Apple's headers and linked.
 
 ### Files: drops, dialogs, links
