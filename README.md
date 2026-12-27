@@ -441,8 +441,8 @@ through AudioQueue (devices by name), cameras through AVFoundation;
 - Not yet: input methods (typed characters come as `.text`, dead keys
   too, nothing is composed), rumble, raw joysticks and force feedback.
 - Run on a Mac (Apple silicon, macOS 26): the tests that aren't for Linux
-  only, the hello and windows examples, and the testers but the camera's.
-  Not tried there yet: cameras, controllers, pens. For `x86_64-macos`
+  only, the hello and windows examples, and the testers, with its camera
+  and microphone. Not tried there yet: controllers, pens. For `x86_64-macos`
   everything is only compiled against Apple's headers and linked.
 
 ### Files: drops, dialogs, links
@@ -831,8 +831,9 @@ if cam mut&.frame(pixels mut&[0..n]) {
 - `frame(pixels)` copies the newest picture since the last call
   (0xFFRRGGBB, rows from the top, as `present` takes them) and says
   whether one came; call it each frame. `state()` is `.starting`, `.on`,
-  `.denied` (refused: the browser's question, Windows' camera privacy
-  setting) or `.gone` (unplugged).
+  `.denied` (refused: the browser's or macOS's question, Windows' camera
+  privacy setting) or `.gone` (unplugged). macOS asks the person the first
+  time; the pictures start once they say yes.
 - The camera gives the size and rate it has nearest to those asked for.
 - Linux: Video4Linux2 spoken to by media itself (ioctls on
   `/dev/video<n>`, four mapped buffers): YUYV, or Motion JPEG for sizes

@@ -1,7 +1,8 @@
 // Cameras on macOS: AVFoundation's capture session, its pictures as
 // 32-bit BGRA at the size chosen, handed to a delegate class of media's own
 // on a dispatch queue; the delegate keeps the newest and `frame` copies it
-// out. The privacy setting refusing the program shows as `.denied`.
+// out. The first time, the person is asked; the pictures start once they
+// say yes, and `.denied` is a no (theirs, or the privacy settings').
 std := import("std.nox");
 using std.prelude;
 thread := std.thread;
@@ -82,6 +83,44 @@ Shared := struct {
     fresh: bool = false,
     status: atomic.Value(u8),   // 0 starting, 1 on
     delegate: Obj = null,
+    asking: bool = false,       // not started yet: the person is asked first
+};
+
+// The person's answer about the camera (one for the whole program).
+UNKNOWN: u8 = 0;
+YES: u8 = 1;
+NO: u8 = 2;
+static answer: atomic.Value(u8) = .{ .raw = 0 };
+
+// A block as the Objective-C runtime lays one out (its fields in this order),
+// one that holds nothing.
+BlockSize := struct.ordered { reserved: usize = 0, size: usize };
+Block := struct.ordered {
+    isa: usize,
+    flags: i32,
+    reserved: i32 = 0,
+    invoke: usize,
+    about: usize,
+};
+GLOBAL_BLOCK: i32 = 1 << 28;
+static block_size: BlockSize = .{ .size = Block.size };
+static block: Block = undefined;
+
+// AVFoundation calls this, on a queue of its own, once the person answered.
+answered := proc.callconv(.C)(this: usize, granted: u8) {
+    _ = this;
+    answer mut&.store(YES if granted != 0 else NO, .release);
+};
+
+// Asks the person whether the program may use the camera: the answer comes
+// in `answer`. (No, too, where the system won't let the program ask.)
+ask := proc(devices_class: Obj) -> bool {
+    isa := objc.sym("_NSConcreteGlobalBlock\x00"&);
+    if isa == 0 { return false }
+    answer mut&.store(UNKNOWN, .release);
+    block = .{ .isa = isa, .flags = GLOBAL_BLOCK, .invoke = usize.from(answered&), .about = usize.from(block_size&) };
+    objc.send_op(devices_class, "requestAccessForMediaType:completionHandler:\x00"&, string(VIDEO), usize.from(block&));
+    return true;
 };
 
 static open_cameras: [4]?*mut Shared = [null].repeat(4);
@@ -103,7 +142,9 @@ fail := proc(why: *str) -> Result(MediaError, Camera) {
 
 // AVFoundation calls this on the capture queue with each picture.
 picture := proc.callconv(.C)(this: Obj, cmd: Sel, output: Obj, sample: Obj, connection: Obj) -> usize {
-    _ = cmd; _ = output; _ = connection;
+    _ = cmd;
+    _ = output;
+    _ = connection;
     s: ?*mut Shared = null;
     for c: in open_cameras& {
         if c*? => o: {
@@ -162,8 +203,9 @@ Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
     if index >= objc.array_count(list) { return fail("no such camera"&) }
     device := objc.array_at(list, index);
     this := Self{ .about = info_of(device, index) };
-    // the privacy setting: 1 restricted, 2 denied
+    // the privacy setting: 0 not asked yet, 1 restricted, 2 denied, 3 allowed
     status := objc.get_o_i(devices_class, "authorizationStatusForMediaType:\x00"&, string(VIDEO));
+    if status == 1 or status == 2 { return this.denied() }
 
     session := objc.retain(objc.autorelease(send(class("AVCaptureSession\x00"&), "new\x00"&)));
     if session == null { return fail("no capture session"&) }
@@ -186,10 +228,6 @@ Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
     input := send_oo(class("AVCaptureDeviceInput\x00"&), "deviceInputWithDevice:error:\x00"&, device, null);
     if input == null or !objc.get_bool_o(session, "canAddInput:\x00"&, input) {
         objc.release(session);
-        if status == 1 or status == 2 {
-            // refused: a camera that says so
-            return this.denied();
-        }
         return fail("the camera is busy or can't be opened"&);
     }
     _ = send_o(session, "addInput:\x00"&, input);
@@ -233,8 +271,19 @@ Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
     this.shared = shared;
     this.session = session;
     this.device = objc.retain(device);
-    _ = send(session, "startRunning\x00"&);
+    shared*.asking = status == 0 and ask(devices_class);
+    if !shared*.asking { _ = send(session, "startRunning\x00"&) }
     return this;
+};
+
+// Starts the camera once the person said yes.
+Camera.start_if_allowed := proc(this: *Self) {
+    s := this*.shared? orelse return;
+    if !s*.asking or answer&.load(.acquire) != YES { return }
+    s*.asking = false;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    _ = send(this*.session, "startRunning\x00"&);
 };
 
 send_oo := objc.send_oo;
@@ -264,6 +313,8 @@ Camera.size := proc(this: *Self) -> [2]u32 {
 // `.denied` (the privacy settings) or `.gone` (unplugged).
 Camera.state := proc(this: *Self) -> CameraState {
     s := this*.shared? orelse return .denied if this*.session == null else .gone;
+    this.start_if_allowed();
+    if s*.asking and answer&.load(.acquire) == NO { return .denied }
     if this*.device != null and objc.responds(this*.device, "isConnected\x00"&) and !objc.get_bool(this*.device, "isConnected\x00"&) { return .gone }
     return .on if s*.status&.load(.acquire) == 1 else .starting;
 };
@@ -276,6 +327,7 @@ Camera.info := proc(this: *Self) -> CameraInfo {
 // width x height, 0xFFRRGGBB, rows from the top); false when none came.
 Camera.frame := proc(this: *mut Self, pixels: *mut []u32) -> bool {
     s := this*.shared? orelse return false;
+    this.start_if_allowed();
     count := usize.from(this*.width) * usize.from(this*.height);
     if pixels.len < count { return false }
     s*.lock mut&.lock();
