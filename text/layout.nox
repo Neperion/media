@@ -22,6 +22,8 @@ Metrics := struct {
     line_height: f32,       // from a baseline to the next
 };
 
+// How tall a line of this font is at `px` pixels to the em, and where its
+// baseline goes.
 metrics := proc(font: *Font, px: f32) -> Metrics {
     k := font.scale(px);
     return .{

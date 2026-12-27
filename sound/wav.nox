@@ -22,6 +22,7 @@ le32 := proc(b: *[]u8, at: usize) -> u32 {
     return le16(b, at) | le16(b, at + 2) << 16;
 };
 
+// Reads a WAV file; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
     if bytes.len < 12 or !bytes.starts_with("RIFF"&) or !bytes[8..12].eq("WAVE"&) {
         return .unknown_format;
@@ -103,6 +104,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
     return .{ .corrupt = "a WAV without data"& };
 };
 
+// How `wav.encode` writes the samples.
 Encoding := union { pcm16:, float32: };
 
 // The sound as a WAV file, allocated with `a`: 16-bit PCM (samples past

@@ -225,6 +225,7 @@ Mapped := struct {
 
 // An opened camera.
 Camera := struct {
+    // Internal.
     fd: c.int = -1,
     about: CameraInfo = .{ },
     format: u32 = 0,

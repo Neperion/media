@@ -43,10 +43,12 @@ SystemFont := struct {
     kind: FontKind,
 };
 
+// The fonts installed on the computer: `text.system_fonts`, once.
 SystemFonts := struct {
     list: List(SystemFont) = .{ },
 };
 
+// Frees the list, with the same allocator.
 SystemFonts.drop := proc(this: *mut Self, a: Allocator) {
     for f: in this*.list.elems { a.free(f*.path) }
     this*.list mut&.drop(a);

@@ -28,6 +28,8 @@ export {
     starts_rtl,
 }
 
+// A run of one direction in a line: its bytes, from `start` to `end`, and its
+// level (odd: right to left).
 BidiRun := struct {
     start: u32,
     end: u32,

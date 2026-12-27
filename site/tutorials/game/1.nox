@@ -1,0 +1,63 @@
+// Step 1: a window, and a picture in it sixty times a second.
+std := import("std.nox");
+using std.prelude;
+media := import("media/media.nox");
+
+WIDTH := 640;
+HEIGHT := 480;
+
+//# game
+// The picture: a number for each pixel, 0xRRGGBB, row by row from the top.
+static pixels: [WIDTH * HEIGHT]u32 = undefined;
+
+Game := struct {
+    win: media.Window,
+};
+//#
+
+//# step
+// One frame of the game. False ends it.
+Game.step := proc(this: *mut Self) -> bool {
+//# events
+    events: [64]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do {
+                this*.win mut&.close();
+                return false;
+            }
+            else { }
+        }
+    }
+//#
+
+//# draw
+    // the sky, darker at the top
+    for y: in 0..HEIGHT {
+        shade := u32.from(y * 60 / HEIGHT);
+        for pixel: in pixels mut&[y * WIDTH..(y + 1) * WIDTH] {
+            pixel* = (8 + shade / 3) << 16 | (12 + shade / 2) << 8 | (32 + shade);
+        }
+    }
+    this*.win mut&.present(pixels&[..], u32.from(WIDTH), u32.from(HEIGHT));
+//#
+    return true;
+};
+//#
+
+//# main
+// (static: in a page, `main` returns before the first frame)
+static game: Game = undefined;
+
+main := proc() -> i32 {
+    switch media.Window.open(.{ .title = "Catch the stars"&, .size = [640, 480], .resizable = false }) {
+        .ok => win: do { game = .{ .win = win } }
+        .err => why: do {
+            eprintln(why.describe());
+            return 1;
+        }
+    }
+    media.run(game mut&, Game.step);
+    return 0;
+};
+//#

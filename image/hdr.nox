@@ -25,11 +25,13 @@ FloatImage := struct {
     pixels: *mut []f32,
 };
 
+// Frees the pixels, with the allocator they came from.
 FloatImage.drop := proc(this: *mut Self, a: Allocator) {
     a.free(this*.pixels);
     this* = undefined;
 };
 
+// Whether the bytes start as an HDR picture does.
 looks_like := proc(bytes: *[]u8) -> bool {
     return bytes.starts_with("#?RADIANCE"&) or bytes.starts_with("#?RGBE"&);
 };
@@ -186,6 +188,7 @@ power_of_two := proc(e: i32) -> f32 {
     return f32.from(f64.bitcast(u64.from(u32.bitcast(e + 1023)) << 52));
 };
 
+// Reads an HDR picture as it is: linear light, not cut off at white.
 decode_float := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, FloatImage) {
     rgbe := try read_rgbe(a, bytes);
     defer a.free(rgbe.bytes);

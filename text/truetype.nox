@@ -40,14 +40,24 @@ export {
     MAX_AXES,
 }
 
+// A font read from a file's bytes, which must live as long as it. Sizes here
+// are in font units: `scale(px)` turns them into pixels.
+//
+//     font := try text.Font.parse(bytes);
+//     glyph := font&.glyph_index('A');
 Font := struct {
-    data: *[]u8,
-    dir: usize = 0,         // where its table directory starts (a collection's fonts: further in)
     units_per_em: f32,
     ascent: f32,            // above the baseline, font units
     descent: f32,           // below it, positive
     line_gap: f32,
     num_glyphs: u32,
+    // a faux italic, for a family without an italic font: outlines leaned
+    // right by moving each point `slant` times its height (0.2: about 11
+    // degrees); advances and kerning stay
+    slant: f32 = 0.0,
+    // Internal.
+    data: *[]u8,
+    dir: usize = 0,         // where its table directory starts (a collection's fonts: further in)
     num_hmetrics: u32,
     long_loca: bool,
     hmtx: usize,
@@ -73,10 +83,6 @@ Font := struct {
     values: [MAX_AXES]f32 = [0.0].repeat(MAX_AXES),     // on each axis, in its units
     coords: [MAX_AXES]i32 = [0].repeat(MAX_AXES),       // the same normalized (2.14)
     varied: bool = false,       // anywhere but the default
-    // a faux italic, for a family without an italic font: outlines leaned
-    // right by moving each point `slant` times its height (0.2: about 11
-    // degrees); advances and kerning stay
-    slant: f32 = 0.0,
 };
 
 // Whether the bytes start like a TrueType or OpenType font, or a collection of them.
@@ -417,6 +423,7 @@ Font.position := proc(this: *Self) -> *[]i32 {
     return this*.coords&[0..this.axis_count()];
 };
 
+// Internal.
 Font.update_coords := proc(this: *mut Self) {
     this*.varied = false;
     for i: in 0..this.axis_count() {

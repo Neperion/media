@@ -54,6 +54,7 @@ Shaped := struct {
     y: f32 = 0.0,
 };
 
+// How `text.shape` shapes a run.
 ShapeOptions := struct {
     rtl: bool = false,          // right to left: glyphs come out in drawing order (the last character first)
     script: u32 = 0,            // an OpenType script tag ('arab'); 0: from the text

@@ -155,6 +155,7 @@ Mods := struct.packed {
     _5: u3,
 };
 
+// A key went down or came up.
 KeyEvent := struct {
     key: Key,
     down: bool,
@@ -183,6 +184,8 @@ MouseMove := struct {
 // X11's pens, `.mouse`.)
 PointerSource := union { mouse:, finger:, pen: };
 
+// A button of the mouse went down or came up at `x`, `y` (a finger or a pen
+// that presses is the left button: `source` says which it was).
 MouseButton := struct {
     button: Button,
     down: bool,
@@ -206,6 +209,8 @@ FingerEvent := struct {
     pressure: f32 = 1.0,
 };
 
+// What a finger did. `.cancelled`: the system took the touch for a gesture of
+// its own, so what it began should be undone.
 FingerPhase := union { down:, moved:, up:, cancelled: };
 
 // A pen (a stylus) on a tablet or a pen screen. `.near` when it comes
@@ -224,6 +229,7 @@ PenEvent := struct {
     id: u32 = 0,                        // which pen (several on one tablet, where the system tells)
 };
 
+// What a pen did (`PenEvent`).
 PenPhase := union { near:, away:, down:, up:, moved:, button: };
 
 // Counts quick presses of a button in the same place, for backends whose
@@ -362,12 +368,6 @@ Gamepad := struct {
     product: u16 = 0,
     buttons: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
     axes: [PAD_AXES]f32 = [0.0].repeat(PAD_AXES),
-    name_bytes: [64]u8 = [0].repeat(64),
-    name_len: usize = 0,
-    // what the system says, which the program sees while the window has
-    // the focus (the backends write these)
-    held: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
-    position: [PAD_AXES]f32 = [0.0].repeat(PAD_AXES),
     // beyond buttons and sticks: the state as last read (no events)
     can: PadFeatures = .{ },
     motion: Motion = .{ },          // a Joy-Con pair: the left one's
@@ -376,6 +376,13 @@ Gamepad := struct {
     battery: f32 = -1.0,            // 0 to 1, -1: not known (or wired without one)
     charging: bool = false,
     wireless: bool = false,
+    // Internal.
+    name_bytes: [64]u8 = [0].repeat(64),
+    name_len: usize = 0,
+    // what the system says, which the program sees while the window has
+    // the focus (the backends write these)
+    held: [PAD_BUTTONS]bool = [false].repeat(PAD_BUTTONS),
+    position: [PAD_AXES]f32 = [0.0].repeat(PAD_AXES),
 };
 
 // The name the system gives it (UTF-8, cut at 64 bytes).
@@ -521,11 +528,14 @@ has_word := proc(name: *[]u8, word: *[]u8) -> bool {
     return false;
 };
 
+// Whether the button is held.
 Gamepad.down := proc(this: *Self, button: PadButton) -> bool {
     at := usize.from(PadButton.tag_of(button));
     return at < PAD_BUTTONS and this*.buttons[at];
 };
 
+// Where a stick or a trigger is: a stick from -1 (left, up) to 1 (right,
+// down), a trigger from 0 to 1. A stick at rest is rarely at exactly 0.
 Gamepad.axis := proc(this: *Self, axis: PadAxis) -> f32 {
     at := usize.from(PadAxis.tag_of(axis));
     return this*.axes[at] if at < PAD_AXES else 0.0;
@@ -543,12 +553,14 @@ TriggerEffect := union {
     vibration: struct { start: f32, strength: f32, frequency: f32 },
 };
 
+// A button of a gamepad went down or came up.
 PadButtonEvent := struct {
     pad: PadId,
     button: PadButton,
     down: bool,
 };
 
+// A stick or a trigger moved: `value` as `Gamepad.axis` gives it.
 PadAxisEvent := struct {
     pad: PadId,
     axis: PadAxis,
@@ -561,8 +573,11 @@ PadAxisEvent := struct {
 // A joystick while it is plugged in (never given to another one).
 JoystickId := u32;
 
+// The most buttons a `Joystick` has here (a device with more keeps the first).
 JOY_BUTTONS := 128;
+// The most axes.
 JOY_AXES := 16;
+// The most hats.
 JOY_HATS := 4;
 
 // A hat (a d-pad read as one): the directions held, as bits (SDL's).
@@ -584,6 +599,7 @@ JoystickKind := union.open(u8) {
     drums: = 8,
 };
 
+// What a joystick can do besides being read.
 JoystickFeatures := struct {
     rumble: bool = false,
     force: bool = false,            // force feedback (a wheel's pull, springs, dampers)
@@ -609,6 +625,7 @@ Joystick := struct {
     axes: [JOY_AXES]f32 = [0.0].repeat(JOY_AXES),
     hats: [JOY_HATS]u8 = [0].repeat(JOY_HATS),
     can: JoystickFeatures = .{ },
+    // Internal.
     name_bytes: [64]u8 = [0].repeat(64),
     name_len: usize = 0,
     // what the system says (shown while the window has the focus)
@@ -617,18 +634,22 @@ Joystick := struct {
     hat_held: [JOY_HATS]u8 = [0].repeat(JOY_HATS),
 };
 
+// The name the device gives itself.
 Joystick.name := proc(this: *Self) -> *[]u8 {
     return this*.name_bytes&[0..this*.name_len];
 };
 
+// Whether the button of this number is held.
 Joystick.down := proc(this: *Self, button: usize) -> bool {
     return button < this*.button_count and this*.buttons[button];
 };
 
+// Where the axis of this number is, from -1 to 1.
 Joystick.axis := proc(this: *Self, axis: usize) -> f32 {
     return this*.axes[axis] if axis < this*.axis_count else 0.0;
 };
 
+// The directions held on the hat of this number: `HAT_UP | HAT_LEFT`...
 Joystick.hat := proc(this: *Self, hat: usize) -> u8 {
     return this*.hats[hat] if hat < this*.hat_count else 0;
 };
@@ -669,24 +690,28 @@ Force := union {
     stop:,                                              // every force away
 };
 
+// A button of a joystick went down or came up.
 JoyButtonEvent := struct {
     joystick: JoystickId,
     button: u8,
     down: bool,
 };
 
+// An axis of a joystick moved: `value` from -1 to 1.
 JoyAxisEvent := struct {
     joystick: JoystickId,
     axis: u8,
     value: f32,
 };
 
+// A hat of a joystick was pushed another way, or let go (0).
 JoyHatEvent := struct {
     joystick: JoystickId,
     hat: u8,
     value: u8,              // HAT_UP | HAT_LEFT...
 };
 
+// What `Window.poll` and `Window.wait` give, one after another.
 Event := union {
     quit:,                  // the window's close button, or the system asks to quit
     key: KeyEvent,
@@ -744,9 +769,13 @@ DragArea := struct {
     edges: u8 = 0,
 };
 
+// For `DragArea.edges`: the top edge.
 EDGE_TOP: u8 = 1;
+// The bottom edge.
 EDGE_BOTTOM: u8 = 2;
+// The left edge.
 EDGE_LEFT: u8 = 4;
+// The right edge.
 EDGE_RIGHT: u8 = 8;
 MAX_DRAG_AREAS := 16;
 
@@ -800,6 +829,7 @@ PowerState := union.open(u8) {
     charged: = 4,                   // plugged in, the battery full
 };
 
+// What the computer runs on: `media.power()`.
 Power := struct {
     state: PowerState = .unknown,
     percent: ?u8 = null,            // how full the battery is
@@ -813,6 +843,7 @@ Language := struct {
     len: usize = 0,
 };
 
+// The tag: "de-DE".
 Language.tag := proc(this: *Self) -> *[]u8 {
     return this*.bytes&[0..this*.len];
 };
@@ -839,6 +870,7 @@ Screen := struct {
     scale: f32 = 1.0,                   // as Window.scale would be there
     refresh: f32 = 0.0,                 // times a second it is redrawn (0: not known)
     primary: bool = false,
+    // Internal.
     name_bytes: [64]u8 = [0].repeat(64),
     name_len: usize = 0,
 };
@@ -855,6 +887,7 @@ Screen.name := proc(this: *Self) -> *[]u8 {
     return this*.name_bytes&[0..this*.name_len];
 };
 
+// Internal.
 Screen.set_name := proc(this: *mut Self, name: *[]u8) {
     n := std.math.min(name.len, this*.name_bytes.len);
     std.mem.copy(this*.name_bytes mut&[0..n], name[0..n]);
@@ -880,6 +913,7 @@ Composition := struct {
     caret: usize,
 };
 
+// How `Window.open` opens a window.
 WindowOptions := struct {
     title: *str = "Nox"&,
     size: [2]u32 = [960, 540],      // the drawable area, in pixels
@@ -1068,6 +1102,7 @@ app_id := proc(chosen: ?*str, program: *[]u8, out: *mut [128]u8) -> *[]u8 {
 // page's canvas by its id in media.js), so that gpu takes it as is.
 WindowHandle := std.WindowHandle;
 
+// What `Speakers.open` and `Microphone.open` ask for.
 SoundOptions := struct {
     rate: u32 = 48000,      // frames a second
     channels: u32 = 2,      // interleaved: left, right, left, ...
@@ -1082,17 +1117,20 @@ SoundOptions := struct {
 // A sound device, as `media.sound_devices` lists them: open it with its
 // name in `SoundOptions.device` (or null for the default).
 SoundDevice := struct {
-    name_bytes: [128]u8 = [0].repeat(128),
-    name_len: usize = 0,
     default: bool = false,      // the system's choice: what `device = null` opens
     input: bool = false,        // a microphone (else speakers)
+    // Internal.
+    name_bytes: [128]u8 = [0].repeat(128),
+    name_len: usize = 0,
 };
 
+// The name the desktop shows for it, in UTF-8.
 SoundDevice.name := proc(this: *Self) -> *[]u8 {
     return this*.name_bytes&[0..this*.name_len];
 };
 
 // Keeps `name` (cut at a whole character when too long).
+// Internal.
 SoundDevice.set_name := proc(this: *mut Self, name: *[]u8) {
     n := std.math.min(name.len, this*.name_bytes.len);
     while n < name.len and n > 0 and name[n]* & 0xc0 == 0x80 { n -= 1 }
@@ -1105,15 +1143,18 @@ SoundDevice.set_name := proc(this: *mut Self, name: *[]u8) {
 // A camera, as `media.cameras` lists them: open it with its `id`.
 CameraInfo := struct {
     id: u32 = 0,                // Linux: /dev/video<id>; Windows and pages: its place in the system's list
+    facing: CameraFacing = .unknown,
+    // Internal.
     name_bytes: [128]u8 = [0].repeat(128),
     name_len: usize = 0,
-    facing: CameraFacing = .unknown,
 };
 
+// The camera's name, in UTF-8.
 CameraInfo.name := proc(this: *Self) -> *[]u8 {
     return this*.name_bytes&[0..this*.name_len];
 };
 
+// Internal.
 CameraInfo.set_name := proc(this: *mut Self, name: *[]u8) {
     n := std.math.min(name.len, this*.name_bytes.len);
     while n < name.len and n > 0 and name[n]* & 0xc0 == 0x80 { n -= 1 }
@@ -1177,6 +1218,7 @@ MediaError := union {
     out_of_memory:,
 };
 
+// What went wrong, in a sentence to show.
 MediaError.describe := proc(self: Self) -> *str {
     switch self {
         .no_display => why: do { return why }
@@ -1388,6 +1430,7 @@ NotificationEvent := struct {
     action: Noted,
 };
 
+// What the person did with a notification.
 Noted := union {
     clicked:,               // its body: the program usually comes to the front
     button: usize,          // the button at this index of `Notification.buttons`
@@ -1415,20 +1458,24 @@ MAX_CLIP_KINDS := 48;
 // The kinds the clipboard holds now (`Window.clipboard_kinds`): `count`
 // of them, each `name(i)`.
 ClipKinds := struct {
+    count: usize = 0,
+    // Internal.
     bytes: [2048]u8 = undefined,
     ends: [MAX_CLIP_KINDS]u16 = undefined,
-    count: usize = 0,
 };
 
+// Internal.
 ClipKinds.clear := proc(this: *mut Self) {
     this*.count = 0;
 };
 
+// The `i`th kind, from 0 to `count`.
 ClipKinds.name := proc(this: *Self, i: usize) -> *str {
     start := 0 if i == 0 else usize.from(this*.ends[i - 1]);
     return (*str).from_unchecked(this*.bytes&[start..usize.from(this*.ends[i])]);
 };
 
+// Whether this kind is among them.
 ClipKinds.has := proc(this: *Self, kind: *[]u8) -> bool {
     for i: in 0..this*.count {
         if this.name(i).eq(kind) { return true }
@@ -1437,6 +1484,7 @@ ClipKinds.has := proc(this: *Self, kind: *[]u8) -> bool {
 };
 
 // Adds a kind (once; ones that aren't UTF-8 or don't fit are left out).
+// Internal.
 ClipKinds.add := proc(this: *mut Self, kind: *[]u8) {
     if kind.len == 0 or this*.count == MAX_CLIP_KINDS or this.has(kind) { return }
     switch (*str).parse(kind) {

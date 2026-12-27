@@ -256,6 +256,7 @@ big16 := proc(b: *[]u8, at: usize) -> usize {
     return usize.from(b[at]*) << 8 | usize.from(b[at + 1]*);
 };
 
+// Reads a JPEG picture; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     if bytes.len < 4 or bytes[0]* != 0xff or bytes[1]* != 0xd8 {
         return .unknown_format;

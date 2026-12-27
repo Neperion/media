@@ -26,6 +26,7 @@ Frame := struct {
     delay: f32,
 };
 
+// A whole GIF: `gif.decode_frames`. `drop` it with the same allocator.
 Animation := struct {
     width: u32,
     height: u32,
@@ -33,6 +34,7 @@ Animation := struct {
     loops: u32,                     // times it plays (0: forever)
 };
 
+// Frees every frame, with the allocator they came from.
 Animation.drop := proc(this: *mut Self, a: Allocator) {
     for f: in this*.frames { f*.image mut&.drop(a) }
     a.free(this*.frames);

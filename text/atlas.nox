@@ -29,23 +29,29 @@ AtlasGlyph := struct {
     top: i16,
 };
 
+// One picture that holds many glyphs, each drawn once and found again by
+// font, glyph and size. A GPU samples it, a program without one copies from
+// it: how much of each pixel is covered, from 0 to 255.
 Atlas := struct {
     width: u32,
     height: u32,
     pixels: *mut []u8,          // 0 to 255, rows from the top
+    changed: bool = false,      // pixels were added since `changed` was last cleared
+    // Internal.
     shelf_x: u32 = 1,
     shelf_y: u32 = 1,
     shelf_h: u32 = 0,
     glyphs: HashMap(u64, AtlasGlyph) = .{ },
-    changed: bool = false,      // pixels were added since `changed` was last cleared
 };
 
+// An empty one, of this many pixels.
 Atlas.new := proc(a: Allocator, width: u32, height: u32) -> Result(TextError, Self) {
     pixels := a.alloc(u8, usize.from(width) * usize.from(height)).ok orelse return .out_of_memory;
     for p: in pixels { p* = 0 }
     return Self{ .width = width, .height = height, .pixels = pixels };
 };
 
+// Frees it, with the same allocator.
 Atlas.drop := proc(this: *mut Self, a: Allocator) {
     a.free(this*.pixels);
     this*.glyphs mut&.drop(a);
@@ -111,27 +117,31 @@ ColorAtlas := struct {
     width: u32,
     height: u32,
     pixels: *mut []u8,          // 4 bytes a pixel, rows from the top
+    changed: bool = false,      // as Atlas has it
+    // Internal.
     shelf_x: u32 = 1,
     shelf_y: u32 = 1,
     shelf_h: u32 = 0,
     glyphs: HashMap(u64, AtlasGlyph) = .{ },
-    changed: bool = false,
 };
 
 NO_COLOR: u16 = 0xffff;         // AtlasGlyph.x of a glyph without a colour form
 
+// An empty one, of this many pixels.
 ColorAtlas.new := proc(a: Allocator, width: u32, height: u32) -> Result(TextError, Self) {
     pixels := a.alloc(u8, usize.from(width) * usize.from(height) * 4).ok orelse return .out_of_memory;
     for p: in pixels { p* = 0 }
     return Self{ .width = width, .height = height, .pixels = pixels };
 };
 
+// Frees it, with the same allocator.
 ColorAtlas.drop := proc(this: *mut Self, a: Allocator) {
     a.free(this*.pixels);
     this*.glyphs mut&.drop(a);
     this* = undefined;
 };
 
+// Forgets every glyph, to start again when it is full.
 ColorAtlas.clear := proc(this: *mut Self) {
     for p: in this*.pixels { p* = 0 }
     this*.glyphs mut&.clear();

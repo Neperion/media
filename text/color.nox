@@ -36,6 +36,7 @@ ColorBitmap := struct {
     pixels: *mut []u8,
 };
 
+// Frees the pixels, with the allocator they came from.
 ColorBitmap.drop := proc(this: *mut Self, a: Allocator) {
     if this*.pixels.len > 0 { a.free(this*.pixels) }
     this* = undefined;

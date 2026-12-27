@@ -76,6 +76,7 @@ pixel := proc(bytes: *[]u8, at: usize, bits: u32, grey: bool, alpha_bits: u32) -
     }
 };
 
+// Reads a TGA picture; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     if bytes.len < 18 {
         return .truncated;
