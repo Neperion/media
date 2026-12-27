@@ -17,7 +17,7 @@ make a small game step by step, and the
 | Page (`--target wasm32-freestanding`) | a canvas, DOM events (`js/media.js`), the Gamepad API | AudioWorklet (`js/media-sound.js`) | works |
 | Windows | Win32 (raw input for captured mice), Windows.Gaming.Input (XInput without it), HID, DirectInput force feedback | WASAPI | works (cross-built with MinGW, tried on Windows) |
 | Linux, no desktop (a console, a kiosk) | the screen through KMS (DRM dumb buffers), keyboards and mice through evdev | ALSA | works on a pretend card (`tests/fake_drm.c`), not tried on a real one |
-| macOS | AppKit, GameController and AVFoundation through the Objective-C runtime | Core Audio (AudioQueue) | compiles and links for Apple silicon and Intel Macs, not run on a Mac yet |
+| macOS | AppKit, GameController and AVFoundation through the Objective-C runtime | Core Audio (AudioQueue) | works (tried on an Apple silicon Mac; Intel Macs: compiled and linked only) |
 
 On macOS nothing is linked but the system's libc: the frameworks are
 opened while the program starts (`dlopen`) and their Objective-C classes
@@ -440,10 +440,10 @@ through AudioQueue (devices by name), cameras through AVFoundation;
 
 - Not yet: input methods (typed characters come as `.text`, dead keys
   too, nothing is composed), rumble, raw joysticks and force feedback.
-- Not yet run on a Mac: every example and tester is built for
-  `aarch64-macos` and `x86_64-macos` against Apple's headers (as Zig ships
-  them) and linked with `ld64.lld` against libSystem, which is how it was
-  checked.
+- Run on a Mac (Apple silicon, macOS 26): the tests that aren't for Linux
+  only, the hello and windows examples, and the testers but the camera's.
+  Not tried there yet: cameras, controllers, pens. For `x86_64-macos`
+  everything is only compiled against Apple's headers and linked.
 
 ### Files: drops, dialogs, links
 
