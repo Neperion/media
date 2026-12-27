@@ -441,8 +441,9 @@ gamepads through GameController (lights and player numbers too), sound
 through AudioQueue (devices by name), cameras through AVFoundation;
 `handle()` gives a CAMetalLayer for `gpu`.
 
-- A held letter repeats: media turns off, for its own programs, the
-  accents macOS would offer instead (they replace a letter already typed).
+- A held letter offers its accents (é è ê) while a text field has the
+  keyboard (`text_input`), as in other Mac programs: the one chosen comes
+  as a Backspace key, then `.text`. Anywhere else held keys repeat.
 - The dock's progress is a bar over the program's icon.
 - Notifications: macOS asks the person the first time a program shows
   one, and shows its banners once they allow it; a program needs a bundle.

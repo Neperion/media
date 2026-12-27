@@ -309,11 +309,6 @@ start := proc() -> bool {
     make_classes();
     app.delegate = send(class("NoxMediaDelegate\x00"&), "new\x00"&);
     _ = send_o(ns_app, "setDelegate:\x00"&, app.delegate);
-    // held letters repeat, as on the other systems: the accents macOS would
-    // offer replace a letter already typed, which `.text` can't say
-    off := send_u(class("NSNumber\x00"&), "numberWithBool:\x00"&, 0);
-    settings := send_oo(class("NSDictionary\x00"&), "dictionaryWithObject:forKey:\x00"&, off, string("ApplePressAndHoldEnabled"&));
-    _ = send_o(send(class("NSUserDefaults\x00"&), "standardUserDefaults\x00"&), "registerDefaults:\x00"&, settings);
     mode := objc.sym("NSDefaultRunLoopMode\x00"&);
     app.mode = (*Obj).from(mode)* if mode != 0 else objc.retain(string("kCFRunLoopDefaultMode"&));
     app.pasteboard_text = objc.retain(string("public.utf8-plain-text"&));
@@ -456,8 +451,14 @@ plain_text := proc(text: Obj) -> Obj {
 };
 
 insert_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len: usize) {
-    _ = cmd; _ = at; _ = len;
+    _ = cmd; _ = len;
     s := shared_of_view(this)? orelse return;
+    // An accent chosen in the menu of a held letter replaces that letter:
+    // a Backspace first, as the letter before the caret (`selected_range`).
+    if s*.composing_len == 0 and at != NOT_FOUND and at != usize.max {
+        s.push(.{ .key = .{ .key = .backspace, .down = true, .repeat = false, .mods = .{ } } });
+        s.push(.{ .key = .{ .key = .backspace, .down = false, .repeat = false, .mods = .{ } } });
+    }
     s.compose(""&, 0);
     type_text(s, objc.string_of(plain_text(text))? orelse return);
 };
@@ -1896,7 +1897,9 @@ key_event := proc(s: *mut Shared, e: Obj, down: bool) {
     if objc.string_of(send(context, "selectedKeyboardInputSource\x00"&))? => source: { layout = source.starts_with("com.apple.keylayout."&) }
     taken := false;
     s*.typed_len = 0;
-    if context != null and (layout or s*.typing) {
+    // (a held letter opens the menu of accents in a text field, and repeats
+    // anywhere else: the repeats aren't shown to AppKit then)
+    if context != null and (s*.typing or layout and !repeat) {
         s*.interpreting = true;
         _ = send_o(s*.view, "interpretKeyEvents:\x00"&, send_o(class("NSArray\x00"&), "arrayWithObject:\x00"&, e));
         s*.interpreting = false;
