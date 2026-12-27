@@ -456,8 +456,8 @@ insert_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len:
     // An accent chosen in the menu of a held letter replaces that letter:
     // a Backspace first, as the letter before the caret (`selected_range`).
     if s*.composing_len == 0 and at != NOT_FOUND and at != usize.max {
-        s.push(.{ .key = .{ .key = .backspace, .down = true, .repeat = false, .mods = .{ } } });
-        s.push(.{ .key = .{ .key = .backspace, .down = false, .repeat = false, .mods = .{ } } });
+        s.push(.{ .key = .{ .key = .backspace, .down = true, .repeat = false, .mods = mods_of(0) } });
+        s.push(.{ .key = .{ .key = .backspace, .down = false, .repeat = false, .mods = mods_of(0) } });
     }
     s.compose(""&, 0);
     type_text(s, objc.string_of(plain_text(text))? orelse return);
