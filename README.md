@@ -1163,7 +1163,15 @@ nox run testers/keyboard.nox -- 30 keyboard.png demo    # 30 frames with made-up
 
 The testers use [ui](https://github.com/Neperion/ui) for their panels, buttons and
 sliders: it sits next to this library (`../ui`), as in the
-repositories' folder. `testers/kit/` holds what they share. `shell.nox`
+repositories' folder. ui's `build.nox` names a published media of its own;
+point it at this one, so that both are the same media (otherwise the build
+stops at "cannot convert '*mut Window' to '*mut Window'"):
+
+```
+.media = .{ .path = "../media" },       // in ../ui/build.nox, for its .media entry
+```
+
+`testers/kit/` holds what they share. `shell.nox`
 runs the window, the UI and the frames. A frame redraws only what moves
 over a base kept from the last change, so the testers run at 60 frames a
 second on the processor. `canvas.nox` draws shapes from their distance

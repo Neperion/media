@@ -9,6 +9,7 @@
 // came with until `take_fd`; `call_fds` and `reply_fds` send some.
 std := import("std.nox");
 using std.prelude;
+builtin := import("builtin");
 c := import("c");
 sock := import("sys/socket.h");
 evdev := import("evdev.nox");
@@ -571,7 +572,8 @@ Bus.authenticate := proc(this: *mut Self) -> bool {
         if got >= 2 and answer[got - 2] == '\r' and answer[got - 1] == '\n' { break }
     }
     if got < 2 or !answer&[0..2].eq("OK"&) { return false }
-    // fds with the messages, where the bus can
+    // fds with the messages, where the bus can (sent as Linux lays them out)
+    if builtin.target.os != .linux { return this.send("BEGIN\r\n"&) }
     if !this.send("NEGOTIATE_UNIX_FD\r\n"&) { return false }
     line_end := this.read_line(answer mut&)? orelse return false;
     this*.unix_fds = answer&[0..line_end].starts_with("AGREE_UNIX_FD"&);
@@ -700,12 +702,16 @@ Bus.send_with := proc(this: *mut Self, bytes: *[]u8, fds: *[]c.int) -> bool {
     msg.msg_iov = iov mut&;
     msg.msg_iovlen = 1;
     msg.msg_control = c.void(control mut&[0..].ptr);
-    msg.msg_controllen = (len + 7) & ~usize.from(7);
+    msg.msg_controllen = ControlLen.truncate((len + 7) & ~usize.from(7));
     k := sock.sendmsg(this*.fd, msg&, sock.MSG_NOSIGNAL);
     if k <= 0 { return false }
     return this.send(bytes[usize.from(k)..]);
 };
 
+// (what other systems call these: there programs only build this, to test
+// the messages, and no fds are asked for)
+ControlLen := usize if builtin.target.os == .linux else c.uint;
+CLOSE_ON_EXEC: c.int = sock.MSG_CMSG_CLOEXEC if builtin.target.os == .linux else 0;
 CMSG_HEADER: usize = 16;                    // struct cmsghdr on 64-bit Linux: len (8), level, type
 CONTROL_SIZE: usize = CMSG_HEADER + BUS_FDS * 4;
 
@@ -797,7 +803,7 @@ Bus.fill := proc(this: *mut Self) -> bool {
     msg.msg_iovlen = 1;
     msg.msg_control = c.void(control mut&[0..].ptr);
     msg.msg_controllen = CONTROL_SIZE;
-    k := sock.recvmsg(this*.fd, msg mut&, sock.MSG_CMSG_CLOEXEC);
+    k := sock.recvmsg(this*.fd, msg mut&, CLOSE_ON_EXEC);
     if k <= 0 {
         this.close();
         return false;
