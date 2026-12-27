@@ -108,13 +108,32 @@ smin := proc(a: f32, b: f32, k: f32) -> f32 {
 
 // ---------------------------------------------------------------- fonts
 
-// Inter, regular and semibold (ui's built-in letters), at any size.
+// Inter, regular and semibold (ui's built-in letters), at any size, and the
+// system's fonts for the characters it hasn't (Chinese, Japanese, emoji...:
+// what someone may type), looked for when the first one comes.
 Fonts := struct {
     regular: text.Font,
     bold: text.Font,
     atlas: text.Atlas,
+    colors: ?text.ColorAtlas = null,    // emoji
+    others: List(Other) = .{ },
+    looked: bool = false,
     a: Allocator,
 };
+
+// One of the system's fonts, read when a character may be in it.
+Other := struct {
+    path: *mut []u8,
+    index: u32,
+    kind: text.FontKind,
+    font: text.Font = undefined,    // once it is `there`
+    there: bool = false,
+    tried: bool = false,
+    color: bool = false,
+};
+
+// The font a character is drawn with, and its number for the atlas.
+Chosen := struct { font: *text.Font, id: u32, gid: u32, color: bool = false };
 
 Fonts.new := proc(a: Allocator) -> Self {
     r := text.Font.parse(INTER&).ok orelse panic("testers: the built-in font doesn't read");
@@ -126,6 +145,56 @@ Fonts.new := proc(a: Allocator) -> Self {
 Fonts.get := proc(this: *Self, f: Font) -> *text.Font {
     if f == .bold { return this*.bold& }
     return this*.regular&;
+};
+
+// The font that draws `code` in place of `f` when that hasn't it (`f`
+// itself, with its box for unknown characters, when none has).
+Fonts.choose := proc(this: *mut Self, f: Font, code: u32) -> Chosen {
+    own := this.get(f);
+    gid := own.glyph_index(code);
+    first := Chosen{ .font = own, .id = 1 if f == .bold else 0, .gid = gid };
+    if gid != 0 or code < 0x20 { return first }
+    if !this*.looked {
+        this*.looked = true;
+        if text.system_fonts(std.Stream.blocking(), this*.a).ok => found: {
+            for o: in found.list.elems {
+                if this*.others mut&.append(this*.a, .{ .path = o*.path, .index = o*.index, .kind = o*.kind }) == .err { this*.a.free(o*.path) }
+            }
+            found.list mut&.drop(this*.a);
+        }
+    }
+    // the kind made for it, then Chinese fonts (they have kana), then any
+    want := text.font_for(code);
+    for round: in 0..3 {
+        for o: in this*.others.elems, i: u32 in 0.. {
+            fits := o*.kind == want if round == 0 else o*.kind == .cjk if round == 1 else o*.kind == .any or o*.kind == .symbols;
+            if !fits { continue }
+            font := o.read(this*.a)? orelse continue;
+            other := font.glyph_index(code);
+            if other != 0 { return .{ .font = font, .id = 2 + i, .gid = other, .color = o*.color } }
+        }
+    }
+    return first;
+};
+
+// Its font, or null when the file doesn't read. The file is mapped, not
+// read whole: Apple's emoji are 190 MB.
+Other.read := proc(this: *mut Self, a: Allocator) -> ?*text.Font {
+    if !this*.tried {
+        this*.tried = true;
+        if builtin.target.arch != .wasm32 {     // (a page has no system fonts)
+            s := std.Stream.blocking();
+            file := std.fs.File.open(s, this*.path).ok orelse return null;
+            defer file.close(s);
+            mapped := file.map(s).ok orelse return null;
+            font := text.Font.parse_index(mapped.bytes, this*.index).ok orelse return null;
+            this*.color = text.has_color(font&);
+            this*.font = font;
+            this*.there = true;
+        }
+    }
+    if !this*.there { return null }
+    return this*.font&;
 };
 
 // ---------------------------------------------------------------- canvas
@@ -496,53 +565,98 @@ Canvas.label := proc(this: *Self, x: f32, cy: f32, size: f32, font: Font, color:
 
 // How wide text is, in units.
 Canvas.measure := proc(this: *Self, size: f32, font: Font, s: *[]u8) -> f32 {
-    return text.width(this*.fonts.get(font), size, s);
-};
-
-Canvas.bytes := proc(this: *Self, x: f32, baseline: f32, size: f32, font: Font, color: Color, s: *[]u8) -> f32 {
-    fonts := this*.fonts;
-    tf := fonts.get(font);
-    font_id: u32 = 1 if font == .bold else 0;
-    k := this*.k;
-    px := size * k;
-    if px < 1.0 or px > 250.0 { return 0.0 }
-    sc := tf.scale(px);
-    pen := x * k + this*.ox;
-    base := to_pixel(baseline * k + this*.oy + 0.5, true);
-    stride := usize.from(this*.width);
-    clip := this*.clip;
-    prev: u32 = 0;
+    total: f32 = 0.0;
+    last: ?Chosen = null;
     i: usize = 0;
     while i < s.len {
         (code:, n:) = text.next_char(s, i);
         i += n;
-        gid := tf.glyph_index(code);
-        if prev != 0 { pen += tf.kerning(prev, gid) * sc }
-        prev = gid;
-        got := fonts*.atlas mut&.glyph(fonts*.a, tf, font_id, gid, px);
-        if got == .err {
-            // full: start again (glyphs come back as they are drawn)
-            fonts*.atlas mut&.clear();
-            got = fonts*.atlas mut&.glyph(fonts*.a, tf, font_id, gid, px);
-        }
-        if got.ok => g: {
-            gx := to_pixel(pen + 0.5, true) + i32.from(g.left);
-            gy := base + i32.from(g.top);
-            x0 := gx if gx > clip.x0 else clip.x0;
-            y0 := gy if gy > clip.y0 else clip.y0;
-            x1 := gx + i32.from(g.w) if gx + i32.from(g.w) < clip.x1 else clip.x1;
-            y1 := gy + i32.from(g.h) if gy + i32.from(g.h) < clip.y1 else clip.y1;
-            atlas := fonts*.atlas&;
-            for py: in y0..y1 {
-                src := (usize.from(g.y) + usize.from(py - gy)) * usize.from(atlas*.width) + usize.from(g.x);
-                row := usize.from(py) * stride;
-                for qx: in x0..x1 {
-                    cov := atlas*.pixels[src + usize.from(qx - gx)]*;
-                    if cov > 0 { blend(this*.pixels[row + usize.from(qx)], color, f32.from(cov) / 255.0) }
-                }
-            }
-        }
-        pen += tf.advance(gid) * sc;
+        c := this*.fonts.choose(font, code);
+        if last? => l: { if l.id == c.id { total += c.font.kerning(l.gid, c.gid) * c.font.scale(size) } }
+        total += c.font.advance(c.gid) * c.font.scale(size);
+        last = c;
+    }
+    return total;
+};
+
+Canvas.bytes := proc(this: *Self, x: f32, baseline: f32, size: f32, font: Font, color: Color, s: *[]u8) -> f32 {
+    fonts := this*.fonts;
+    k := this*.k;
+    px := size * k;
+    if px < 1.0 or px > 250.0 { return 0.0 }
+    pen := x * k + this*.ox;
+    base := to_pixel(baseline * k + this*.oy + 0.5, true);
+    last: ?Chosen = null;
+    i: usize = 0;
+    while i < s.len {
+        (code:, n:) = text.next_char(s, i);
+        i += n;
+        c := fonts.choose(font, code);
+        sc := c.font.scale(px);
+        if last? => l: { if l.id == c.id { pen += c.font.kerning(l.gid, c.gid) * sc } }
+        last = c;
+        if !c.color or !this.emoji(c, px, pen, base, color) { this.outline(c, px, pen, base, color) }
+        pen += c.font.advance(c.gid) * sc;
     }
     return (pen - this*.ox) / k - x;
+};
+
+// The pixels a glyph covers within the clip, its top left at (gx, gy).
+Canvas.covered := proc(this: *Self, gx: i32, gy: i32, w: u16, h: u16) -> Area {
+    clip := this*.clip;
+    return .{
+        .x0 = std.math.max(gx, clip.x0), .y0 = std.math.max(gy, clip.y0),
+        .x1 = std.math.min(gx + i32.from(w), clip.x1), .y1 = std.math.min(gy + i32.from(h), clip.y1),
+    };
+};
+
+// A glyph from its outline.
+Canvas.outline := proc(this: *Self, c: Chosen, px: f32, pen: f32, base: i32, color: Color) {
+    fonts := this*.fonts;
+    atlas := fonts*.atlas mut&;
+    got := atlas.glyph(fonts*.a, c.font, c.id, c.gid, px);
+    if got == .err {
+        // full: start again (glyphs come back as they are drawn)
+        atlas.clear();
+        got = atlas.glyph(fonts*.a, c.font, c.id, c.gid, px);
+    }
+    g := got.ok orelse return;
+    gx := to_pixel(pen + 0.5, true) + i32.from(g.left);
+    gy := base + i32.from(g.top);
+    r := this.covered(gx, gy, g.w, g.h);
+    for py: in r.y0..r.y1 {
+        src := (usize.from(g.y) + usize.from(py - gy)) * usize.from(atlas*.width) + usize.from(g.x);
+        row := usize.from(py) * usize.from(this*.width);
+        for qx: in r.x0..r.x1 {
+            cov := atlas*.pixels[src + usize.from(qx - gx)]*;
+            if cov > 0 { blend(this*.pixels[row + usize.from(qx)], color, f32.from(cov) / 255.0) }
+        }
+    }
+};
+
+// A glyph in its own colours (an emoji); false when it has none.
+Canvas.emoji := proc(this: *Self, c: Chosen, px: f32, pen: f32, base: i32, color: Color) -> bool {
+    fonts := this*.fonts;
+    if fonts*.colors == null { fonts*.colors = text.ColorAtlas.new(fonts*.a, 1024, 1024).ok orelse return false }
+    atlas := fonts*.colors? mut&;
+    own: [4]u8 = [color.r, color.g, color.b, 255];
+    got := atlas.glyph(fonts*.a, c.font, c.id, c.gid, px, own);
+    if got == .err {
+        atlas.clear();
+        got = atlas.glyph(fonts*.a, c.font, c.id, c.gid, px, own);
+    }
+    if got == .err { return false }
+    g := got.ok? orelse return false;
+    gx := to_pixel(pen + 0.5, true) + i32.from(g.left);
+    gy := base + i32.from(g.top);
+    r := this.covered(gx, gy, g.w, g.h);
+    for py: in r.y0..r.y1 {
+        src := (usize.from(g.y) + usize.from(py - gy)) * usize.from(atlas*.width) + usize.from(g.x);
+        row := usize.from(py) * usize.from(this*.width);
+        for qx: in r.x0..r.x1 {
+            p := atlas*.pixels[(src + usize.from(qx - gx)) * 4..];
+            if p[3]* > 0 { blend(this*.pixels[row + usize.from(qx)], .{ .r = p[0]*, .g = p[1]*, .b = p[2]* }, f32.from(p[3]*) / 255.0 * f32.from(color.a) / 255.0) }
+        }
+    }
+    return true;
 };

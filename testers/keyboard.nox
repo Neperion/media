@@ -159,6 +159,9 @@ App := struct {
     shaped: bool = false,
     look_at: f64 = 0.0,                         // when to ask the system again
     super_name: *str = "Super"&,
+    mac: bool = false,                          // Option and Cmd: other names, and the other way round
+    focused: bool = builtin.target.os != .macos,    // (a Mac tells of the first focus too)
+    blink: bool = false,                        // the caret shows
     layout: usize = 0,                          // 0 ANSI, 1 ISO
     last: ?media.KeyEvent = null,
     last_learnable: u16 = 0,                    // the last key down, while no modifier is held
@@ -264,6 +267,7 @@ App.step := proc(this: *mut Self) -> bool {
     if s*.frames == 0 and !s*.demo {
         s*.ui_keys = false;
         this*.super_name = media.super_name();
+        this*.mac = this*.super_name.eq("Cmd"&);
         _ = this.ask_system();
         this.print_caps();
     }
@@ -277,6 +281,7 @@ App.step := proc(this: *mut Self) -> bool {
             .key => k: do { this.on_key(k) }
             .text => ch: do { this.on_text(ch) }
             .focus => on: do {
+                this*.focused = on;
                 if !on { this*.held = [false].repeat(KEYS) }
             }
             else { }
@@ -293,7 +298,11 @@ App.step := proc(this: *mut Self) -> bool {
             moving = true;
         }
     }
-    s*.animate = moving or this*.typed_len > 0;     // (the caret blinks)
+    // (a caret that blinks is four frames a second, while it has the focus)
+    turn := s*.now * 1.8;
+    blink := this*.focused and turn - f64.from(i64.from(turn)) < 0.55;
+    s*.animate = moving or blink != this*.blink;
+    this*.blink = blink;
     if s.wants_frame() {
         u := s.begin_ui();
         describe(this, u);
@@ -513,25 +522,34 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
     inner := tc&.cut(14.0, 0.0, tw - 28.0, th);
     text := this*.typed&[0..this*.typed_len];
     size: f32 = 22.0;
-    width := inner&.measure(size, .regular, text);
+    // (what an input method or a dead key has so far is drawn here too,
+    // underlined)
+    composing := this*.shell.win&.composition();
+    typed := inner&.measure(size, .regular, text);
+    width := typed + inner&.measure(size, .regular, composing.text);
     x := 14.0;
     if width > tw - 40.0 { x = tw - 26.0 - width }
     base := th / 2.0 + size * 0.36;
-    if this*.typed_len == 0 {
+    empty := this*.typed_len == 0 and composing.text.len == 0;
+    if empty {
         _ = inner&.text(14.0, base, size, .regular, L.faint, "Type here…");
     } else {
         _ = inner&.bytes(x, base, size, .regular, L.text, text);
+        if composing.text.len > 0 {
+            _ = inner&.bytes(x + typed, base, size, .regular, L.accent, composing.text);
+            inner&.rect(x + typed, base + 5.0, width - typed, 2.0, 1.0, L.accent);
+        }
     }
-    blink := f32.from(s*.now * 1.8) - f32.from(i32.from(s*.now * 1.8));
-    cx := (x + width + 2.0) if this*.typed_len > 0 else 14.0;
-    if blink < 0.55 {
+    before := composing.text[0..std.math.min(composing.caret, composing.text.len)];
+    cx := (x + typed + inner&.measure(size, .regular, before) + 2.0) if !empty else 14.0;
+    if this*.blink {
         tc&.rect(cx, th / 2.0 - 14.0, 2.0, 28.0, 1.0, L.accent);
     }
     // input methods (Chinese, Japanese, Korean...) show their choices by it
     caret := [tr.x + cx * k, tr.y + (th / 2.0 - 14.0) * k, 2.0 * k, 28.0 * k];
     if caret[0] != this*.caret[0] or caret[1] != this*.caret[1] or caret[3] != this*.caret[3] {
         this*.caret = caret;
-        this*.shell.win mut&.text_input(media.TextInput{ .area = caret });
+        this*.shell.win mut&.text_input(media.TextInput{ .area = caret, .inline = true });
     }
     // the last key, big, with its modifiers
     lr := s.rect_of(this*.last_box);
@@ -548,11 +566,30 @@ cap_sd := proc(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, iso_enter: bool
     return kit.minf(upper, lower);
 };
 
+// Where a key is: a Mac's Option and Cmd are the other way round.
+App.cap_x := proc(this: *Self, cap: *Cap) -> f32 {
+    if !this*.mac { return cap*.x }
+    switch cap*.key {
+        226 do { return 1.25 }
+        227 do { return 2.5 }
+        231 do { return 10.0 }
+        230 do { return 11.25 }
+        else { return cap*.x }
+    }
+};
+
+// A modifier's name on this system.
+App.named := proc(this: *Self, word: *str) -> *str {
+    if word.ptr == SUPER.ptr { return this*.super_name }
+    if this*.mac and word.eq("Alt"&) { return "Option"& }
+    return word;
+};
+
 // One key: `lit` 0 (as tested or not) to 1 (held).
 draw_cap := proc(this: *App, c: *Canvas, cap: *Cap, lit: f32) {
     n := usize.from(cap*.key);
     tested := this*.tested[n];
-    x := cap*.x * UNIT + GAP / 2.0;
+    x := this.cap_x(cap) * UNIT + GAP / 2.0;
     y := cap*.y * UNIT + GAP / 2.0;
     w := cap*.w * UNIT - GAP;
     h := cap*.h * UNIT - GAP;
@@ -608,7 +645,7 @@ legend := proc(this: *App, c: *Canvas, cap: *Cap, w: f32, cx: f32, cy: f32, ink:
         if alt != 0 { sign(alt, cx + side, cy + 7.0 * big, 12.0, .regular, ink.fade(0.75)) }
         return;
     }
-    text := this*.super_name if cap*.main.ptr == SUPER.ptr else cap*.main;
+    text := this.named(cap*.main);
     // one character big, F1 to F12 a little smaller, words small enough to fit
     chars: usize = 0;
     for b: in text {
@@ -652,6 +689,15 @@ last_key := proc(this: *App, c: *Canvas, w: f32, h: f32) {
         if cap? => cp: {
             legend(this, c, cp, size - 10.0, size / 2.0, y + 4.0 + (size - 14.0) / 2.0, ink, 1.6);
             name = cp*.name if cp*.name.len > 0 else cp*.main;
+            if this*.mac {
+                switch cp*.key {
+                    226 do { name = "Left Option"& }
+                    227 do { name = "Left Cmd"& }
+                    230 do { name = "Right Option"& }
+                    231 do { name = "Right Cmd"& }
+                    else { }
+                }
+            }
             if this*.low[usize.from(n)] != 0 {
                 m := std.unicode.utf8_encode(boards.capital(this*.low[usize.from(n)]), (*mut [4]u8).from(name_buf mut&)).ok orelse 0;
                 name = name_buf&[0..m];
@@ -672,7 +718,7 @@ last_key := proc(this: *App, c: *Canvas, w: f32, h: f32) {
         fit := kit.minf(1.0, (w - tx) / 290.0);
         mh := 26.0 * fit;
         for word: in MODS&, on: in held& {
-            m := (this*.super_name if word*.ptr == SUPER.ptr else word*)&;
+            m := this.named(word*)&;
             mw := c.measure(12.0 * fit, .bold, m*) + 20.0 * fit;
             if on* {
                 c.rect(mx, y + 77.0 - mh / 2.0, mw, mh, mh / 2.0, L.accent);

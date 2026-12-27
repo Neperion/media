@@ -86,7 +86,9 @@ App.step := proc(this: *mut Self) -> bool {
         }
     }
     // a GIF's frames, each for its time
+    plays := false;
     if this*.frames? => anim: {
+        plays = anim.frames.len > 1;
         if anim.frames.len > 1 {
             delay := f64.from(anim.frames[this*.frame]*.delay);
             if s*.now - this*.frame_t >= delay {
@@ -95,7 +97,7 @@ App.step := proc(this: *mut Self) -> bool {
             }
         }
     }
-    s*.animate = this*.drag != null or s*.now - this*.drop_t < 1.0 or s*.now - this*.status_at < 1.0 or (this*.frames != null);
+    s*.animate = this*.drag != null or s*.now - this*.drop_t < 1.0 or s*.now - this*.status_at < 1.0 or plays;
     if s.wants_frame() {
         u := s.begin_ui();
         describe(this, u);

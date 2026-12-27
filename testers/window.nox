@@ -8,6 +8,7 @@
 //
 //     nox run testers/window.nox           (close the window to quit)
 std := import("std.nox");
+builtin := import("builtin");
 using std.prelude;
 media := import("../media.nox");
 ui := import("../../ui/ui.nox");
@@ -33,7 +34,7 @@ App := struct {
     colour: ?usize = null,          // of COLOURS, filling the screen
     tallest: u32 = 0,               // the window's height while it does
     full: bool = false,
-    focused: bool = true,
+    focused: bool = !MAC,               // (a Mac tells of the first focus too)
     title: String = .{ },
     clip: String = .{ },
     pasted: String = .{ },
@@ -44,6 +45,7 @@ App := struct {
     on_top: bool = false,
     awake: bool = false,
     flash_at: f64 = -1.0,           // when to ask for attention (-1: not asked)
+    ago: i32 = 0,                   // the age shown for the newest event, in seconds
     look: media.Appearance = .{ },
     power: media.Power = .{ },
     langs: [64]u8 = [0].repeat(64),
@@ -111,6 +113,20 @@ App.colour_event := proc(this: *mut Self, e: media.Event) {
     if next { this*.colour = (now + 1) % COLOURS.len }
 };
 
+// A Mac's window also goes fullscreen by its green button or Control-
+// Command-F: it is when it covers a screen, its title bar gone.
+App.see_full := proc(this: *mut Self, size: [2]u32) {
+    screens: [4]media.Screen = [media.Screen{ }].repeat(4);
+    full := false;
+    for sc: in this*.shell.win mut&.screens(screens mut&[0..]) {
+        if i32.from(size[0]) == sc*.bounds[2] and i32.from(size[1]) >= sc*.usable[3] { full = true }
+    }
+    if full != this*.full {
+        this*.full = full;
+        this*.shell mut&.invalidate();
+    }
+};
+
 App.step := proc(this: *mut Self) -> bool {
     s := this*.shell mut&;
     for e: in s.poll() {
@@ -121,6 +137,7 @@ App.step := proc(this: *mut Self) -> bool {
         switch e* {
             .resized => r: do {
                 this*.resizes += 1;
+                if MAC { this.see_full(r) }
                 this.note(f"Resized to {r[0]} × {r[1]}", L.accent);
             }
             .focus => on: do {
@@ -167,7 +184,12 @@ App.step := proc(this: *mut Self) -> bool {
         this.note("Asked for attention" if !this*.focused else "Had the focus: no need to ask", L.accent);
     }
     newest := this*.log[(this*.log_at + LOG - 1) % LOG].t;
-    s*.animate = s*.now - newest < 61.0;     // ("2 s ago" counts up)
+    // a new line glows for a moment; then "2 s ago" counts up for a minute,
+    // one frame a second
+    age := s*.now - newest;
+    ago := i32.from(age) if age < 61.0 else 61;
+    s*.animate = age < 1.6 or ago != this*.ago;
+    this*.ago = ago;
     if this*.colour? => i: {
         if s.wants_frame() {
             c := s.frame();
@@ -189,6 +211,8 @@ App.step := proc(this: *mut Self) -> bool {
     }
     return s.next();
 };
+
+MAC := builtin.target.os == .macos;         // (F11 there shows the desktop)
 
 PROGRESS: [5]*str = ["none"&, "40%"&, "paused at 60%"&, "failed at 80%"&, "busy"&];
 
@@ -368,7 +392,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
             if u.button("Colours") { this.show_colours() }
-            if u.button_primary("Leave" if this*.full else "Fullscreen" if s.narrow() else "Fullscreen (F11)") { this.toggle_full() }
+            if u.button_primary("Leave" if this*.full else "Fullscreen" if s.narrow() or MAC else "Fullscreen (F11)") { this.toggle_full() }
         });
         s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
             u.column(.{ .width = .grow, .height = .fit if s.narrow() else .grow, .gap = 16.0 }, proc() {

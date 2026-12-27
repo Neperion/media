@@ -141,7 +141,10 @@ for e: in win mut&.poll(events mut&[..]) {
   text being composed itself: a `.composition` event says it changed,
   `win&.composition()` gives it (`.text`, `.caret`). Windows: IMM32. A
   page: a hidden text field at the caret takes the keys while one is set
-  (a canvas gets no input method). Linux: IBus, spoken to over D-Bus by
+  (a canvas gets no input method). macOS: AppKit's NSTextInputClient; the
+  list of choices is the system's, and the text being composed is always
+  the program's to draw, `inline` or not. A dead key (Option-E, then E)
+  works without a text field. Linux: IBus, spoken to over D-Bus by
   media itself (Fcitx 5 answers too, through its IBus front end); without
   one, text comes from the keys and the layout.
 - `win&.fullscreen(true)`, `win&.set_title(t)`.
@@ -438,8 +441,13 @@ gamepads through GameController (lights and player numbers too), sound
 through AudioQueue (devices by name), cameras through AVFoundation;
 `handle()` gives a CAMetalLayer for `gpu`.
 
-- Not yet: input methods (typed characters come as `.text`, dead keys
-  too, nothing is composed), rumble, raw joysticks and force feedback.
+- A held letter offers its accents (é è ê) while a text field has the
+  keyboard (`text_input`), as in other Mac programs: the one chosen comes
+  as a Backspace key, then `.text`. Anywhere else held keys repeat.
+- The dock's progress is a bar over the program's icon.
+- Notifications: macOS asks the person the first time a program shows
+  one, and shows its banners once they allow it; a program needs a bundle.
+- Not yet: rumble, raw joysticks and force feedback.
 - Run on a Mac (Apple silicon, macOS 26): the tests that aren't for Linux
   only, the hello and windows examples, and the testers, with its camera
   and microphone. Not tried there yet: controllers, pens. For `x86_64-macos`

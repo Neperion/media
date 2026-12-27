@@ -216,7 +216,17 @@ Shared := struct {
     flags: usize = 0,                       // the modifier keys as last seen
     drag_areas: types.DragAreas = .{ },
     file_list: types.FileList = .{ },
-    composing: [4]u8 = [0, 0, 0, 0],
+    // text being typed (key_event): the program's text field, what an
+    // input method or a dead key has so far, the characters a key gave
+    typing: bool = false,                   // `text_input` said where
+    text_area: [4]f32 = [0.0, 0.0, 0.0, 0.0],
+    composing: [COMPOSING]u8 = [0].repeat(COMPOSING),
+    composing_len: usize = 0,
+    composing_caret: usize = 0,
+    interpreting: bool = false,             // a key is being looked at: its characters wait in `typed`
+    typed: [64]u32 = [0].repeat(64),
+    typed_len: usize = 0,
+    screen: usize = 0,                      // the number of the screen it is on
     clip_count: isize = -1,                 // the pasteboard's changeCount as last seen
     look_asked: bool = false,
     look: types.Appearance = .{ },
@@ -309,7 +319,8 @@ start := proc() -> bool {
 };
 
 // The menu bar's application menu: Hide (Command-H) and Quit (Command-Q,
-// which the program hears as `.quit`).
+// which the program hears as `.quit`); and the Window menu: Minimize
+// (Command-M), Zoom, fullscreen (Control-Command-F).
 make_menu := proc(ns_app: Obj) {
     bar := objc.autorelease(send(class("NSMenu\x00"&), "new\x00"&));
     item := objc.autorelease(send(class("NSMenuItem\x00"&), "new\x00"&));
@@ -328,7 +339,25 @@ make_menu := proc(ns_app: Obj) {
         _ = send_o(menu, "addItem:\x00"&, objc.autorelease(made));
     }
     _ = send_o(item, "setSubmenu:\x00"&, menu);
+
+    window_item := objc.autorelease(send(class("NSMenuItem\x00"&), "new\x00"&));
+    _ = send_o(bar, "addItem:\x00"&, window_item);
+    window_menu := send(class("NSMenu\x00"&), "alloc\x00"&);
+    window_menu = objc.autorelease(send_o(window_menu, "initWithTitle:\x00"&, string("Window"&)));
+    window_entries: [3][3]*str = [
+        ["Minimize"&, "performMiniaturize:\x00"&, "m"&],
+        ["Zoom"&, "performZoom:\x00"&, ""&],
+        ["Enter Full Screen"&, "toggleFullScreen:\x00"&, "f"&],
+    ];
+    for e: in window_entries&, i: in 0.. {
+        made := send(class("NSMenuItem\x00"&), "alloc\x00"&);
+        made = objc.send_ooo(made, "initWithTitle:action:keyEquivalent:\x00"&, string(e*[0]), sel(e*[1]), string(e*[2]));
+        if i == 2 { _ = send_u(made, "setKeyEquivalentModifierMask:\x00"&, COMMAND | CONTROL) }
+        _ = send_o(window_menu, "addItem:\x00"&, objc.autorelease(made));
+    }
+    _ = send_o(window_item, "setSubmenu:\x00"&, window_menu);
     _ = send_o(ns_app, "setMainMenu:\x00"&, bar);
+    _ = send_o(ns_app, "setWindowsMenu:\x00"&, window_menu);
 };
 
 // media's classes: NoxMediaWindow (an NSWindow that takes the keyboard
@@ -356,6 +385,19 @@ make_classes := proc() {
     add(view, "draggingUpdated:\x00"&, drag_entered&, "Q@:@\x00"&);
     add(view, "draggingExited:\x00"&, drag_exited&, "v@:@\x00"&);
     add(view, "performDragOperation:\x00"&, drag_dropped&, "c@:@\x00"&);
+    // NSTextInputClient: input methods and dead keys
+    objc.add_protocol(view, "NSTextInputClient\x00"&);
+    add(view, "doCommandBySelector:\x00"&, nothing&, "v@::\x00"&);
+    add(view, "unmarkText\x00"&, unmark_text&, "v@:\x00"&);
+    add(view, "hasMarkedText\x00"&, has_marked_text&, "c@:\x00"&);
+    add(view, "validAttributesForMarkedText\x00"&, no_attributes&, "@@:\x00"&);
+    objc.add_raw(view, "insertText:replacementRange:\x00"&, usize.from(insert_text&), "v@:@{_NSRange=QQ}\x00"&);
+    objc.add_raw(view, "setMarkedText:selectedRange:replacementRange:\x00"&, usize.from(set_marked_text&), "v@:@{_NSRange=QQ}{_NSRange=QQ}\x00"&);
+    objc.add_raw(view, "selectedRange\x00"&, usize.from(selected_range&), "{_NSRange=QQ}@:\x00"&);
+    objc.add_raw(view, "markedRange\x00"&, usize.from(marked_range&), "{_NSRange=QQ}@:\x00"&);
+    objc.add_raw(view, "attributedSubstringForProposedRange:actualRange:\x00"&, usize.from(no_substring&), "@@:{_NSRange=QQ}^{_NSRange=QQ}\x00"&);
+    objc.add_raw(view, "firstRectForCharacterRange:actualRange:\x00"&, usize.from(first_rect&), "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\x00"&);
+    objc.add_raw(view, "characterIndexForPoint:\x00"&, usize.from(index_at&), "Q@:{CGPoint=dd}\x00"&);
     objc.register_class(view);
 
     d := objc.make_class("NSObject\x00"&, "NoxMediaDelegate\x00"&);
@@ -394,6 +436,98 @@ yes2 := proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize {
 nothing := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
     _ = this; _ = cmd; _ = arg;
     return 0;
+};
+
+// What NSTextInputClient asks of the view: the text being composed is the
+// window's `composing`, and nothing else of the program's text is known.
+Range := struct.ordered { location: usize, length: usize };
+
+NOT_FOUND: usize = usize.max >> 1;          // NSNotFound
+
+// The characters typed, from an NSString or an NSAttributedString.
+plain_text := proc(text: Obj) -> Obj {
+    if objc.responds(text, "string\x00"&) { return send(text, "string\x00"&) }
+    return text;
+};
+
+insert_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len: usize) {
+    _ = cmd; _ = len;
+    s := shared_of_view(this)? orelse return;
+    // An accent chosen in the menu of a held letter replaces that letter:
+    // a Backspace first, as the letter before the caret (`selected_range`).
+    if s*.composing_len == 0 and at != NOT_FOUND and at != usize.max {
+        s.push(.{ .key = .{ .key = .backspace, .down = true, .repeat = false, .mods = mods_of(0) } });
+        s.push(.{ .key = .{ .key = .backspace, .down = false, .repeat = false, .mods = mods_of(0) } });
+    }
+    s.compose(""&, 0);
+    type_text(s, objc.string_of(plain_text(text))? orelse return);
+};
+
+set_marked_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len: usize) {
+    _ = cmd; _ = len;
+    s := shared_of_view(this)? orelse return;
+    plain := plain_text(text);
+    // the caret in UTF-16 units: in bytes, the length of what is before it
+    units := get_u(plain, "length\x00"&);
+    before := objc.string_of(send_u(plain, "substringToIndex:\x00"&, std.math.min(at, units)))? orelse ""&;
+    s.compose(objc.string_of(plain)? orelse ""&, before.len);
+};
+
+unmark_text := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd; _ = arg;
+    if shared_of_view(this)? => s: { s.compose(""&, 0) }
+    return 0;
+};
+
+has_marked_text := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = cmd; _ = arg;
+    s := shared_of_view(this)? orelse return 0;
+    return 1 if s*.composing_len > 0 else 0;
+};
+
+no_attributes := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
+    _ = this; _ = cmd; _ = arg;
+    return usize.from(send(class("NSArray\x00"&), "array\x00"&));
+};
+
+no_substring := proc.callconv(.C)(this: Obj, cmd: Sel, at: usize, len: usize, actual: usize) -> Obj {
+    _ = this; _ = cmd; _ = at; _ = len; _ = actual;
+    return null;
+};
+
+selected_range := proc.callconv(.C)(this: Obj, cmd: Sel) -> Range {
+    _ = this; _ = cmd;
+    return .{ .location = 0, .length = 0 };
+};
+
+marked_range := proc.callconv(.C)(this: Obj, cmd: Sel) -> Range {
+    _ = cmd;
+    if shared_of_view(this)? => s: {
+        if s*.composing_len > 0 {
+            text := string(s*.composing&[0..s*.composing_len]);
+            return .{ .location = 0, .length = get_u(text, "length\x00"&) };
+        }
+    }
+    return .{ .location = NOT_FOUND, .length = 0 };
+};
+
+// Where the list of choices goes: by the caret, on the screen.
+first_rect := proc.callconv(.C)(this: Obj, cmd: Sel, at: usize, len: usize, actual: usize) -> Rect {
+    _ = cmd; _ = at; _ = len; _ = actual;
+    s := shared_of_view(this)? orelse return .{ };
+    k := f64.from(s*.scale);
+    content := content_rect(s*.window, objc.get_rect(s*.window, "frame\x00"&));
+    area := s*.text_area;
+    height := f64.from(area[3]) / k;
+    return .{
+        .origin = .{ .x = content.origin.x + f64.from(area[0]) / k, .y = content.origin.y + content.size.height - f64.from(area[1]) / k - height },
+        .size = .{ .width = f64.from(area[2]) / k, .height = height },
+    };
+};
+
+index_at := proc.callconv(.C)(this: Obj, cmd: Sel, x: f64, y: f64) -> usize {
+    _ = this; _ = cmd; _ = x; _ = y;
+    return NOT_FOUND;
 };
 
 mouse_entered := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
@@ -506,6 +640,7 @@ resigned_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
     _ = this; _ = cmd;
     if shared_of_note(arg)? => s: {
         s*.focused = false;
+        stop_composing(s);
         s.push(.{ .focus = false });
         if s*.popup { s.push(.dismissed) }      // the program (or another window) took the keyboard
         if s*.captured { capture_pointer(false) }
@@ -545,8 +680,23 @@ scale_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 
 screen_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
     _ = this; _ = cmd;
-    if shared_of_note(arg)? => s: { s.push(.screen_changed) }
+    if shared_of_note(arg)? => s: {
+        // (AppKit also says so when the window comes back from the Dock or
+        // from fullscreen, on the screen it was on)
+        now := screen_number(s*.window);
+        was := s*.screen;
+        if now == 0 or now == was { return 0 }
+        s*.screen = now;
+        if was == 0 { return 0 }        // (its first one)
+        s.push(.screen_changed);
+    }
     return 0;
+};
+
+// The number of the screen a window is on (0: none, as in the Dock).
+screen_number := proc(window: Obj) -> usize {
+    about := send(send(window, "screen\x00"&), "deviceDescription\x00"&);
+    return get_u(send_o(about, "objectForKey:\x00"&, string("NSScreenNumber"&)), "unsignedIntegerValue\x00"&);
 };
 
 occlusion_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
@@ -589,12 +739,15 @@ tray_item := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 
 note_clicked := proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize {
     _ = this; _ = cmd; _ = a;
+    // (one from an earlier run opens the program and is no event)
     id := objc.string_of(send(b, "identifier\x00"&))? orelse return 0;
     n: u32 = 0;
-    for ch: in id {
-        if ch* < '0' or ch* > '9' { return 0 }
-        n = n * 10 + u32.from(ch* - '0');
+    for i: in 1..=notes {
+        if objc.string_of(note_name(i))? => name: {
+            if name.eq(id) { n = i }
+        }
     }
+    if n == 0 { return 0 }
     if tray_owner? => s: { s.push(.{ .notification = .{ .id = n, .action = .clicked } }) }
     else { every_window(.{ .notification = .{ .id = n, .action = .clicked } }) }
     return 0;
@@ -750,7 +903,8 @@ make := proc(options: WindowOptions, parent: ?*mut Shared) -> Result(MediaError,
     }
     kind := options.kind if parent != null else types.WindowKind{ .normal };
     floating := kind == .popup_menu or kind == .tooltip;
-    style := 0 if options.borderless or floating else TITLED | CLOSABLE | MINIATURIZABLE | (RESIZABLE if options.resizable else 0);
+    // (a dialog goes to the Dock with its window, not by itself)
+    style := 0 if options.borderless or floating else TITLED | CLOSABLE | (MINIATURIZABLE if kind != .dialog else 0) | (RESIZABLE if options.resizable else 0);
     rect := Rect{ .size = .{ .width = w, .height = h } };
     window := send(class("NoxMediaWindow\x00"&), "alloc\x00"&);
     window = objc.send_rect_uuu(window, "initWithContentRect:styleMask:backing:defer:\x00"&, rect, style, 2, 0);
@@ -797,6 +951,7 @@ make := proc(options: WindowOptions, parent: ?*mut Shared) -> Result(MediaError,
     windows[slot] = s;
     s*.slot = slot;
     measure(s);
+    s*.screen = screen_number(window);
     _ = send_d(s*.layer, "setContentsScale:\x00"&, f64.from(s*.scale));
     _ = send_u(s*.layer, "setContentsGravity:\x00"&, 0);
     _ = send_o(s*.layer, "setContentsGravity:\x00"&, string("resize"&));
@@ -853,6 +1008,8 @@ Window.close := proc(this: *mut Self) {
     if s*.old_mode != 0 { this.restore_mode() }
     if s*.awake != 0 { this.keep_awake(false) }
     _ = this.set_tray(null);
+    had_keys := get_bool(s*.window, "isKeyWindow\x00"&);
+    parent := s*.parent;
     if s*.parent? => p: {
         objc.send_op(p*.window, "removeChildWindow:\x00"&, s*.window, 0);
         if p*.blocker == s { p*.blocker = null }
@@ -877,6 +1034,23 @@ Window.close := proc(this: *mut Self) {
     s*.file_list mut&.drop(std.heap.allocator);
     std.heap.allocator.destroy(s);
     this* = undefined;
+    if had_keys { give_keys(parent) }
+};
+
+// The keyboard goes to `first`, or to another window when there is none,
+// after the one that had it closed (AppKit doesn't always see to it).
+give_keys := proc(first: ?*mut Shared) {
+    to := first;
+    for w: in windows& {
+        if to != null { break }
+        o := w*? orelse continue;
+        if !o*.popup and !o*.tooltip and get_bool(o*.window, "isVisible\x00"&) { to = o }
+    }
+    s := to? orelse return;
+    if s*.blocker? => dialog: { s = dialog }
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    _ = send(s*.window, "makeKeyWindow\x00"&);
 };
 
 Window.set_title := proc(this: *Self, title: *str) {
@@ -939,14 +1113,27 @@ Window.set_cursor_picture := proc(this: *mut Self, pixels: *[]u32, width: u32, h
     return true;
 };
 
-// Input methods aren't asked on macOS yet: typed characters come as
-// `.text` (dead keys too), nothing is composed.
 Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
-    _ = this; _ = input;
+    s := this*.s;
+    pool := objc.pool_push();
+    defer objc.pool_pop(pool);
+    if input? => field: {
+        moved := !s*.typing;
+        for v: in field.area&, was: in s*.text_area& { if v* != was* { moved = true } }
+        s*.typing = true;
+        s*.text_area = field.area;
+        if moved { _ = send(send(s*.view, "inputContext\x00"&), "invalidateCharacterCoordinates\x00"&) }
+    } else if s*.typing {
+        stop_composing(s);
+        s*.typing = false;
+    }
 };
 
+// (macOS shows the choices only: the text being composed is the program's
+// to draw, `inline` or not)
 Window.composition := proc(this: *Self) -> types.Composition {
-    return .{ .text = (*str).from_unchecked(this*.s*.composing&[0..0]), .caret = 0 };
+    s := this*.s;
+    return .{ .text = (*str).from_unchecked(s*.composing&[0..s*.composing_len]), .caret = s*.composing_caret };
 };
 
 Window.position := proc(this: *Self) -> [2]i32 {
@@ -1027,11 +1214,19 @@ Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
 };
 
 typed_by := proc(code: u16, shift: bool) -> ?u32 {
-    copy := objc.sym("TISCopyCurrentKeyboardLayoutInputSource\x00"&);
-    property := objc.sym("TISGetInputSourceProperty\x00"&);
-    key_name := objc.sym("kTISPropertyUnicodeKeyLayoutData\x00"&);
-    translate := objc.sym("UCKeyTranslate\x00"&);
-    kind := objc.sym("LMGetKbdType\x00"&);
+    // (found once: programs ask for every key at a time)
+    static copy: usize = 0;
+    static property: usize = 0;
+    static key_name: usize = 0;
+    static translate: usize = 0;
+    static kind: usize = 0;
+    if copy == 0 {
+        copy = objc.sym("TISCopyCurrentKeyboardLayoutInputSource\x00"&);
+        property = objc.sym("TISGetInputSourceProperty\x00"&);
+        key_name = objc.sym("kTISPropertyUnicodeKeyLayoutData\x00"&);
+        translate = objc.sym("UCKeyTranslate\x00"&);
+        kind = objc.sym("LMGetKbdType\x00"&);
+    }
     if copy == 0 or property == 0 or key_name == 0 or translate == 0 or kind == 0 { return null }
     source := (*proc.callconv(.C)() -> usize).from(copy)*();
     if source == 0 { return null }
@@ -1076,7 +1271,9 @@ message_box := proc(box: types.MessageBox) -> ?usize {
     for b: in box.buttons[0..std.math.min(box.buttons.len, 3)] {
         _ = send_o(alert, "addButtonWithTitle:\x00"&, string(b*));
     }
+    before := send(app.app, "keyWindow\x00"&);
     got := objc.get_i(alert, "runModal\x00"&);
+    if before != null { _ = send(before, "makeKeyWindow\x00"&) }      // (the alert took the keyboard)
     if got < 1000 or got >= 1000 + isize.from(box.buttons.len) { return null }
     return usize.from(got - 1000);
 };
@@ -1131,16 +1328,18 @@ menu_of := proc(items: *[]types.MenuItem, parent: u32) -> Obj {
             _ = send_o(menu, "addItem:\x00"&, send(class("NSMenuItem\x00"&), "separatorItem\x00"&));
             continue;
         }
-        made := send(class("NSMenuItem\x00"&), "alloc\x00"&);
-        made = objc.autorelease(objc.send_ooo(made, "initWithTitle:action:keyEquivalent:\x00"&, string(item*.label), sel("trayItem:\x00"&), string(""&)));
-        _ = send_o(made, "setTarget:\x00"&, app.delegate);
-        _ = send_u(made, "setTag:\x00"&, usize.from(item*.id));
-        _ = send_u(made, "setEnabled:\x00"&, 1 if item*.enabled else 0);
-        if item*.checked? => on: { _ = send_u(made, "setState:\x00"&, 1 if on else 0) }
         has_children := false;
         if item*.id != 0 {
             for other: in items { if other*.parent == item*.id { has_children = true } }
         }
+        // (an item that opens a menu does nothing itself)
+        action := sel("trayItem:\x00"&) if !has_children else null;
+        made := send(class("NSMenuItem\x00"&), "alloc\x00"&);
+        made = objc.autorelease(objc.send_ooo(made, "initWithTitle:action:keyEquivalent:\x00"&, string(item*.label), action, string(""&)));
+        _ = send_o(made, "setTarget:\x00"&, app.delegate);
+        _ = send_u(made, "setTag:\x00"&, usize.from(item*.id));
+        _ = send_u(made, "setEnabled:\x00"&, 1 if item*.enabled else 0);
+        if item*.checked? => on: { _ = send_u(made, "setState:\x00"&, 1 if on else 0) }
         if has_children { _ = send_o(made, "setSubmenu:\x00"&, menu_of(items, item*.id)) }
         _ = send_o(menu, "addItem:\x00"&, made);
     }
@@ -1148,6 +1347,15 @@ menu_of := proc(items: *[]types.MenuItem, parent: u32) -> Obj {
 };
 
 static notes: u32 = 0;
+
+// A notification's identifier: when this run started and its number (one
+// of an earlier run stays in the list, and must not be replaced).
+note_name := proc(id: u32) -> Obj {
+    static run: u64 = 0;
+    if run == 0 { run = u64.from(get_d(send(class("NSDate\x00"&), "date\x00"&), "timeIntervalSince1970\x00"&) * 1000.0) }
+    text: [40]u8 = undefined;
+    return string(f"{run}-{id}".write_to(text mut&[..]).ok orelse "nox"&);
+};
 
 // A notification (NSUserNotificationCenter: shown only for programs in an
 // app bundle; null otherwise). No buttons.
@@ -1161,8 +1369,7 @@ Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
     note := objc.autorelease(send(class("NSUserNotification\x00"&), "new\x00"&));
     if note == null { return null }
     notes += 1;
-    digits: [12]u8 = undefined;
-    _ = send_o(note, "setIdentifier:\x00"&, string(number(notes, digits mut&)));
+    _ = send_o(note, "setIdentifier:\x00"&, note_name(notes));
     _ = send_o(note, "setTitle:\x00"&, string(n.title));
     _ = send_o(note, "setInformativeText:\x00"&, string(n.text));
     if n.icon? => icon: {
@@ -1190,8 +1397,7 @@ Window.withdraw := proc(this: *mut Self, id: u32) {
     defer objc.pool_pop(pool);
     center := send(class("NSUserNotificationCenter\x00"&), "defaultUserNotificationCenter\x00"&);
     shown := send(center, "deliveredNotifications\x00"&);
-    digits: [12]u8 = undefined;
-    want := number(id, digits mut&);
+    want := objc.string_of(note_name(id))? orelse return;
     for i: in 0..objc.array_count(shown) {
         note := objc.array_at(shown, i);
         if objc.string_of(send(note, "identifier\x00"&))? => got: {
@@ -1201,39 +1407,57 @@ Window.withdraw := proc(this: *mut Self, id: u32) {
 };
 
 // The dock icon's badge: "40%" while working, "…" busy, "!" failed.
+// A bar over the Dock's icon. (Not the Dock's badge: macOS shows that
+// only to people who allowed the program's notifications.)
 Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
     _ = this;
     pool := objc.pool_push();
     defer objc.pool_pop(pool);
     tile := send(app.app, "dockTile\x00"&);
-    digits: [12]u8 = undefined;
-    text: ?*str = null;
+    from: f64 = 0.0;
+    to: f64 = 0.0;
+    colour: [3]f64 = [0.04, 0.52, 1.0];         // the system's blue
     switch progress {
-        .none do { }
-        .busy do { text = "…"& }
-        .value => v: do { text = percent(v, digits mut&) }
-        .paused => v: do { text = percent(v, digits mut&) }
-        .failed do { text = "!"& }
+        .none do {
+            _ = send_o(tile, "setContentView:\x00"&, null);
+            _ = send(tile, "display\x00"&);
+            return;
+        }
+        .busy do { from = 0.3; to = 0.7 }
+        .value => v: do { to = f64.from(std.math.clamp(v, 0.0, 1.0)) }
+        .paused => v: do {
+            to = f64.from(std.math.clamp(v, 0.0, 1.0));
+            colour = [1.0, 0.8, 0.0];
+        }
+        .failed => v: do {
+            to = f64.from(std.math.clamp(v, 0.0, 1.0));
+            colour = [1.0, 0.27, 0.23];
+        }
     }
-    if text? => t: {
-        _ = send_o(tile, "setBadgeLabel:\x00"&, string(t));
-    } else {
-        _ = send_o(tile, "setBadgeLabel:\x00"&, null);
-    }
+    whole := Rect{ .size = .{ .width = 128.0, .height = 128.0 } };
+    image := send(class("NSImage\x00"&), "alloc\x00"&);
+    image = objc.autorelease(objc.send_size(image, "initWithSize:\x00"&, whole.size));
+    _ = send(image, "lockFocus\x00"&);
+    _ = objc.send_rect(send(app.app, "applicationIconImage\x00"&), "drawInRect:\x00"&, whole);
+    dock_bar(0.0, 1.0, [0.1, 0.1, 0.12], 0.85, 0.0);
+    if to > from { dock_bar(from, to, colour, 1.0, 2.0) }
+    _ = send(image, "unlockFocus\x00"&);
+    view := send(class("NSImageView\x00"&), "alloc\x00"&);
+    view = objc.autorelease(objc.send_rect(view, "initWithFrame:\x00"&, whole));
+    _ = send_o(view, "setImage:\x00"&, image);
+    _ = send_o(tile, "setContentView:\x00"&, view);
+    _ = send(tile, "display\x00"&);
 };
 
-percent := proc(v: f32, out: *mut [12]u8) -> *str {
-    n := u32.from(std.math.clamp(v, 0.0, 1.0) * 100.0 + 0.5);
-    digits := number(n, out);
-    start := 12 - digits.len;
-    if start == 0 { return digits }
-    out[11]* = '%';
-    // move the digits one left to make room for the sign
-    for i: in start..12 {
-        out[i - 1]* = out[i]*;
-    }
-    out[11]* = '%';
-    return (*str).from_unchecked(out[start - 1..12]);
+// Part of the bar near the bottom of a 128-point icon, `inset` smaller.
+dock_bar := proc(from: f64, to: f64, rgb: [3]f64, alpha: f64, inset: f64) {
+    left := 10.0 + inset;
+    width := 108.0 - 2.0 * inset;
+    height := 14.0 - 2.0 * inset;
+    bar := Rect{ .origin = .{ .x = left + width * from, .y = 12.0 + inset }, .size = .{ .width = std.math.max(width * (to - from), height), .height = height } };
+    _ = send(objc.send_ffff(class("NSColor\x00"&), "colorWithSRGBRed:green:blue:alpha:\x00"&, rgb[0], rgb[1], rgb[2], alpha), "set\x00"&);
+    path := objc.send_rect_dd(class("NSBezierPath\x00"&), "bezierPathWithRoundedRect:xRadius:yRadius:\x00"&, bar, height / 2.0, height / 2.0);
+    _ = send(path, "fill\x00"&);
 };
 
 // Parts of a borderless window that move it (edges 0; a double click
@@ -1656,22 +1880,78 @@ mods_of := proc(flags: usize) -> Mods {
     };
 };
 
+COMPOSING: usize = 512;                     // the most bytes composed at once
+
+// A key, and the characters it types. Keys that may type go through the
+// view's input context: an input method while the program has a text
+// field (`text_input`), and dead keys (Option-E, then E: e with an acute accent)
+// always, as they are part of the layout.
 key_event := proc(s: *mut Shared, e: Obj, down: bool) {
     code := objc.get_u16(e, "keyCode\x00"&);
     flags := get_u(e, "modifierFlags\x00"&);
     repeat := down and get_bool(e, "isARepeat\x00"&);
-    if mackeys.key_of(code)? => key: {
-        s.push(.{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = mods_of(flags) } });
+    was_composing := s*.composing_len > 0;
+    types_text := down and flags & COMMAND == 0 and (flags & CONTROL == 0 or was_composing);
+    context := send(s*.view, "inputContext\x00"&) if types_text else null;
+    layout := false;                        // the keyboard's own layout, not an input method
+    if objc.string_of(send(context, "selectedKeyboardInputSource\x00"&))? => source: { layout = source.starts_with("com.apple.keylayout."&) }
+    taken := false;
+    s*.typed_len = 0;
+    // (a held letter opens the menu of accents in a text field, and repeats
+    // anywhere else: the repeats aren't shown to AppKit then)
+    if context != null and (s*.typing or layout and !repeat) {
+        s*.interpreting = true;
+        _ = send_o(s*.view, "interpretKeyEvents:\x00"&, send_o(class("NSArray\x00"&), "arrayWithObject:\x00"&, e));
+        s*.interpreting = false;
+        // (a key the input method used isn't the program's: Enter chose a word)
+        taken = !layout and (was_composing or s*.composing_len > 0);
+    } else if types_text {
+        s*.interpreting = true;
+        if objc.string_of(send(e, "characters\x00"&))? => text: { type_text(s, text) }
+        s*.interpreting = false;
     }
-    if !down or flags & (COMMAND | CONTROL) != 0 { return }
-    text := objc.string_of(send(e, "characters\x00"&))? orelse return;
+    if !taken {
+        if mackeys.key_of(code)? => key: {
+            s.push(.{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = mods_of(flags) } });
+        }
+    }
+    for ch: in s*.typed&[0..s*.typed_len] { s.push(.{ .text = ch* }) }
+    s*.typed_len = 0;
+};
+
+// Characters typed: `.text` events, after the event of the key they are from.
+type_text := proc(s: *mut Shared, text: *[]u8) {
     i: usize = 0;
     while i < text.len {
         (ch:, size:) = decode(text, i);
         i += size;
         if ch < 0x20 or ch == 0x7f or (ch >= 0xf700 and ch < 0xf900) { continue }     // control and function keys
-        s.push(.{ .text = ch });
+        if !s*.interpreting {
+            s.push(.{ .text = ch });
+        } else if s*.typed_len < s*.typed.len {
+            s*.typed[s*.typed_len] = ch;
+            s*.typed_len += 1;
+        }
     }
+};
+
+// The text being composed is now `text`, its caret `caret` bytes in.
+Shared.compose := proc(this: *mut Self, text: *[]u8, caret: usize) {
+    n := std.math.min(text.len, COMPOSING);
+    while n < text.len and n > 0 and text[n]* & 0xc0 == 0x80 { n -= 1 }      // (a whole character)
+    at := std.math.min(caret, n);
+    if n == this*.composing_len and at == this*.composing_caret and this*.composing&[0..n].eq(text[0..n]) { return }
+    std.mem.copy(this*.composing mut&[0..n], text[0..n]);
+    this*.composing_len = n;
+    this*.composing_caret = at;
+    if this*.typing { this.push(.composition) }
+};
+
+// Forgets what is being composed (the text field or the window loses the keyboard).
+stop_composing := proc(s: *mut Shared) {
+    if s*.composing_len == 0 { return }
+    _ = send(send(s*.view, "inputContext\x00"&), "discardMarkedText\x00"&);
+    s.compose(""&, 0);
 };
 
 // One UTF-8 character at `i`: it and its length.
@@ -1950,11 +2230,14 @@ Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, e
 // ---- the clipboard (NSPasteboard)
 
 // MIME types and the pasteboard's types (UTIs) for them.
-KINDS: [6][2]*str = [
+KINDS: [9][2]*str = [
     [types.TEXT_KIND, "public.utf8-plain-text"&],
     ["text/html"&, "public.html"&],
     ["image/png"&, "public.png"&],
     ["image/tiff"&, "public.tiff"&],
+    ["image/bmp"&, "com.microsoft.bmp"&],
+    ["image/jpeg"&, "public.jpeg"&],
+    ["image/gif"&, "com.compuserve.gif"&],
     ["application/rtf"&, "public.rtf"&],
     ["text/uri-list"&, "public.file-url"&],
 ];
@@ -2008,6 +2291,8 @@ Window.clipboard_kinds := proc(this: *mut Self, out: *mut types.ClipKinds) -> us
     list := send(board(), "types\x00"&);
     for i: in 0..objc.array_count(list) {
         if objc.string_of(objc.array_at(list, i))? => uti: {
+            // (macOS adds each kind's name from before UTIs, "NSStringPboardType")
+            if uti.ends_with("PboardType"&) or uti.ends_with("pasteboard type"&) { continue }
             kind := mime_of(uti);
             if !out.has(kind) { out.add(kind) }
         }

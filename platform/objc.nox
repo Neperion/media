@@ -20,6 +20,8 @@ export {
     Imp3,
     add_method2,
     add_method3,
+    add_raw,
+    add_protocol,
     load,
     loaded,
     sym,
@@ -42,6 +44,7 @@ export {
     send_rect_o,
     send_rect_uuu,
     send_rect_uoo,
+    send_rect_dd,
     send_uoou,
     send_o_point,
     send_ou,
@@ -286,6 +289,12 @@ send_rect_uoo := proc(o: Obj, name: *str, a: Rect, b: usize, d: Obj, e: Obj) -> 
     return f*(o, sel(name), a, b, d, e);
 };
 
+// bezierPathWithRoundedRect:xRadius:yRadius:
+send_rect_dd := proc(o: Obj, name: *str, a: Rect, b: f64, d: f64) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, a: Rect, b: f64, d: f64) -> Obj).from(rt.msg);
+    return f*(o, sel(name), a, b, d);
+};
+
 // nextEventMatchingMask:untilDate:inMode:dequeue:
 send_uoou := proc(o: Obj, name: *str, a: usize, b: Obj, d: Obj, e: usize) -> Obj {
     f := (*proc.callconv(.C)(o: Obj, s: Sel, a: usize, b: Obj, d: Obj, e: usize) -> Obj).from(rt.msg);
@@ -528,6 +537,23 @@ add_method2 := proc(cls: Obj, name: *str, imp: Imp2, types: *str) {
 add_method3 := proc(cls: Obj, name: *str, imp: Imp3, types: *str) {
     f := (*proc.callconv(.C)(cls: Obj, s: Sel, imp: Imp3, types: [*]u8) -> u8).from(rt.add);
     _ = f*(cls, sel(name), imp, types.ptr);
+};
+
+// A method of any other shape: `imp` is the address of a procedure with
+// the C signature `types` describes.
+add_raw := proc(cls: Obj, name: *str, imp: usize, types: *str) {
+    f := (*proc.callconv(.C)(cls: Obj, s: Sel, imp: usize, types: [*]u8) -> u8).from(rt.add);
+    _ = f*(cls, sel(name), imp, types.ptr);
+};
+
+// Says that a class of media's own has a protocol's methods (AppKit asks
+// for some), by the name ending in a zero byte.
+add_protocol := proc(cls: Obj, name: *str) {
+    find := sym("objc_getProtocol\x00"&);
+    put := sym("class_addProtocol\x00"&);
+    if find == 0 or put == 0 { return }
+    protocol := (*proc.callconv(.C)(name: [*]u8) -> Obj).from(find)*(name.ptr);
+    if protocol != null { _ = (*proc.callconv(.C)(cls: Obj, protocol: Obj) -> u8).from(put)*(cls, protocol) }
 };
 
 register_class := proc(cls: Obj) {
