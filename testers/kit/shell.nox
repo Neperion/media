@@ -121,6 +121,7 @@ theme := proc() -> ui.Theme {
 
 Shell := struct {
     win: media.Window,
+    ui_keys: bool = true,       // whether keys reach the buttons and fields too
     u: ui.Ui,
     fonts: canvas.Fonts,
     got: usize = 0,
@@ -193,7 +194,21 @@ Shell.wants_frame := proc(this: *Self) -> bool {
 };
 
 Shell.begin_ui := proc(this: *mut Self) -> *mut ui.Ui {
-    this*.u mut&.begin(this*.size, events&[0..this*.got]);
+    n := this*.got;
+    if !this*.ui_keys {
+        // (the program has seen them all: poll's list is its own to change)
+        n = 0;
+        for i: in 0..this*.got {
+            switch events[i] {
+                .key, .text do { }
+                else {
+                    events[n] = events[i];
+                    n += 1;
+                }
+            }
+        }
+    }
+    this*.u mut&.begin(this*.size, events&[0..n]);
     return this*.u mut&;
 };
 

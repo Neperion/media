@@ -4,7 +4,7 @@ summary: Press every key and see which ones work, what they type and how many yo
 ---
 # Keyboard test
 
-<p class="lead">Press every key once. A key lights up while you hold it and stays green once it has worked.</p>
+<p class="lead">Press every key once. A key lights up while you hold it and stays green once it has worked. The picture follows your keyboard's layout: AZERTY, QWERTZ, QWERTY and many others, ANSI or ISO.</p>
 
 <section class="unit" data-bench="keyboard" aria-label="Keyboard test"></section>
 
@@ -25,6 +25,13 @@ games. Try the ones you hold together, such as W, A, Shift and Space.
 
 </div>
 <div>
+
+## The keyboard drawn isn't yours
+
+Chrome and Edge tell the page your layout. Other browsers don't, so the
+picture starts from your language and corrects itself as you type. The arrows
+beside the layout's name choose another one, and ANSI or ISO is the shape of
+the Enter key: flat, or tall and bent.
 
 ## Keys the page may not get
 

@@ -80,7 +80,9 @@ header.top kbd { font: .8em var(--mono); }
 .unit button[aria-pressed="true"]:not(.jacks button) { border-color: var(--fg); box-shadow: inset 0 0 0 1px var(--fg), 0 2px 0 var(--edge); font-weight: 600; }
 .unit button.play:not(.jacks button) { background: var(--live); color: var(--live-ink); border-color: #c93d08; box-shadow: 0 2px 0 #b23504; font-weight: 600; }
 .under button { flex: none; }
-.sim { margin-top: 1rem; padding-top: .3rem; border-top: 1px solid var(--line); }
+.sim { margin-top: .9rem; border-top: 1px solid var(--line); }
+.sim summary { width: fit-content; padding: .7rem .2rem 0 0; font-size: .92rem; color: var(--muted); cursor: pointer; }
+.sim summary:hover, .sim[open] summary { color: var(--fg); }
 .sim .hands { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 2rem; }
 .sim .line { display: grid; grid-template-columns: 11.5rem minmax(0, 1fr); gap: 1rem; align-items: baseline; margin: .8rem 0 0; }
 .sim .hands .line { grid-column: 1; }

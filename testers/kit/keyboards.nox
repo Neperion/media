@@ -1,0 +1,130 @@
+// The keyboard layouts the keyboard tester can draw: what is printed on
+// each key, and which one a computer has, from what its keys type.
+std := import("std.nox");
+using std.prelude;
+
+export { Keyboard, KEYBOARDS, TYPING, TYPING_LEN, capital, points, with_alt, find }
+
+// The 48 keys that type, by usage number: the row of digits, the three rows
+// of letters, each from the left. The key beside ISO's left Shift comes
+// after the second row of letters.
+TYPING_LEN := 48;
+TYPING: [TYPING_LEN]u8 = [
+    53, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46,
+    20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48,
+    4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 49,
+    100,
+    29, 27, 6, 25, 5, 17, 16, 54, 55, 56,
+];
+
+// `low` and `high`: a character for each key of TYPING, alone and with
+// Shift (a space: nothing printed). `alt`: with AltGr, as pairs: what the
+// key types alone, then with AltGr. `tags`: the languages it is usual for.
+Keyboard := struct {
+    name: *str,
+    tags: *str,
+    iso: bool = true,
+    low: *str,
+    high: *str,
+    alt: *str = ""&,
+};
+
+KEYBOARDS := [
+    Keyboard{ .name = "QWERTY (US)"&, .tags = "en nl pl"&, .iso = false, .low = "`1234567890-=qwertyuiop[]asdfghjkl;'\\\\zxcvbnm,./"&, .high = "~!@#$%^&*()_+QWERTYUIOP\{\}ASDFGHJKL:\"||ZXCVBNM<>?"& },
+    Keyboard{ .name = "QWERTY (UK)"&, .tags = "en-GB en-IE"&, .low = "`1234567890-=qwertyuiop[]asdfghjkl;'#\\zxcvbnm,./"&, .high = "¬!\"£$%^&*()_+QWERTYUIOP\{\}ASDFGHJKL:@~|ZXCVBNM<>?"&, .alt = "`¦4€"& },
+    Keyboard{ .name = "AZERTY (French)"&, .tags = "fr"&, .low = "²&é\"'(-è_çà)=azertyuiop^$qsdfghjklmù*<wxcvbn,;:!"&, .high = " 1234567890°+AZERTYUIOP¨£QSDFGHJKLM%µ>WXCVBN?./§"&, .alt = "é~\"#'\{([-|è`_\\ç^à@)]=\}e€$¤"& },
+    Keyboard{ .name = "AZERTY (Belgian)"&, .tags = "fr-BE nl-BE"&, .low = "²&é\"'(§è!çà)-azertyuiop^$qsdfghjklmùµ<wxcvbn,;:="&, .high = "³1234567890°_AZERTYUIOP¨*QSDFGHJKLM%£>WXCVBN?./+"&, .alt = "&|é@\"#§^ç\{à\}^[$]ù´µ`<\\=~e€"& },
+    Keyboard{ .name = "QWERTZ (German)"&, .tags = "de"&, .low = "^1234567890ß´qwertzuiopü+asdfghjklöä#<yxcvbnm,.-"&, .high = "°!\"§$%&/()=?`QWERTZUIOPÜ*ASDFGHJKLÖÄ'>YXCVBNM;:_"&, .alt = "2²3³7\{8[9]0\}ß\\q@e€+~<|mµ"& },
+    Keyboard{ .name = "QWERTZ (Swiss French)"&, .tags = "fr-CH"&, .low = "§1234567890'^qwertzuiopè¨asdfghjkléà$<yxcvbnm,.-"&, .high = "°+\"*ç%&/()=?`QWERTZUIOPü!ASDFGHJKLöä£>YXCVBNM;:_"&, .alt = "1¦2@3#6¬7|8¢'´^~è[¨]à\{$\}<\\e€"& },
+    Keyboard{ .name = "QWERTZ (Swiss German)"&, .tags = "de-CH"&, .low = "§1234567890'^qwertzuiopü¨asdfghjklöä$<yxcvbnm,.-"&, .high = "°+\"*ç%&/()=?`QWERTZUIOPè!ASDFGHJKLéà£>YXCVBNM;:_"&, .alt = "1¦2@3#6¬7|8¢'´^~ü[¨]ä\{$\}<\\e€"& },
+    Keyboard{ .name = "QWERTY (Spanish)"&, .tags = "es-ES ca eu gl"&, .low = "º1234567890'¡qwertyuiop`+asdfghjklñ´ç<zxcvbnm,.-"&, .high = "ª!\"·$%&/()=?¿QWERTYUIOP^*ASDFGHJKLÑ¨Ç>ZXCVBNM;:_"&, .alt = "º\\1|2@3#4~6¬`[+]´\{ç\}e€"& },
+    Keyboard{ .name = "QWERTY (Latin American)"&, .tags = "es"&, .low = "|1234567890'¿qwertyuiop´+asdfghjklñ\{\}<zxcvbnm,.-"&, .high = "°!\"#$%&/()=?¡QWERTYUIOP¨*ASDFGHJKLÑ[]>ZXCVBNM;:_"&, .alt = "'\\q@+~\{^\}`"& },
+    Keyboard{ .name = "QWERTY (Italian)"&, .tags = "it"&, .low = "\\1234567890'ìqwertyuiopè+asdfghjklòàù<zxcvbnm,.-"&, .high = "|!\"£$%&/()=?^QWERTYUIOPé*ASDFGHJKLç°§>ZXCVBNM;:_"&, .alt = "è[+]ò@à#e€"& },
+    Keyboard{ .name = "QWERTY (Portuguese)"&, .tags = "pt"&, .low = "\\1234567890'«qwertyuiop+´asdfghjklçº~<zxcvbnm,.-"&, .high = "|!\"#$%&/()=?»QWERTYUIOP*`ASDFGHJKLÇª^>ZXCVBNM;:_"&, .alt = "2@3£4§7\{8[9]0\}+¨e€"& },
+    Keyboard{ .name = "QWERTY (Brazilian)"&, .tags = "pt-BR"&, .low = "'1234567890-=qwertyuiop´[asdfghjklç~]\\zxcvbnm,.;"&, .high = "\"!@#$%¨&*()_+QWERTYUIOP`\{ASDFGHJKLÇ^\}|ZXCVBNM<>:"&, .alt = "1¹2²3³4£5¢6¬=§"& },
+    Keyboard{ .name = "QWERTY (Swedish, Finnish)"&, .tags = "sv fi"&, .low = "§1234567890+´qwertyuiopå¨asdfghjklöä'<zxcvbnm,.-"&, .high = "½!\"#¤%&/()=?`QWERTYUIOPÅ^ASDFGHJKLÖÄ*>ZXCVBNM;:_"&, .alt = "2@3£4$7\{8[9]0\}+\\¨~<|e€mµ"& },
+    Keyboard{ .name = "QWERTY (Norwegian)"&, .tags = "no nb nn"&, .low = "|1234567890+\\qwertyuiopå¨asdfghjkløæ'<zxcvbnm,.-"&, .high = "§!\"#¤%&/()=?`QWERTYUIOPÅ^ASDFGHJKLØÆ*>ZXCVBNM;:_"&, .alt = "2@3£4$7\{8[9]0\}\\´¨~e€"& },
+    Keyboard{ .name = "QWERTY (Danish)"&, .tags = "da"&, .low = "½1234567890+´qwertyuiopå¨asdfghjklæø'<zxcvbnm,.-"&, .high = "§!\"#¤%&/()=?`QWERTYUIOPÅ^ASDFGHJKLÆØ*>ZXCVBNM;:_"&, .alt = "2@3£4$7\{8[9]0\}´|¨~<\\e€"& },
+    Keyboard{ .name = "QWERTY (Canadian French)"&, .tags = "fr-CA"&, .low = "#1234567890-=qwertyuiop^¸asdfghjkl;`<«zxcvbnm,.é"&, .high = "|!\"/$%?&*()_+QWERTYUIOP^¨ASDFGHJKL:`>»ZXCVBNM'.É"&, .alt = "#\\1±2@3£4¢5¤6¬7¦8²9³0¼-½=¾^[¸];~`\{<\}"& },
+    Keyboard{ .name = "QWERTZ (Czech)"&, .tags = "cs"&, .low = ";+ěščřžýáíé=´qwertzuiopú)asdfghjklů§¨\\yxcvbnm,.-"&, .high = "°1234567890%ˇQWERTZUIOP/(ASDFGHJKL\"!'|YXCVBNM?:_"& },
+    Keyboard{ .name = "QWERTZ (Hungarian)"&, .tags = "hu"&, .low = "0123456789öüóqwertzuiopőúasdfghjkléáűíyxcvbnm,.-"&, .high = "§'\"+!%/=()ÖÜÓQWERTZUIOPŐÚASDFGHJKLÉÁŰÍYXCVBNM?:_"& },
+    Keyboard{ .name = "QWERTY (Turkish)"&, .tags = "tr"&, .low = "\"1234567890*-qwertyuıopğüasdfghjklşi,<zxcvbnmöç."&, .high = "é!'^+%&/()=?_QWERTYUIOPĞÜASDFGHJKLŞİ;>ZXCVBNMÖÇ:"&, .alt = "3#4$7\{8[9]0\}*\\-|q@e€ü~<|"& },
+    Keyboard{ .name = "ЙЦУКЕН (Russian)"&, .tags = "ru be uk"&, .iso = false, .low = "ё1234567890-=йцукенгшщзхъфывапролджэ\\/ячсмитьбю."&, .high = "Ё!\"№;%:?*()_+ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭ/|ЯЧСМИТЬБЮ,"& },
+];
+
+// The capital of a letter, itself for anything else.
+capital := proc(ch: u32) -> u32 {
+    if ch >= 'a' and ch <= 'z' or ch >= 0xe0 and ch <= 0xfe and ch != 0xf7 { return ch - 32 }
+    if ch == 0x131 { return 'I' }
+    // Latin Extended-A: a capital, then its small letter
+    if ch >= 0x100 and ch <= 0x137 or ch >= 0x14a and ch <= 0x177 { return ch & ~u32.from(1) }
+    if ch >= 0x139 and ch <= 0x148 or ch >= 0x179 and ch <= 0x17e { return ch - 1 + (ch & 1) }
+    if ch >= 0x3b1 and ch <= 0x3c9 and ch != 0x3c2 { return ch - 32 }
+    if ch >= 0x430 and ch <= 0x44f { return ch - 32 }
+    if ch >= 0x450 and ch <= 0x45f { return ch - 80 }
+    return ch;
+};
+
+// The characters of `low` or `high`, by TYPING's order (0 for a space, or
+// where the text ends early).
+points := proc(text: *str) -> [TYPING_LEN]u32 {
+    out: [TYPING_LEN]u32 = [0].repeat(TYPING_LEN);
+    chars := text.chars();
+    for o: in out mut& {
+        ch := chars mut&.next()? orelse break;
+        o* = 0 if ch == ' ' else ch;
+    }
+    return out;
+};
+
+// What AltGr makes of the key that types `low`, 0 for nothing.
+with_alt := proc(b: *Keyboard, low: u32) -> u32 {
+    chars := b*.alt.chars();
+    while true {
+        from := chars mut&.next()? orelse return 0;
+        to := chars mut&.next()? orelse return 0;
+        if from == low { return to }
+    }
+    return 0;
+};
+
+// How far a language's tag fits one of `tags`: the letters in common, 0
+// when none does ("fr-CA" fits "fr-CA" better than "fr").
+fits := proc(tags: *str, tag: *[]u8) -> usize {
+    best: usize = 0;
+    all: *[]u8 = tags;
+    start: usize = 0;
+    for i: in 0..all.len + 1 {
+        if i < all.len and all[i]* != ' ' { continue }
+        one := all[start..i];
+        start = i + 1;
+        if one.len > best and one.len <= tag.len and tag[0..one.len].eq(one) and (tag.len == one.len or tag[one.len]* == '-') { best = one.len }
+    }
+    return best;
+};
+
+// The layout whose keys type `known` (by TYPING's order, 0: not known),
+// null when some are known and none fits. What the keys don't settle, the
+// person's language does.
+find := proc(known: *[TYPING_LEN]u32, tag: *[]u8) -> ?usize {
+    best: ?usize = null;
+    best_score: i32 = 0;
+    seen: i32 = 0;
+    for k: in known { if k* != 0 { seen += 1 } }
+    for b: in KEYBOARDS&, i: usize in 0.. {
+        same: i32 = 0;
+        j: usize = 0;
+        for ch: in points(b*.low)& {
+            if known[j]* != 0 and known[j]* == ch* { same += 1 }
+            j += 1;
+        }
+        // nine in ten: systems differ on a sign or two
+        if same * 10 < seen * 9 { continue }
+        score := same * 16 + i32.from(fits(b*.tags, tag)) + (1 if i == 0 else 0);
+        if best == null or score > best_score {
+            best = i;
+            best_score = score;
+        }
+    }
+    return best;
+};

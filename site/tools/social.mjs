@@ -12,9 +12,12 @@ await page.addStyleTag({ content: `
     header.top .logo img { height: 2.6rem; } header.top .logo .name { font-size: 1.9rem; }
     .home { width: calc(100% - 6.8rem); padding-top: 1.5rem; } h1 { font-size: 3.4rem !important; margin-bottom: 1.4rem !important; } .unit { zoom: .7; }` });
 await page.waitForFunction(() => document.querySelector(".wait").hidden);
-await page.locator(".sim .play").click();       // (stops the demonstration)
+await page.locator('[data-of="gamepad"]').dispatchEvent("click");
+await page.locator('.sim [data-kind="dualsense"]').waitFor({ state: "attached" });
+await page.locator(".sim summary").dispatchEvent("click");
+await page.locator('[data-kind="dualsense"]').dispatchEvent("click");
 for (const button of ["Triangle", "R1"]) await page.locator(".sim button", { hasText: new RegExp(`^${button}$`) }).dispatchEvent("keydown", { key: " " });
-await page.evaluate(() => scrollTo(0, 0));
+await page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
 await page.waitForTimeout(900);
 await page.screenshot({ path: new URL("../static/social.png", import.meta.url).pathname });
 await browser.close();

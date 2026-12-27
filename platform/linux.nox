@@ -16,11 +16,13 @@ export {
     Window,
     power,
     languages,
+    super_name,
     message_box,
 }
 
 power := system.power;
 languages := system.languages;
+super_name := proc() -> *str { return "Super"& };
 // A message box (zenity's or kdialog's): the button chosen, null when it
 // was closed or there is no way to show one.
 message_box := portal.message_box;

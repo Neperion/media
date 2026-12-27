@@ -17,6 +17,6 @@ summary: Free tests for controllers, keyboards, mice, touch screens, speakers, m
 <a href="screen.html"><b>Screen</b><span>Its real size, its scale, dead pixels and whether they are drawn sharp.</span></a>
 </div>
 
-You don't have the hardware? Most tests can plug in a pretend one, so you can
-see what they show. A yellow "Simulated" sign stays on the screen while
-they do.
+The tests show your own hardware. If you don't have some of it, "Simulate it"
+under the test plugs in a pretend one. A yellow "Simulated" sign stays on the
+screen while it does.

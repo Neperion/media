@@ -22,11 +22,13 @@ export {
     seconds,
     power,
     languages,
+    super_name,
     message_box,
 }
 
 power := winsystem.power;
 languages := winsystem.languages;
+super_name := proc() -> *str { return "Win"& };
 
 // A message box of its own (no window over it): the button chosen, null
 // when it was closed.

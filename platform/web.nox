@@ -18,6 +18,7 @@ export {
     register_frame,
     power,
     languages,
+    super_name,
     message_box,
 }
 
@@ -87,6 +88,7 @@ extern "media" media_window_transparent: proc(id: u32, on: bool);
 extern "media" media_window_opacity: proc(id: u32, opacity: f32);
 extern "media" media_appearance: proc(out: [*mut]f64);
 extern "media" media_power: proc(out: [*mut]f64);
+extern "media" media_super_name: proc() -> u32;
 extern "media" media_languages: proc(out: [*mut]u8, cap: u32) -> u32;
 extern "media" media_clipboard_begin: proc();
 extern "media" media_clipboard_add: proc(kind: [*]u8, kind_len: u32, bytes: [*]u8, len: u32);
@@ -742,6 +744,15 @@ power := proc() -> types.Power {
     if r[1] >= 0.0 { out.percent = u8.from(std.math.min(r[1], 100.0)) }
     if r[2] >= 0.0 { out.seconds = u32.from(std.math.min(r[2], 4.0e9)) }
     return out;
+};
+
+// The page's computer: what its browser says.
+super_name := proc() -> *str {
+    switch media_super_name() {
+        1 do { return "Win"& }
+        2 do { return "Cmd"& }
+        else { return "Super"& }
+    }
 };
 
 // navigator.languages, into `out`.

@@ -2,8 +2,9 @@
 // `<section data-bench="gamepad">` runs run/gamepad.wasm there;
 // `data-bench="home"` has a jack for each kind of device beside the screen,
 // with a lamp that lights when the page sees one, and shows whichever is
-// used. Under the screen, pretend hardware (js/media-pretend.js) for who
-// hasn't the real one.
+// used. Nothing is simulated by itself: pretend hardware
+// (js/media-pretend.js) waits in a closed line under the screen, and goes
+// when the real thing is plugged in.
 import { load } from "./run/nox.js";
 import { Media } from "./run/media.js";
 import { PretendHardware, DEVICES, BUTTONS } from "./run/media-pretend.js";
@@ -13,7 +14,7 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)");
 
 // Each program, and how tall its screen is: beside a desk, and on a phone.
 const PROGRAMS = {
-    keyboard: { name: "Keyboard", hint: "Press any key", tall: [620, 560] },
+    keyboard: { name: "Keyboard", hint: "Press any key", tall: [620, 610] },
     mouse: { name: "Mouse", hint: "Move it", tall: [640, 860] },
     gamepad: { name: "Controller", hint: "Plug it in, press a button", tall: [680, 940] },
     joystick: { name: "Wheel or stick", hint: "Plug it in, press a button", tall: [560, 720] },
@@ -40,6 +41,9 @@ function el(tag, props = {}, ...children) {
     return e;
 }
 
+// The test a real controller goes to.
+const testOf = (pad) => pad.mapping === "standard" ? "gamepad" : "joystick";
+
 class Bench {
     constructor(section) {
         this.home = section.dataset.bench === "home";
@@ -53,7 +57,9 @@ class Bench {
         this.wait = el("p", { class: "wait", role: "status" }, "Loading");
         this.tag = el("p", { class: "tag", hidden: true }, "Simulated");
         this.screen = el("div", { class: "screen" }, this.app, this.wait, this.tag);
-        this.sim = el("div", { class: "sim" });
+        this.pretend = el("div");
+        this.sim = el("details", { class: "sim", hidden: true, ontoggle: () => { if (!this.sim.open) this.real(); } },
+            el("summary", {}, "Don't have one? Simulate it"), this.pretend);
         this.jacks = el("div", { class: "jacks", role: "group", "aria-label": "Devices" });
         section.replaceChildren(el("div", { class: "face" }, this.screen, this.home ? this.jacks : null),
             el("div", { class: "under" }, el("p", {}, "Nothing you press, say or show leaves this page."),
@@ -68,6 +74,7 @@ class Bench {
             if (this.visible) this.media?.resume(); else this.media?.pause();
         }, { rootMargin: "100px" }).observe(this.screen);
         new ResizeObserver(() => this.fit()).observe(this.screen);
+        this.follow();
         if (this.home) this.wire();
         else this.show(section.dataset.bench);
         setInterval(() => this.look(), 250);
@@ -82,16 +89,14 @@ class Bench {
     async show(name, focus = false) {
         if (this.program === name) return;
         const turn = ++this.turn;
-        this.stopPlaying();
+        this.real();
+        this.sim.open = false;
         this.program = name;
         this.wait.hidden = false;
         this.wait.textContent = `Loading ${PROGRAMS[name].name.toLowerCase()}`;
         for (const jack of this.jacks.children) jack.setAttribute("aria-pressed", String(jack.dataset.of === name));
         this.media?.stop();
         this.media = null;
-        this.hardware.camera = this.hardware.microphone = false;
-        const pads = name === "gamepad" || name === "joystick";
-        for (const d of [...this.hardware.devices]) if (!pads || d.about.standard !== (name === "gamepad" || undefined)) d.unplug();
         this.fit();
         const media = new Media(this.app, { embedded: true, hardware: this.hardware });
         try {
@@ -99,8 +104,8 @@ class Bench {
             if (turn !== this.turn) { media.stop(); return; }
             this.media = media;
             await media.start(program);
-            // rubbing the screen tests it, here: it doesn't scroll the page
-            if (name === "touch") for (const w of media.windows) if (w) w.canvas.style.touchAction = "none";
+            // rubbing the screen tests it, on its own page: it doesn't scroll
+            if (name === "touch" && !this.home) for (const w of media.windows) if (w) w.canvas.style.touchAction = "none";
         } catch (e) {
             console.error(e);
             media.stop();
@@ -111,8 +116,14 @@ class Bench {
         this.wait.hidden = true;
         if (!this.visible) media.pause();
         if (focus) media.windows.find((w) => w)?.canvas.focus({ preventScroll: true });
-        this.sim.replaceChildren(...(SIMS[name]?.(this) ?? []));
-        this.sim.hidden = !this.sim.childElementCount;
+        this.pretend.replaceChildren(...(SIMS[name]?.(this) ?? []));
+        this.sim.hidden = !this.pretend.childElementCount;
+    }
+
+    // Nothing simulated any more: what is plugged in or playing stops.
+    real() {
+        this.stopPlaying();
+        for (const b of this.pretend.querySelectorAll('[aria-pressed="true"]:not(.play)')) b.click();
     }
 
     // Plays a routine of the pretend hardware, again and again if `loop`.
@@ -142,6 +153,9 @@ class Bench {
         all.sound = this.media?.sound?.context.state === "running" && this.program === "sound" ? "Playing" : "";
         all.camera = !h.camera && this.media?.cameras.some((c) => c?.state === 1) ? "On" : "";
         all.window = `${Math.round(screen.width * devicePixelRatio)} × ${Math.round(screen.height * devicePixelRatio)}`;
+        // a controller seen before, used again
+        const used = pads.find((p) => p.buttons.some((b) => b.pressed));
+        if (used && this.program !== "gamepad" && this.program !== "joystick") this.use(testOf(used));
         for (const jack of this.jacks.children) {
             const now = all[jack.dataset.of];
             jack.classList.toggle("lit", Boolean(now));
@@ -149,6 +163,32 @@ class Bench {
             if (small.textContent !== text) small.textContent = text;
         }
     }
+
+    // Real hardware first: a controller sends the pretend ones away, and the
+    // keys go to the keyboard's test before anyone clicks it.
+    follow() {
+        addEventListener("gamepadconnected", (e) => {
+            this.sim.open = false;
+            this.real();
+            if (!this.home) return;
+            this.chosen = false;            // (plugging one in is a choice too)
+            this.use(testOf(e.gamepad));
+        });
+        addEventListener("keydown", (e) => {
+            if (!e.isTrusted || e.ctrlKey || e.metaKey || e.altKey || !this.visible || e.target.closest?.("input, textarea, select, dialog, .app")) return;
+            const typing = /^(Key|Digit)/.test(e.code);
+            // (a button or a link keeps Space and Enter, the page keeps Tab)
+            if (!typing && (this.home || e.target !== document.body || e.code === "Tab")) return;
+            if (this.home && typing) this.use("keyboard", true);
+            const canvas = this.program === "keyboard" && this.media?.windows.find((w) => w)?.canvas;
+            if (!canvas) return;
+            e.stopPropagation();
+            canvas.focus({ preventScroll: true });          // (what it types goes there too)
+            if (!canvas.dispatchEvent(new KeyboardEvent("keydown", e))) e.preventDefault();
+        }, true);
+    }
+    // The home page's screen follows what is used, until a jack is picked.
+    use(name, focus = false) { if (!this.chosen && this.visible) this.show(name, focus); }
 
     // The home page: the jacks, and the screen following what is used.
     wire() {
@@ -160,29 +200,19 @@ class Bench {
         addEventListener("keydown", (e) => {
             if (!e.isTrusted || e.ctrlKey || e.metaKey || e.altKey) return;
             this.seen.keyboard = e.code;
-            if (this.chosen || !this.visible || this.program === "keyboard" || !/^(Key|Digit)/.test(e.code) || e.target.closest?.("input, textarea, dialog, .app")) return;
-            this.show("keyboard", true);
         }, true);
         addEventListener("pointermove", (e) => {
             if (!e.isTrusted) return;
             if (e.pointerType === "mouse") this.seen.mouse = `${Math.round(e.clientX)}, ${Math.round(e.clientY)}`;
             else this.seen.touch = e.pointerType === "pen" ? "Pen" : "Finger";
+            // (a finger may only be scrolling, a pen comes to write)
+            if (e.pointerType === "pen") this.use("touch");
         }, { passive: true, capture: true });
         addEventListener("pointerdown", (e) => {
             if (e.isTrusted && e.pointerType !== "mouse") this.seen.touch = e.pointerType === "pen" ? "Pen" : "Finger";
         }, { passive: true, capture: true });
-        // a real controller: the pretend one goes, and the screen shows it
-        addEventListener("gamepadconnected", (e) => {
-            for (const d of [...this.hardware.devices]) d.unplug();
-            this.stopPlaying();
-            this.sim.replaceChildren(...(SIMS[this.program]?.(this) ?? []));
-            if (!this.chosen) this.show(e.gamepad.mapping === "standard" ? "gamepad" : "joystick");
-        });
-        this.show("gamepad").then(() => {
-            if (this.program !== "gamepad" || [...navigator.getGamepads?.() ?? []].some(Boolean)) return;
-            this.sim.querySelector('[data-kind="dualsense"]')?.click();
-            if (!calm.matches) this.play("gamepad", { loop: true, button: this.sim.querySelector(".play") });
-        });
+        // what is at hand: a phone's screen, a computer's keyboard
+        this.show(matchMedia("(pointer: coarse)").matches ? "touch" : "keyboard");
     }
 }
 
@@ -298,10 +328,10 @@ const tap = (bench, code) => { const h = bench.hardware.hands(bench.media); h.ke
 const SIMS = {
     gamepad: (b) => plugs(b, ["xbox", "dualsense", "dualshock4", "switchpro", "joycons", "joycon_left", "joycon_right"], "gamepad"),
     joystick: (b) => plugs(b, ["wheel", "flight"], "joystick"),
-    keyboard: (b) => [line("Or watch it work", player(b, "keyboard", "Press every key"))],
-    mouse: (b) => [line("Or watch it work", player(b, "mouse", "Move and click a pretend mouse"))],
-    touch: (b) => [line("No touch screen or pen?", player(b, "touch", "Touch with five fingers"), player(b, "pen", "Draw with a pen"))],
-    sound: (b) => [line("Or watch it work", player(b, "piano", "Play the piano"), el("button", { type: "button", "aria-pressed": "false", onclick(e) {
+    keyboard: (b) => [line("Watch it work", player(b, "keyboard", "Press every key"))],
+    mouse: (b) => [line("Watch it work", player(b, "mouse", "Move and click a pretend mouse"))],
+    touch: (b) => [line("Watch it work", player(b, "touch", "Touch with five fingers"), player(b, "pen", "Draw with a pen"))],
+    sound: (b) => [line("Watch it work", player(b, "piano", "Play the piano"), el("button", { type: "button", "aria-pressed": "false", onclick(e) {
         // the microphone starts and stops with Enter in the program
         const on = !b.hardware.microphone;
         b.hardware.microphone = on;
@@ -310,13 +340,13 @@ const SIMS = {
         tap(b, "Enter");
         b.media.gesture();
     } }, "Speak into a pretend microphone"))],
-    camera: (b) => [line("No camera?", el("button", { type: "button", "aria-pressed": "false", onclick(e) {
+    camera: (b) => [line("Show a test picture", el("button", { type: "button", "aria-pressed": "false", onclick(e) {
         const on = !b.hardware.camera;
         if (b.media.cameras.some((c) => c)) tap(b, "Space");       // (the real one first)
         b.hardware.camera = on;
         e.currentTarget.setAttribute("aria-pressed", String(on));
         if (on) tap(b, "Space");
-    } }, "Use a pretend one"))],
+    } }, "Use a pretend camera"))],
 };
 
 for (const section of document.querySelectorAll("[data-bench]")) new Bench(section);
