@@ -111,6 +111,29 @@ header.top kbd { font: .8em var(--mono); }
 .cards span { color: var(--muted); font-size: .94rem; }
 .cards img { display: block; width: 100%; height: auto; margin-bottom: .8rem; border-radius: 8px; }
 
+/* ---- a tutorial: its text, and its program beside it */
+.lesson { display: grid; grid-template-columns: minmax(0, 46rem) minmax(20rem, 34rem); justify-content: center; gap: 3rem; width: min(100% - 3rem, 86rem); margin: 0 auto; padding: 1.8rem 0 4rem; }
+.lesson.alone { grid-template-columns: minmax(0, 46rem); }
+.lesson .doc { min-width: 0; }
+.lesson .unit { position: sticky; top: 5.2rem; align-self: start; padding: 1rem; }
+.lesson .app { position: relative; min-height: 0; aspect-ratio: 4 / 3; }
+.lesson .app > canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
+.lesson .start { position: absolute; inset: 0; margin: auto; width: fit-content; height: fit-content; padding: .5rem 1.6rem; font-size: 1rem; }
+.unit .start:not(.jacks button) { background: var(--live); color: var(--live-ink); border-color: #c93d08; box-shadow: 0 2px 0 #b23504; font-weight: 600; }
+.unit .start:not(.jacks button):active { translate: 0 2px; }
+.lesson .said { max-height: 9rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.lesson .said.wrong { color: var(--err); }
+.chapters { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; font-size: .92rem; }
+.chapters ol { display: flex; gap: .3rem; margin: 0; padding: 0; list-style: none; }
+.chapters li a { display: grid; place-items: center; width: 1.9rem; height: 1.9rem; border-radius: 50%; color: var(--muted); border: 1px solid var(--line); text-decoration: none; }
+.chapters li a:hover { color: var(--fg); border-color: var(--fg); }
+.chapters li [aria-current] { color: var(--live-ink); background: var(--live); border-color: var(--live); font-weight: 600; }
+pre.code.editor { padding: 0; max-height: 78vh; overflow: auto; }
+pre.editor .both { display: grid; width: max-content; min-width: 100%; padding: .9rem 1.1rem; }
+pre.editor :is(code, textarea) { grid-area: 1 / 1; margin: 0; padding: 0; font: .8rem/1.5 var(--mono); white-space: pre; tab-size: 4; overflow: hidden; }
+pre.editor textarea { width: 100%; height: 100%; min-width: 0; resize: none; border: 0; outline: none; background: none; color: transparent; caret-color: var(--fg); }
+pre.editor:focus-within { outline: 3px solid var(--live); outline-offset: 2px; }
+
 /* ---- the home page below the instrument */
 .split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 1rem 3rem; align-items: center; margin-top: 4rem; }
 .split > * { min-width: 0; }
@@ -181,13 +204,17 @@ mark { background: none; color: inherit; font-weight: 700; text-decoration: unde
   .sim .hands { display: block; }
   .sim .sticks { margin-top: 1rem; }
 }
+@media (max-width: 1000px) {
+  .lesson { grid-template-columns: minmax(0, 46rem); gap: 1.4rem; }
+  .lesson .unit { order: -1; position: static; }
+}
 @media (max-width: 900px) {
   .unit[data-bench="home"] .face { grid-template-columns: minmax(0, 1fr); }
   .jacks { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: 0 1rem; order: -1; }
   .split { grid-template-columns: minmax(0, 1fr); margin-top: 3rem; }
 }
 @media (max-width: 760px) {
-  .home, .sheet { width: min(100% - 1.4rem, 80rem); padding-top: 1.4rem; }
+  .home, .sheet, .lesson { width: min(100% - 1.4rem, 80rem); padding-top: 1.4rem; }
   .unit { padding: .7rem; border-radius: 18px; }
   .screen { padding: .35rem; }
   .sim .line { grid-template-columns: minmax(0, 1fr); gap: .5rem; }

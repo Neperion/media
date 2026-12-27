@@ -1,0 +1,224 @@
+// Step 4: the same game with a mouse, a finger or a controller.
+std := import("std.nox");
+using std.prelude;
+media := import("media/media.nox");
+
+WIDTH := 640;
+HEIGHT := 480;
+//# basket
+BASKET_WIDTH: f32 = 90.0;
+BASKET_TOP: f32 = 420.0;
+SPEED: f32 = 520.0;             // pixels a second
+//#
+
+//# star
+Star := struct { x: f32, y: f32, speed: f32 };
+STARS := 4;
+//#
+
+//# game
+// The picture: a number for each pixel, 0xRRGGBB, row by row from the top.
+static pixels: [WIDTH * HEIGHT]u32 = undefined;
+
+Game := struct {
+    win: media.Window,
+//# state
+    now: f64 = 0.0,             // when the last frame was drawn, in seconds
+    basket: f32 = 320.0,        // its middle
+    left: bool = false,         // these keys are held
+    right: bool = false,
+//#
+//# rules
+    stars: [STARS]Star = undefined,
+    score: u32 = 0,
+    lives: u32 = 3,
+    random: std.random.Xoshiro256,
+//#
+};
+//#
+
+//# step
+// One frame of the game. False ends it.
+Game.step := proc(this: *mut Self) -> bool {
+//# events
+    events: [64]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do {
+                this*.win mut&.close();
+                return false;
+            }
+//# keys
+            .key => k: do {
+                if k.key == .left { this*.left = k.down }
+                if k.key == .right { this*.right = k.down }
+//# again
+                if k.key == .space and k.down and this*.lives == 0 { this.start() }
+//#
+            }
+//#
+//# pointer
+            // the mouse, a finger or a pen
+            .motion => m: do {
+                this*.basket = m.x;
+            }
+            .button => b: do {
+                if b.down and this*.lives == 0 { this.start() }
+            }
+//#
+//# press
+            .pad_button => b: do {
+                if b.down and b.button == .south and this*.lives == 0 { this.start() }
+            }
+//#
+            else { }
+        }
+    }
+//#
+
+//# time
+    now := media.seconds();
+    passed := f32.from(std.math.min(now - this*.now, 0.1));
+    this*.now = now;
+//#
+//# move
+    if this*.left { this*.basket -= SPEED * passed }
+    if this*.right { this*.basket += SPEED * passed }
+//# pads
+    for pad: in this*.win&.gamepads() {
+        push := pad.axis(.left_x);
+        if push > 0.15 or push < -0.15 { this*.basket += push * SPEED * passed }
+        if pad.down(.dpad_left) { this*.basket -= SPEED * passed }
+        if pad.down(.dpad_right) { this*.basket += SPEED * passed }
+    }
+//#
+    this*.basket = std.math.clamp(this*.basket, BASKET_WIDTH / 2.0, f32.from(WIDTH) - BASKET_WIDTH / 2.0);
+//#
+    if this*.lives > 0 { this.fall(passed) }
+
+//# draw
+    // the sky, darker at the top
+    for y: in 0..HEIGHT {
+        shade := u32.from(y * 60 / HEIGHT);
+        for pixel: in pixels mut&[y * WIDTH..(y + 1) * WIDTH] {
+            pixel* = (8 + shade / 3) << 16 | (12 + shade / 2) << 8 | (32 + shade);
+        }
+    }
+//# stars
+    for star: in this*.stars& { disc(star*.x, star*.y, 12.0, 0xffd34d) }
+//#
+//# box
+    box(this*.basket - BASKET_WIDTH / 2.0, BASKET_TOP, BASKET_WIDTH, 26.0, 0xe8743b);
+//#
+    this*.win mut&.present(pixels&[..], u32.from(WIDTH), u32.from(HEIGHT));
+//#
+    return true;
+};
+//#
+
+//# start
+// A new game: every star above the window, each at its own height.
+Game.start := proc(this: *mut Self) {
+    this*.score = 0;
+    this*.lives = 3;
+    for star: in this*.stars mut&, i: in 0.. {
+        this.drop(star);
+        star*.y -= f32.from(i) * 130.0;
+    }
+};
+
+// Puts a star back at the top, somewhere else.
+Game.drop := proc(this: *mut Self, star: *mut Star) {
+    random := this*.random mut&.random();
+    star*.x = 20.0 + random.float(f32) * f32.from(WIDTH - 40);
+    star*.y = -20.0;
+    star*.speed = 140.0 + random.float(f32) * 80.0 + f32.from(this*.score) * 4.0;
+};
+//#
+
+//# fall
+// Moves the stars. One in the basket is a point, one that is lost a life.
+Game.fall := proc(this: *mut Self, passed: f32) {
+    for star: in this*.stars mut& {
+        star*.y += star*.speed * passed;
+        near := star*.x > this*.basket - BASKET_WIDTH / 2.0 and star*.x < this*.basket + BASKET_WIDTH / 2.0;
+        if near and star*.y > BASKET_TOP and star*.y < BASKET_TOP + 26.0 {
+            this*.score += 1;
+//# rumble
+            for pad: in this*.win&.gamepads() { _ = this*.win mut&.rumble(pad*.id, 0.0, 0.5, 0.08) }
+//#
+            this.drop(star);
+            this.show_score();
+        } else if star*.y > f32.from(HEIGHT) + 20.0 {
+            this*.lives -= 1;
+            this.drop(star);
+            this.show_score();
+            if this*.lives == 0 { return }
+        }
+    }
+};
+//#
+
+//# score
+// The score, in the window's title.
+Game.show_score := proc(this: *mut Self) {
+    title: [64]u8 = undefined;
+    if this*.lives == 0 {
+        if f"{this*.score} stars. Space to play again".write_to(title mut&[..]).ok => t: { this*.win&.set_title(t) }
+    } else {
+        if f"{this*.score} stars, {this*.lives} lives".write_to(title mut&[..]).ok => t: { this*.win&.set_title(t) }
+    }
+};
+//#
+
+//# box_proc
+// A rectangle: the part of it that is in the picture.
+box := proc(x: f32, y: f32, width: f32, height: f32, color: u32) {
+    (left:, right:) = span(x, width, WIDTH);
+    (top:, bottom:) = span(y, height, HEIGHT);
+    for row: in top..bottom {
+        for pixel: in pixels mut&[row * WIDTH + left..row * WIDTH + right] { pixel* = color }
+    }
+};
+
+// Where something that starts at `at` begins and ends, kept in 0..limit.
+span := proc(at: f32, length: f32, limit: usize) -> (usize, usize) {
+    most := f32.from(limit);
+    return (usize.from(std.math.clamp(at, 0.0, most)), usize.from(std.math.clamp(at + length, 0.0, most)));
+};
+//#
+
+//# disc
+// A star, for now: a disc around (x, y).
+disc := proc(x: f32, y: f32, radius: f32, color: u32) {
+    (left:, right:) = span(x - radius, radius * 2.0, WIDTH);
+    (top:, bottom:) = span(y - radius, radius * 2.0, HEIGHT);
+    for row: in top..bottom {
+        for column: in left..right {
+            dx := f32.from(column) + 0.5 - x;
+            dy := f32.from(row) + 0.5 - y;
+            if dx * dx + dy * dy < radius * radius { pixels[row * WIDTH + column] = color }
+        }
+    }
+};
+//#
+
+//# main
+// (static: in a page, `main` returns before the first frame)
+static game: Game = undefined;
+
+main := proc() -> i32 {
+    switch media.Window.open(.{ .title = "Catch the stars"&, .size = [640, 480], .resizable = false }) {
+        .ok => win: do { game = .{ .win = win, .now = media.seconds(), .random = std.random.Xoshiro256.new(std.random.seed()) } }
+        .err => why: do {
+            eprintln(why.describe());
+            return 1;
+        }
+    }
+//# begin
+    game mut&.start();
+//#
+    media.run(game mut&, Game.step);
+    return 0;
+};
+//#

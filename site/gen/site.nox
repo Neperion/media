@@ -6,9 +6,13 @@
 //   guide/, and so are "Getting started", "In a page" and "Testing without
 //   a screen".
 // - site/content/ holds the other pages, in Markdown with HTML where a page
-//   needs it: the home page, and test/, a page per kind of device. A line
-//   `BENCH name` is the panel where the program `name` runs
-//   (site/static/bench.js).
+//   needs it: the home page, test/, a page per kind of device, and
+//   tutorials/. `<section data-bench="NAME">` is the panel where the program
+//   `name` runs (site/static/bench.js).
+// - tutorials/game-N.md is about the program site/tutorials/game/N.nox:
+//   `<!-- code NAME -->` shows its lines from `//# NAME` to the `//#` that
+//   closes them, and the whole of it comes at the end, to be changed in the
+//   page (site/static/lesson.js, with the compiler and play/lib.txt).
 // - site/static/ is copied as it is.
 //
 // The Markdown, the colours of the code, the search and the light or dark
@@ -33,6 +37,7 @@ Page := struct {
     title: *str = ""&,      // text; for the guide, the heading
     summary: *str = ""&,
     text: *str,             // the Markdown after the front matter
+    program: *str = ""&,    // a tutorial's: the text of its program
     body: *str = ""&,
     toc: *[]markdown.Heading = std.mem.empty(markdown.Heading),
 };
@@ -77,6 +82,7 @@ main := proc() -> Result(Error) {
     try site mut&.put("search.js"&, try replace(a, find, "Search the docs and the blogs"&, "Search media's pages"&));
     try site mut&.copy(try f"{site.media}/site/static".allocate(a), ""&);
     try site mut&.write_search();
+    try site mut&.write_library();
     println(f"site: {site.pages.elems.len} pages in {site.out}");
     return .ok;
 };
@@ -139,6 +145,14 @@ CONTENT := [
     ("test/sound"&, "test"&),
     ("test/camera"&, "test"&),
     ("test/screen"&, "test"&),
+    ("tutorials/index"&, "tutorials"&),
+    ("tutorials/game-1"&, "tutorials"&),
+    ("tutorials/game-2"&, "tutorials"&),
+    ("tutorials/game-3"&, "tutorials"&),
+    ("tutorials/game-4"&, "tutorials"&),
+    ("tutorials/game-5"&, "tutorials"&),
+    ("tutorials/game-6"&, "tutorials"&),
+    ("tutorials/game-7"&, "tutorials"&),
     ("demos/index"&, "demos"&),
     ("demos/pictures"&, "demos"&),
     ("demos/sounds"&, "demos"&),
@@ -152,10 +166,68 @@ Site.collect := proc(this: *mut Self) -> Result(Error) {
         source := try f"site/content/{item*.0}.md".allocate(a);
         path := try f"{this*.media}/{source}".allocate(a);
         meta := try blogs.front_matter(a, try this.read(path));
-        try this*.pages mut&.append(a, .{ .out = try f"{item*.0}.html".allocate(a), .section = item*.1, .source = source,
-            .title = meta.title, .summary = meta.summary, .text = meta.body });
+        page := Page{ .out = try f"{item*.0}.html".allocate(a), .section = item*.1, .source = source,
+            .title = meta.title, .summary = meta.summary, .text = meta.body };
+        if item*.0.starts_with(GAME&) {
+            program := try f"{this*.media}/site/tutorials/game/{item*.0.part(GAME.len, item*.0.len)}.nox".allocate(a);
+            if fs.exists(this*.s, program) { try this.lesson(page mut&, try this.read(program)) }
+        }
+        try this*.pages mut&.append(a, page);
     }
     return this.collect_guide();
+};
+
+GAME := "tutorials/game-";
+
+// A tutorial's text with the parts of its program it names, and the whole
+// program at its end.
+Site.lesson := proc(this: *mut Self, page: *mut Page, source: *str) -> Result(Error) {
+    a := this*.a;
+    text: String = .{ };
+    with lines := page*.text.split("\n"&) while lines mut&.next()? => line: {
+        MARK := "<!-- code "&;
+        if line.starts_with(MARK) {
+            name := line.part(MARK.len, line.len - " -->"&.len);
+            try text mut&.print(a, f"<!-- fragment -->\n```nox\n{try part_of(a, source, name)}```\n");
+        } else {
+            try text mut&.print(a, f"{line}\n");
+        }
+    }
+    page*.program = try part_of(a, source, ""&);
+    try text mut&.print(a, f"\n## The whole program\n\nChange it here: the panel runs what you write.\n\n<!-- fragment -->\n```nox\n{page*.program}```\n");
+    page*.text = text.text;
+    return .ok;
+};
+
+// The lines of a program between `//# name` and the `//#` that closes it,
+// moved to the left; all of them for "". The marks inside go.
+part_of := proc(a: Allocator, source: *str, name: *str) -> Result(AllocError, *str) {
+    out: String = .{ };
+    depth: usize = 1 if name.len == 0 else 0;
+    indent: ?usize = null;
+    with lines := source.trim_end("\n"&).split("\n"&) while lines mut&.next()? => line: {
+        mark := line.trim_start(" "&);
+        if mark.starts_with("//#"&) {
+            if mark.len == 3 {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 { break }
+                }
+            } else if depth > 0 {
+                depth += 1;
+            } else if mark.part(4, mark.len).eq(name) {
+                depth = 1;
+            }
+            continue;
+        }
+        if depth == 0 { continue }
+        if indent == null { indent = line.len - mark.len }
+        // (an empty line stays one, and two never follow each other)
+        if mark.len == 0 and out.text.ends_with("\n\n"&) { continue }
+        try out mut&.print(a, f"{line.part(std.math.min(indent?, line.len - mark.len), line.len)}\n");
+    }
+    if out.text.len == 0 { std.panic(f"site: no part {name#s} in a tutorial's program") }
+    return out.text;
 };
 
 // The README's parts that are the guide.
@@ -265,7 +337,7 @@ Site.render := proc(this: *mut Self, page: *mut Page) -> Result(Error) {
 
 // ------------------------------------------------------------------ writing
 
-SECTIONS := [("test"&, "Test your hardware"&), ("demos"&, "Demos"&), ("guide"&, "Guide"&)];
+SECTIONS := [("test"&, "Test your hardware"&), ("demos"&, "Demos"&), ("tutorials"&, "Tutorials"&), ("guide"&, "Guide"&)];
 
 Site.write := proc(this: *mut Self, page: *Page) -> Result(Error) {
     a := this*.a;
@@ -280,6 +352,7 @@ Site.write := proc(this: *mut Self, page: *Page) -> Result(Error) {
     try h mut&.print(a, f"<link rel=\"preload\" href=\"{root}fonts/archivo.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n<link rel=\"stylesheet\" href=\"{root}style.css\">\n<script src=\"{root}theme.js\"></script>\n<script src=\"{root}search.js\" defer></script>\n");
     if page*.body.contains(" data-lang="&) { try h mut&.print(a, f"<script src=\"{root}code.js\" defer></script>\n") }
     if page*.body.contains("data-bench"&) { try h mut&.print(a, f"<script src=\"{root}bench.js\" type=\"module\"></script>\n") }
+    if page*.program.len > 0 { try h mut&.print(a, f"<script src=\"{root}lesson.js\" type=\"module\"></script>\n") }
     try h mut&.print(a, f"<link rel=\"icon\" href=\"{root}icon.svg\" type=\"image/svg+xml\">\n");
     if summary.len > 0 { try h mut&.print(a, f"<meta name=\"description\" content=\"{summary}\">\n<meta property=\"og:description\" content=\"{summary}\">\n") }
     try h mut&.print(a, f"<link rel=\"canonical\" href=\"{this*.base}/{address}\">\n<meta property=\"og:url\" content=\"{this*.base}/{address}\">\n<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:site_name\" content=\"media\">\n<meta property=\"og:title\" content=\"{full}\">\n<meta property=\"og:image\" content=\"{this*.base}/social.png\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n</head>\n<body>\n");
@@ -303,11 +376,35 @@ Site.write := proc(this: *mut Self, page: *Page) -> Result(Error) {
             try h mut&.append(a, "</ul></nav>\n"&);
         }
         try h mut&.append(a, "</div>\n"&);
+    } else if page*.out.starts_with(GAME&) {
+        shows := page*.program.len > 0;
+        try h mut&.print(a, f"<main class=\"lesson{""& if shows else " alone"&}\">\n<div class=\"doc\">\n");
+        try this.steps(h mut&, page);
+        try h mut&.append(a, page*.body);
+        try this.prev_next(h mut&, page);
+        try h mut&.append(a, "</div>\n"&);
+        if shows {
+            number := page*.out.part(GAME.len, page*.out.len - ".html"&.len);
+            try h mut&.print(a, f"<aside class=\"unit\" data-program=\"game-{number}\" aria-label=\"The program, running\"><div class=\"screen\"><div class=\"app\"></div><p class=\"wait\" role=\"status\">Loading</p></div></aside>\n");
+        }
+        try h mut&.append(a, "</main>\n"&);
     } else {
         try h mut&.print(a, f"<main class=\"{"home"& if home else "sheet"&}\">\n{page*.body}</main>\n");
     }
     try h mut&.print(a, f"<footer>\n<p>A mistake on this page? <a href=\"{REPO&}/issues/new\">Report it</a> or <a href=\"{REPO&}/edit/main/{page*.source}\">correct it on GitHub</a>.</p>\n<p>media is free software under the MIT licence, written in <a href=\"{NOX_SITE&}\">Nox</a>. <a href=\"{REPO&}\">Source</a></p>\n</footer>\n</body>\n</html>\n");
     return this.put(page*.out, h.text);
+};
+
+// The steps of a tutorial, above its page.
+Site.steps := proc(this: *mut Self, h: *mut String, page: *Page) -> Result(AllocError) {
+    a := this*.a;
+    try h.append(a, "<nav class=\"chapters\" aria-label=\"Steps\"><a href=\"index.html\">Catch the stars</a><ol>\n"&);
+    for p: in this*.pages.elems {
+        if !p*.out.starts_with(GAME&) { continue }
+        here: *str = " aria-current=\"page\""& if p*.out.eq(page*.out) else ""&;
+        try h.print(a, f"<li><a href=\"../{p*.out}\" title=\"{p*.title}\"{here}>{p*.out.part(GAME.len, p*.out.len - ".html"&.len)}</a></li>\n");
+    }
+    return h.append(a, "</ol></nav>\n"&);
 };
 
 Site.sidebar := proc(this: *mut Self, h: *mut String, page: *Page) -> Result(AllocError) {
@@ -333,8 +430,8 @@ Site.prev_next := proc(this: *mut Self, h: *mut String, page: *Page) -> Result(A
     try h.append(a, "<nav class=\"prev-next\" aria-label=\"Previous and next page\">"&);
     for p: in pages, n: in 0.. {
         if !p*.out.eq(page*.out) { continue }
-        if !pages[n - 1]*.out.eq("guide/index.html"&) { try h.print(a, f"<a class=\"prev\" href=\"../{pages[n - 1]*.out}\">← {pages[n - 1]*.title}</a>") }
-        if n + 1 < pages.len { try h.print(a, f"<a class=\"next\" href=\"../{pages[n + 1]*.out}\">{pages[n + 1]*.title} →</a>") }
+        if !pages[n - 1]*.out.ends_with("/index.html"&) { try h.print(a, f"<a class=\"prev\" href=\"../{pages[n - 1]*.out}\">← {pages[n - 1]*.title}</a>") }
+        if n + 1 < pages.len and pages[n + 1]*.section.eq(page*.section) { try h.print(a, f"<a class=\"next\" href=\"../{pages[n + 1]*.out}\">{pages[n + 1]*.title} →</a>") }
     }
     try h.append(a, "</nav>\n"&);
     return .ok;
@@ -348,6 +445,50 @@ Site.write_search := proc(this: *mut Self) -> Result(Error) {
         try index mut&.add(page*.out, page*.title if page*.section.len > 0 else "Home"&, part, page*.body, page*.toc);
     }
     return this.put("search-index.js"&, try index mut&.finish());
+};
+
+// play/lib.txt: what the compiler in a tutorial's page reads ("PATH\nLENGTH
+// \nBYTES\n" for each file): the standard library, media, and the files a
+// program of the tutorials names. play/ also has the worker that runs it.
+Site.write_library := proc(this: *mut Self) -> Result(Error) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    folders: List((*str, *str)) = .{ };
+    try folders mut&.append(a, (try f"{this*.www}/core/lib".allocate(a), "lib/"&));
+    for name: in ["platform"&, "image"&, "sound"&, "text"&] {
+        try folders mut&.append(a, (try f"{this*.media}/{name}".allocate(a), try f"packages/media/{name}/".allocate(a)));
+    }
+    for folder: in folders.elems {
+        walker := try fs.walk(this*.s, a, folder*.0);
+        defer walker mut&.drop(this*.s);
+        while (try walker mut&.next(this*.s))? => entry: {
+            if entry.kind != .file { continue }
+            path := try a.dupe(entry.path);
+            for c: in path { if c* == '\\' { c* = '/' } }
+            name := try (*str).parse(path);
+            if !name.ends_with(".nox"&) { continue }
+            to := try f"{folder*.1}{name.part(folder*.0.len + 1, name.len)}".allocate(a);
+            try pack(a, out mut&, to, try fs.read_file(this*.s, a, name));
+        }
+    }
+    for name: in ["media.nox"&, "image.nox"&, "sound.nox"&, "text.nox"&] {
+        try pack(a, out mut&, try f"packages/media/{name}".allocate(a), try fs.read_file(this*.s, a, try f"{this*.media}/{name}".allocate(a)));
+    }
+    for name: in ["star.png"&, "font.ttf"&] {
+        try pack(a, out mut&, name, try fs.read_file(this*.s, a, try f"{this*.media}/site/tutorials/game/{name}".allocate(a)));
+    }
+    try pack(a, out mut&, "build.nox"&, "deps := .{ .media = .{ .path = \"packages/media\" } };\n"&);
+    try this.put("play/lib.txt"&, out.elems);
+    for name: in ["worker.js"&, "wasi.js"&] {
+        try this.put(try f"play/{name}".allocate(a), try fs.read_file(this*.s, a, try f"{this*.www}/static/play/{name}".allocate(a)));
+    }
+    return .ok;
+};
+
+pack := proc(a: Allocator, out: *mut List(u8), name: *str, bytes: *[]u8) -> Result(AllocError) {
+    try out.extend(a, try f"{name}\n{bytes.len}\n".allocate(a));
+    try out.extend(a, bytes);
+    return out.append(a, '\n');
 };
 
 SEARCH_ICON := "<svg viewBox=\"0 0 16 16\" width=\"15\" height=\"15\" aria-hidden=\"true\"><circle cx=\"6.8\" cy=\"6.8\" r=\"4.6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"/><path d=\"M10.4 10.4l4 4\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>";
