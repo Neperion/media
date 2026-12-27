@@ -572,8 +572,7 @@ Bus.authenticate := proc(this: *mut Self) -> bool {
         if got >= 2 and answer[got - 2] == '\r' and answer[got - 1] == '\n' { break }
     }
     if got < 2 or !answer&[0..2].eq("OK"&) { return false }
-    // fds with the messages, where the bus can (sent as Linux lays them out)
-    if builtin.target.os != .linux { return this.send("BEGIN\r\n"&) }
+    // fds with the messages, where the bus can
     if !this.send("NEGOTIATE_UNIX_FD\r\n"&) { return false }
     line_end := this.read_line(answer mut&)? orelse return false;
     this*.unix_fds = answer&[0..line_end].starts_with("AGREE_UNIX_FD"&);
@@ -695,24 +694,27 @@ Bus.send_with := proc(this: *mut Self, bytes: *[]u8, fds: *[]c.int) -> bool {
     control: align(8) [CONTROL_SIZE]u8 = [0].repeat(CONTROL_SIZE);
     len := CMSG_HEADER + fds.len * 4;
     put_word(control mut&[0..], 0, u32.truncate(len));
-    put_word(control mut&[0..], 8, u32.from(sock.SOL_SOCKET));
-    put_word(control mut&[0..], 12, u32.from(sock.SCM_RIGHTS));
+    put_word(control mut&[0..], CMSG_LEVEL, u32.from(sock.SOL_SOCKET));
+    put_word(control mut&[0..], CMSG_LEVEL + 4, u32.from(sock.SCM_RIGHTS));
     for f: in fds, i: in 0.. { put_word(control mut&[0..], CMSG_HEADER + i * 4, u32.bitcast(f*)) }
     msg := std.mem.zeroes(sock.struct_msghdr);
     msg.msg_iov = iov mut&;
     msg.msg_iovlen = 1;
     msg.msg_control = c.void(control mut&[0..].ptr);
-    msg.msg_controllen = ControlLen.truncate((len + 7) & ~usize.from(7));
+    msg.msg_controllen = ControlLen.truncate((len + CMSG_ALIGN - 1) & ~(CMSG_ALIGN - 1));
     k := sock.sendmsg(this*.fd, msg&, sock.MSG_NOSIGNAL);
     if k <= 0 { return false }
     return this.send(bytes[usize.from(k)..]);
 };
 
-// (what other systems call these: there programs only build this, to test
-// the messages, and no fds are asked for)
-ControlLen := usize if builtin.target.os == .linux else c.uint;
-CLOSE_ON_EXEC: c.int = sock.MSG_CMSG_CLOEXEC if builtin.target.os == .linux else 0;
-CMSG_HEADER: usize = 16;                    // struct cmsghdr on 64-bit Linux: len (8), level, type
+// struct cmsghdr: its length (8 bytes on 64-bit Linux, 4 on macOS), the
+// level, the type; each one starts at a multiple of CMSG_ALIGN.
+macos := builtin.target.os == .macos;
+ControlLen := c.uint if macos else usize;
+CMSG_LEVEL: usize = 4 if macos else 8;
+CMSG_HEADER: usize = 12 if macos else 16;
+CMSG_ALIGN: usize = 4 if macos else 8;
+CLOSE_ON_EXEC: c.int = 0 if macos else sock.MSG_CMSG_CLOEXEC;   // (macOS has no such flag)
 CONTROL_SIZE: usize = CMSG_HEADER + BUS_FDS * 4;
 
 put_word := proc(bytes: *mut []u8, at: usize, v: u32) {
@@ -813,7 +815,7 @@ Bus.fill := proc(this: *mut Self) -> bool {
     while at + CMSG_HEADER <= used {
         len := usize.from(word_at(control&[at..], 0));
         if len < CMSG_HEADER or at + len > used { break }
-        if word_at(control&[at..], 8) == u32.from(sock.SOL_SOCKET) and word_at(control&[at..], 12) == u32.from(sock.SCM_RIGHTS) {
+        if word_at(control&[at..], CMSG_LEVEL) == u32.from(sock.SOL_SOCKET) and word_at(control&[at..], CMSG_LEVEL + 4) == u32.from(sock.SCM_RIGHTS) {
             with i: usize = CMSG_HEADER while i + 4 <= len {
                 got := c.int.bitcast(word_at(control&[at..], i));
                 if this*.fd_count < BUS_FDS {
@@ -825,7 +827,7 @@ Bus.fill := proc(this: *mut Self) -> bool {
                 i += 4;
             }
         }
-        at += (len + 7) & ~usize.from(7);
+        at += (len + CMSG_ALIGN - 1) & ~(CMSG_ALIGN - 1);
     }
     _ = this*.inbox mut&.extend(std.heap.allocator, chunk&[0..usize.from(k)]);
     return true;
