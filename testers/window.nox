@@ -8,6 +8,7 @@
 //
 //     nox run testers/window.nox           (close the window to quit)
 std := import("std.nox");
+builtin := import("builtin");
 using std.prelude;
 media := import("../media.nox");
 ui := import("../../ui/ui.nox");
@@ -196,6 +197,8 @@ App.step := proc(this: *mut Self) -> bool {
     return s.next();
 };
 
+MAC := builtin.target.os == .macos;         // (F11 there shows the desktop)
+
 PROGRESS: [5]*str = ["none"&, "40%"&, "paused at 60%"&, "failed at 80%"&, "busy"&];
 
 App.next_progress := proc(this: *mut Self) {
@@ -374,7 +377,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
             if u.button("Colours") { this.show_colours() }
-            if u.button_primary("Leave" if this*.full else "Fullscreen" if s.narrow() else "Fullscreen (F11)") { this.toggle_full() }
+            if u.button_primary("Leave" if this*.full else "Fullscreen" if s.narrow() or MAC else "Fullscreen (F11)") { this.toggle_full() }
         });
         s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
             u.column(.{ .width = .grow, .height = .fit if s.narrow() else .grow, .gap = 16.0 }, proc() {
