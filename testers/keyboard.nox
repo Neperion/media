@@ -1,7 +1,8 @@
-// Keyboard tester: a whole keyboard drawn on screen. Keys light up while
-// held and stay marked once tested; after a key types something, its cap
-// shows what it types on this keyboard's layout. Below: the text typed and
-// the last key with its modifiers.
+// Keyboard tester: the person's keyboard drawn on screen, with what is
+// printed on its keys: their layout comes from the system, or is guessed
+// from their language and corrected as they type. Keys light up while held
+// and stay marked once tested. Below: the text typed and the last key with
+// its modifiers.
 //
 //     nox run testers/keyboard.nox         (close the window to quit)
 std := import("std.nox");
@@ -10,6 +11,7 @@ builtin := import("builtin");
 media := import("../media.nox");
 ui := import("../../ui/ui.nox");
 kit := import("kit/kit.nox");
+boards := import("kit/keyboards.nox");
 
 Canvas := kit.Canvas;
 Color := kit.Color;
@@ -30,7 +32,7 @@ Cap := struct {
     name: *str = ""&,       // its full name, when the legend is short for it
 };
 
-SUPER := "Win"& if builtin.target.os == .windows else "Super"&;
+SUPER := "Super"&;          // (drawn as media.super_name says)
 
 // The keys every layout has where they are.
 CAPS := [
@@ -146,10 +148,21 @@ App := struct {
     light: [KEYS]f32 = [0.0].repeat(KEYS),
     held: [KEYS]bool = [false].repeat(KEYS),
     tested: [KEYS]bool = [false].repeat(KEYS),
-    learned: [KEYS]u32 = [0].repeat(KEYS),      // what it typed (0: nothing yet)
+    // what is printed on the keys that type: alone, with Shift, with AltGr
+    low: [KEYS]u32 = [0].repeat(KEYS),
+    high: [KEYS]u32 = [0].repeat(KEYS),
+    alt: [KEYS]u32 = [0].repeat(KEYS),
+    known: [boards.TYPING_LEN]u32 = [0].repeat(boards.TYPING_LEN),   // what they type, as far as known
+    told: bool = false,                         // the system says it (else: learned from typing)
+    board: ?usize = null,                       // of KEYBOARDS
+    picked: bool = false,                       // by hand, as is the shape
+    shaped: bool = false,
+    look_at: f64 = 0.0,                         // when to ask the system again
+    super_name: *str = "Super"&,
     layout: usize = 0,                          // 0 ANSI, 1 ISO
     last: ?media.KeyEvent = null,
     last_learnable: u16 = 0,                    // the last key down, while no modifier is held
+    caps_lock: bool = false,
     typed: [400]u8 = [0].repeat(400),
     typed_len: usize = 0,
     caret: [4]f32 = [0.0, 0.0, 0.0, 0.0],      // told to input methods (window pixels)
@@ -161,8 +174,104 @@ App := struct {
     last_box: u32 = 0,
 };
 
+// What the system says the keys type; true when that is new.
+App.ask_system := proc(this: *mut Self) -> bool {
+    win := this*.shell.win&;
+    now: [boards.TYPING_LEN]u32 = [0].repeat(boards.TYPING_LEN);
+    n: usize = 0;
+    for key: in boards.TYPING&, i: usize in 0.. {
+        if win.key_char(media.Key.from(u16.from(key*)), false)? => ch: {
+            now[i] = plain_accent(ch);
+            n += 1;
+        }
+    }
+    if n < 20 { return false }
+    changed := !this*.told;
+    for a: in now&, b: in this*.known mut& {
+        if a* != b* { changed = true }
+        b* = a*;
+    }
+    this*.told = true;
+    return changed;
+};
+
+// A dead key's accent as a sign of its own.
+plain_accent := proc(ch: u32) -> u32 {
+    switch ch {
+        0x300 do { return '`' }
+        0x301 do { return 0xb4 }
+        0x302 do { return '^' }
+        0x303 do { return '~' }
+        0x308 do { return 0xa8 }
+        else { return ch }
+    }
+};
+
+// Finds the person's layout again and prints it on the keys.
+App.print_caps := proc(this: *mut Self) {
+    if !this*.picked {
+        tags: [1]media.Language = undefined;
+        got := media.languages(tags mut&[0..]);
+        this*.board = boards.find(this*.known&, got[0]*&.tag() if got.len > 0 else ""&);
+    }
+    this*.low = [0].repeat(KEYS);
+    this*.high = [0].repeat(KEYS);
+    this*.alt = [0].repeat(KEYS);
+    if this*.board? => i: {
+        b := boards.KEYBOARDS[i]&;
+        for key: in boards.TYPING&, low: in boards.points(b*.low)&, high: in boards.points(b*.high)& {
+            n := usize.from(key*);
+            this*.low[n] = low*;
+            this*.high[n] = high*;
+            this*.alt[n] = boards.with_alt(b, low*) if low* != 0 else 0;
+        }
+        if !this*.shaped { this*.layout = 1 if b*.iso else 0 }
+    } else if !this*.shaped {
+        // an unknown layout whose extra key types something of its own: ISO
+        this*.layout = 1 if this*.known[37] != 0 and this*.known[37] != this*.known[36] else 0;
+    }
+    if !this*.shaped and this*.tested[100] { this*.layout = 1 }
+    if !this*.picked {
+        // the keys that differ from the layout found
+        for key: in boards.TYPING&, ch: in this*.known& {
+            n := usize.from(key*);
+            if ch* == 0 { continue }
+            if this*.low[n] != ch* {
+                this*.low[n] = ch*;
+                this*.high[n] = 0;
+                this*.alt[n] = 0;
+            }
+            if !this*.told or kit.WEB and this*.high[n] != 0 { continue }
+            up := plain_accent(this*.shell.win&.key_char(media.Key.from(u16.from(key*)), true)? orelse 0);
+            this*.high[n] = up if up != ch* else 0;
+        }
+    }
+    this*.shell mut&.invalidate();
+};
+
+// The layout before or after this one, by hand.
+App.pick := proc(this: *mut Self, step: i32) {
+    n := i32.from(boards.KEYBOARDS.len);
+    at := i32.from(this*.board? orelse 0) + step;
+    this*.board = usize.from((at + n) % n);
+    this*.picked = true;
+    this*.shaped = false;
+    this.print_caps();
+};
+
 App.step := proc(this: *mut Self) -> bool {
     s := this*.shell mut&;
+    if s*.frames == 0 and !s*.demo {
+        s*.ui_keys = false;
+        this*.super_name = media.super_name();
+        _ = this.ask_system();
+        this.print_caps();
+    }
+    // (a page is told after a moment; a layout can change at any time)
+    if s*.now >= this*.look_at and !s*.demo {
+        this*.look_at = s*.now + (0.1 if s*.now < 3.0 else 1.0);
+        if this.ask_system() { this.print_caps() }
+    }
     for e: in s.poll() {
         switch e* {
             .key => k: do { this.on_key(k) }
@@ -216,10 +325,11 @@ App.on_key := proc(this: *mut Self, k: media.KeyEvent) {
             this*.shell mut&.invalidate();
         }
         // ISO's extra key: an ISO keyboard
-        if n == 100 and this*.layout == 0 {
+        if n == 100 and this*.layout == 0 and !this*.shaped {
             this*.layout = 1;
             this*.shell mut&.invalidate();
         }
+        this*.caps_lock = k.mods.caps_lock;
         plain := !k.mods.shift and !k.mods.ctrl and !k.mods.alt and !k.mods.super;
         this*.last_learnable = u16.from(n) if plain else 0;
         if k.key == .backspace { this.erase() }
@@ -233,13 +343,15 @@ App.on_text := proc(this: *mut Self, ch: u32) {
     if ch < 0x20 or ch == 0x7f { return }
     this.type_code(ch);
     n := usize.from(this*.last_learnable);
-    // what the key types on this layout (letters as capitals)
-    if n != 0 and n != 44 and (n < 89 or n > 99) {
-        up := ch;
-        if (ch >= 'a' and ch <= 'z') or (ch >= 0xe0 and ch <= 0xfe and ch != 0xf7) { up = ch - 32 }
-        if this*.learned[n] != up {
-            this*.learned[n] = up;
-            this*.shell mut&.invalidate();
+    // what the key types on this layout, where the system doesn't say
+    if n != 0 and !this*.told {
+        // (a phone's keyboard gives capitals without saying Shift)
+        own := ch + 32 if ch >= 'A' and ch <= 'Z' else ch;
+        for key: in boards.TYPING&, known: in this*.known mut& {
+            if usize.from(key*) == n and known* != own and !this*.caps_lock {
+                known* = own;
+                this.print_caps();
+            }
         }
     }
     this*.last_learnable = 0;
@@ -284,19 +396,35 @@ App.tested_count := proc(this: *Self) -> (u32, u32) {
 
 // ---------------------------------------------------------------- UI
 
-// The keyboard's layout, and forgetting what was tested.
+// The keyboard's layout.
+App.layouts := proc(this: *mut Self, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.row(.{ .width = .grow if s.narrow() else .fit, .align_y = .center, .gap = 6.0 }, proc() {
+        if u.button("<") { this.pick(-1) }
+        u.box(.{ .width = .grow if s.narrow() else .{ .fixed = 176.0 }, .align_x = .center }, proc() {
+            if this*.board? => i: { u.label(f"{boards.KEYBOARDS[i].name}") } else { u.label("Your own layout") }
+        });
+        if u.button(">") { this.pick(1) }
+    });
+};
+
+// Its shape, and forgetting what was tested.
 App.controls := proc(this: *mut Self, u: *mut ui.Ui) {
     s := this*.shell mut&;
-    u.box(.{ .width = .{ .fixed = 150.0 } }, proc() {
-        if u.tabs("layout"&, LAYOUTS&[..], this*.layout mut&) { s.invalidate() }
+    u.box(.{ .width = .{ .fixed = 130.0 } }, proc() {
+        if u.tabs("layout"&, LAYOUTS&[..], this*.layout mut&) {
+            this*.shaped = true;
+            s.invalidate();
+        }
     });
     if u.button("Start again") {
         this*.tested = [false].repeat(KEYS);
-        this*.learned = [0].repeat(KEYS);
         this*.typed_len = 0;
         this*.most = 0;
         this*.last = null;
-        s.invalidate();
+        this*.picked = false;
+        this*.shaped = false;
+        this.print_caps();
     }
 };
 
@@ -305,8 +433,12 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
     u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
-            if !s.narrow() { this.controls(u) }
+            if !s.narrow() {
+                this.layouts(u);
+                this.controls(u);
+            }
         });
+        if s.narrow() { this.layouts(u) }
         if s.narrow() { u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() { this.controls(u) }) }
         u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(8.0 if s.narrow() else 18.0) }), proc() {
             this*.board_box = s.place("board"&, .{ .width = .grow, .height = .grow });
@@ -340,8 +472,10 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     t := c.fit(tr, tr.w / k, tr.h / k);
     tw := tr.w / k;
     (done:, total:) = this.tested_count();
-    if done == 0 {
-        kit.title(t&, tw, .keyboard, "Keyboard"&, L.dim, "Press any key. Keys light up while held and stay marked once tested.");
+    if done == 0 and this*.told {
+        kit.title(t&, tw, .keyboard, "Keyboard"&, L.dim, "Drawn as your system says. Press every key once.");
+    } else if done == 0 {
+        kit.title(t&, tw, .keyboard, "Keyboard"&, L.dim, "Layout guessed from your language: typing corrects it.");
     } else if done == total {
         kit.title(t&, tw, .keyboard, "Keyboard"&, L.good, f"All {total} keys tested");
     } else {
@@ -443,39 +577,51 @@ draw_cap := proc(this: *App, c: *Canvas, cap: *Cap, lit: f32) {
     // the legends
     ink := L.dim.mix(rgb(0xdfe9df), 0.5 if tested else 0.0).mix(rgb(0xffffff), lit);
     cx := x + w / 2.0;
-    cy := y + (UNIT - GAP) / 2.0 - 2.0 + sink;
-    legend(this, c, cap, x, y, w, h, cx, cy, ink, 1.0, sink);
+    // the middle of the top (ISO's Enter: of its wide part)
+    cy := y + ((UNIT - GAP) if iso else h) / 2.0 - 2.0 + sink;
+    legend(this, c, cap, w - 5.0, cx, cy, ink, 1.0);
 };
 
-// The legends of a key (`big`: how much bigger than on the board).
-legend := proc(this: *App, c: *Canvas, cap: *Cap, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32, ink: Color, big: f32, sink: f32) {
+// The legends of a key, in the middle of its top (`w` wide there; `big`:
+// how much bigger than on the board).
+legend := proc(this: *App, c: *Canvas, cap: *Cap, w: f32, cx: f32, cy: f32, ink: Color, big: f32) {
     n := usize.from(cap*.key);
-    if this*.learned[n] != 0 {
+    sign := proc(ch: u32, x: f32, y: f32, size: f32, font: kit.Font, color: Color) {
         buf: [4]u8 = undefined;
-        m := std.unicode.utf8_encode(this*.learned[n], buf mut&).ok orelse 0;
-        c.label(cx, cy, 17.0 * big, .bold, ink, .center, f"{buf&[0..m]#s}");
+        m := std.unicode.utf8_encode(ch, buf mut&).ok orelse return;
+        c.label(x, y, size * big, font, color, .center, f"{buf&[0..m]#s}");
+    };
+    low := this*.low[n];
+    if low != 0 {
+        high := this*.high[n];
+        alt := this*.alt[n];
+        side := 9.0 * big;
+        if high == 0 or high == boards.capital(low) and high != low or low == 'i' and high == 0x130 {
+            // a letter, or a key with one sign
+            sign(high if high != 0 else boards.capital(low), cx - (4.0 * big if alt != 0 else 0.0), cy, 16.0, .bold, ink);
+            if alt != 0 { sign(alt, cx + 11.0 * big, cy + 8.0 * big, 11.0, .regular, ink.fade(0.75)) }
+            return;
+        }
+        x := cx - side if alt != 0 else cx;
+        sign(high, x, cy - 8.5 * big, 12.0, .regular, ink.fade(0.8));
+        sign(low, x, cy + 7.0 * big, 13.0, .bold, ink);
+        if alt != 0 { sign(alt, cx + side, cy + 7.0 * big, 12.0, .regular, ink.fade(0.75)) }
         return;
     }
-    if cap*.top.len > 0 {
-        c.label(cx, cy - 8.0 * big, 11.0 * big, .regular, ink.fade(0.75), .center, cap*.top*);
-        c.label(cx, cy + 8.0 * big, 13.5 * big, .bold, ink, .center, cap*.main*);
-        return;
-    }
-    // one character big; F1 to F12 a little smaller
+    text := this*.super_name if cap*.main.ptr == SUPER.ptr else cap*.main;
+    // one character big, F1 to F12 a little smaller, words small enough to fit
     chars: usize = 0;
-    for b: in cap*.main {
+    for b: in text {
         if (b* & 0xc0) != 0x80 { chars += 1 }
     }
-    if chars == 1 {
-        c.label(cx, cy, 15.0 * big, .bold, ink, .center, cap*.main*);
-        return;
-    }
-    if cap*.main.len >= 2 and cap*.main[0]* == 'F' and cap*.main[1]* >= '0' and cap*.main[1]* <= '9' {
-        c.label(cx, cy, 13.0 * big, .bold, ink, .center, cap*.main*);
-        return;
-    }
-    // long names: small, at the bottom left
-    c.label(x + 9.0 * big, y + h - 14.0 * big + sink, 11.0 * big, .regular, ink, .left, cap*.main*);
+    word := chars > 1 and !(text[0]* == 'F' and text[1]* >= '0' and text[1]* <= '9');
+    size: f32 = 11.5 if word else 15.0 if chars == 1 else 13.0;
+    size *= big;
+    font: kit.Font = .regular if word else .bold;
+    wide := c.measure(size, font, text);
+    room := w - 8.0 * big;
+    if wide > room { size *= room / wide }
+    c.label(cx, cy, size, font, ink, .center, text*);
 };
 
 App.cap_of := proc(this: *Self, key: u16) -> ?*Cap {
@@ -504,10 +650,10 @@ last_key := proc(this: *App, c: *Canvas, w: f32, h: f32) {
         name_buf: [32]u8 = undefined;
         name: *[]u8 = name_buf&[0..0];
         if cap? => cp: {
-            legend(this, c, cp, 5.0, y + 4.0, size - 10.0, size - 14.0, size / 2.0, y + 4.0 + (size - 14.0) / 2.0, ink, 1.6, 0.0);
+            legend(this, c, cp, size - 10.0, size / 2.0, y + 4.0 + (size - 14.0) / 2.0, ink, 1.6);
             name = cp*.name if cp*.name.len > 0 else cp*.main;
-            if this*.learned[usize.from(n)] != 0 and cp*.name.len == 0 {
-                m := std.unicode.utf8_encode(this*.learned[usize.from(n)], (*mut [4]u8).from(name_buf mut&)).ok orelse 0;
+            if this*.low[usize.from(n)] != 0 {
+                m := std.unicode.utf8_encode(boards.capital(this*.low[usize.from(n)]), (*mut [4]u8).from(name_buf mut&)).ok orelse 0;
                 name = name_buf&[0..m];
             }
         } else {
@@ -522,16 +668,20 @@ last_key := proc(this: *App, c: *Canvas, w: f32, h: f32) {
         // the modifiers
         held: [5]bool = [l.mods.shift, l.mods.ctrl, l.mods.alt, l.mods.super, l.mods.caps_lock];
         mx := tx;
-        for m: in MODS&, on: in held& {
-            mw := c.measure(12.0, .bold, m*) + 20.0;
+        // (smaller where they don't fit: a phone)
+        fit := kit.minf(1.0, (w - tx) / 290.0);
+        mh := 26.0 * fit;
+        for word: in MODS&, on: in held& {
+            m := (this*.super_name if word*.ptr == SUPER.ptr else word*)&;
+            mw := c.measure(12.0 * fit, .bold, m*) + 20.0 * fit;
             if on* {
-                c.rect(mx, y + 64.0, mw, 26.0, 13.0, L.accent);
-                c.label(mx + mw / 2.0, y + 77.0, 12.0, .bold, rgb(0xffffff), .center, m**);
+                c.rect(mx, y + 77.0 - mh / 2.0, mw, mh, mh / 2.0, L.accent);
+                c.label(mx + mw / 2.0, y + 77.0, 12.0 * fit, .bold, rgb(0xffffff), .center, m**);
             } else {
-                c.frame(mx, y + 64.0, mw, 26.0, 13.0, 1.0, L.card_edge);
-                c.label(mx + mw / 2.0, y + 77.0, 12.0, .bold, L.faint, .center, m**);
+                c.frame(mx, y + 77.0 - mh / 2.0, mw, mh, mh / 2.0, 1.0, L.card_edge);
+                c.label(mx + mw / 2.0, y + 77.0, 12.0 * fit, .bold, L.faint, .center, m**);
             }
-            mx += mw + 6.0;
+            mx += mw + 6.0 * fit;
         }
     } else {
         c.label(w / 2.0, h / 2.0 - 10.0, 15.0, .bold, L.dim, .center, "No key yet");
@@ -547,8 +697,9 @@ demo := proc(this: *mut App) {
     }
     this*.tested[40] = true;
     this*.tested[225] = true;
-    learned := [[28, 'Z'], [29, 'Y'], [47, 0xdc], [48, '+'], [51, 0xd6], [52, 0xc4], [45, 0xdf], [46, 0xb4], [53, '^'], [49, '#'], [56, '-']];
-    for l: in learned& { this*.learned[usize.from(l[0]*)] = u32.from(l[1]*) }
+    this*.board = 4;
+    this*.picked = true;
+    this.print_caps();
     text := "Schöne Grüße aus Berlin";
     std.mem.copy(this*.typed mut&[0..text.len], text&);
     this*.typed_len = text.len;

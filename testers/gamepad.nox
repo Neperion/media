@@ -662,7 +662,7 @@ draw_still := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     if !this*.shaking {
         pc := this.stage(c);
         if pad? => p: {
-            if is_half(p) { half_body(pc&, p*.kind == .joycon_left) } else { body(pc&, 1.0, style_of(pad)) }
+            whole_body(pc&, p);
         } else {
             body(pc&, 0.35, .xbox);
         }
@@ -675,11 +675,12 @@ draw_moving := proc(this: *mut App, c: *Canvas, pad: ?*media.Gamepad) {
     pc := this.stage(c);
     style := style_of(pad);
     if pad? => p: {
+        if this*.shaking { whole_body(pc&, p) }
         if is_half(p) {
-            if this*.shaking { half_body(pc&, p*.kind == .joycon_left) }
             half(this, pc&, p);
+        } else if p*.kind == .joycon_pair {
+            pair(this, pc&, p);
         } else {
-            if this*.shaking { body(pc&, 1.0, style) }
             controller(this, pc&, p, style, 1.0);
         }
         if this*.shaking { waves(this, pc&, f32.from(s*.now)) }
@@ -760,6 +761,17 @@ style_of := proc(pad: ?*media.Gamepad) -> Style {
     }
 };
 
+// The body of the controller that is plugged in.
+whole_body := proc(c: *Canvas, p: *media.Gamepad) {
+    if is_half(p) {
+        half_body(c, p*.kind == .joycon_left);
+    } else if p*.kind == .joycon_pair {
+        pair_body(c);
+    } else {
+        body(c, 1.0, style_of(p));
+    }
+};
+
 // ---- the controller, 640 x 360 units
 
 body_sd := proc(x: f32, y: f32) -> f32 {
@@ -809,6 +821,9 @@ controller := proc(this: *mut App, c: *Canvas, p: *media.Gamepad, style: Style, 
 
 // ---- half a pad: a Joy-Con held sideways, its rail up
 
+JOYCON_BLUE := rgb(0x2f9fe0);
+JOYCON_RED := rgb(0xf0564a);
+
 half_sd := proc(x: f32, y: f32) -> f32 {
     // flat along the rail, round below
     round := kit.sd_box(x, y, 320.0, 150.0, 220.0, 130.0, 84.0);
@@ -822,7 +837,7 @@ half_places := proc(left: bool) -> [2]f32 {
 };
 
 half_body := proc(c: *Canvas, left: bool) {
-    tint := rgb(0x2f9fe0) if left else rgb(0xf0564a);
+    tint := JOYCON_BLUE if left else JOYCON_RED;
     c.soft(80.0, 100.0, 560.0, 330.0, proc(x: f32, y: f32) -> f32 { return half_sd(x, y - 16.0) }, 26.0, rgba(0x00000090));
     c.shape_fade(90.0, 110.0, 550.0, 290.0, half_sd, L.body_top.mix(tint, 0.55), L.body_bottom.mix(tint, 0.35));
     c.edge(90.0, 110.0, 550.0, 290.0, half_sd, 1.6, L.body_edge.mix(tint, 0.6));
@@ -841,43 +856,104 @@ half := proc(this: *mut App, c: *Canvas, p: *media.Gamepad) {
     // the four: bottom, right, left, top
     places: [4][2]f32 = [[0.0, 34.0], [36.0, 0.0], [-36.0, 0.0], [0.0, -34.0]];
     for at: in places&, i: usize in 0.. {
-        cx := face_x + at[0]*;
-        cy := 204.0 + at[1]*;
-        v := lit(i);
-        if v > 0.0 { c.glow(cx, cy, 18.0, 16.0, L.accent.fade(0.55 * v)) }
-        c.circle(cx, cy, 18.0, L.part.mix(L.accent, v));
-        c.ring(cx, cy, 18.0, 1.4, L.part_edge.mix(L.accent, v));
-        mark := L.text.mix(rgb(0xffffff), v);
-        if left {
-            // arrows, turned with it: what is up when upright points left now
-            dx: f32 = 0.0 if i == 0 or i == 3 else 1.0 if i == 1 else -1.0;
-            dy: f32 = 0.0 if i == 1 or i == 2 else 1.0 if i == 0 else -1.0;
-            c.triangle(cx + dx * 7.0, cy + dy * 7.0, cx - dy * 6.5 - dx * 4.0, cy + dx * 6.5 - dy * 4.0, cx + dy * 6.5 - dx * 4.0, cy - dx * 6.5 - dy * 4.0, mark);
-        } else {
-            c.label(cx, cy, 15.0, .bold, mark, .center, wants[i]*.name*);
-        }
+        // the arrows turned with it: what is up when upright points left now
+        dx: f32 = 0.0 if i == 0 or i == 3 else 1.0 if i == 1 else -1.0;
+        dy: f32 = 0.0 if i == 1 or i == 2 else 1.0 if i == 0 else -1.0;
+        round_button(c, face_x + at[0]*, 204.0 + at[1]*, lit(i), ""& if left else wants[i]*.name, dx, dy);
     }
-    key := proc(x: f32, y: f32, w: f32, h: f32, name: *str, v: f32) {
-        if v > 0.0 { c.glow(x + w / 2.0, y + h / 2.0, h / 2.0, 14.0, L.accent.fade(0.5 * v)) }
-        c.rect(x, y, w, h, 7.0, L.part.mix(L.accent, v));
-        c.frame(x, y, w, h, 7.0, 1.4, L.part_edge.mix(L.accent, v));
-        c.label(x + w / 2.0, y + h / 2.0, 12.5, .bold, L.dim.mix(rgb(0xffffff), v), .center, name*);
-    };
     // on the rail, then at the end that was its top
-    key(180.0, 86.0, 64.0, 28.0, "SL"&, lit(4));
-    key(396.0, 86.0, 64.0, 28.0, "SR"&, lit(5));
+    plate(c, 180.0, 86.0, 64.0, 28.0, "SL"&, lit(4));
+    plate(c, 396.0, 86.0, 64.0, 28.0, "SR"&, lit(5));
     pull := p.axis(.left_trigger) if left else p.axis(.right_trigger);
     if left {
-        key(52.0, 150.0, 42.0, 34.0, "L"&, lit(6));
-        key(52.0, 194.0, 42.0, 50.0, "ZL"&, pull);
+        plate(c, 52.0, 150.0, 42.0, 34.0, "L"&, lit(6));
+        plate(c, 52.0, 194.0, 42.0, 50.0, "ZL"&, pull);
         small(c, 136.0, 160.0, lit(7), 1.0, .nintendo, .back);
         small(c, 478.0, 236.0, lit(9), 1.0, .nintendo, .misc);
     } else {
-        key(546.0, 150.0, 42.0, 34.0, "R"&, lit(6));
-        key(546.0, 194.0, 42.0, 50.0, "ZR"&, pull);
+        plate(c, 546.0, 150.0, 42.0, 34.0, "R"&, lit(6));
+        plate(c, 546.0, 194.0, 42.0, 50.0, "ZR"&, pull);
         small(c, 516.0, 160.0, lit(7), 1.0, .nintendo, .start);
         guide(c, 250.0, 236.0, lit(9), 1.0, .nintendo);
     }
+};
+
+// One of a Joy-Con's round buttons: its letter, or an arrow to (dx, dy).
+round_button := proc(c: *Canvas, cx: f32, cy: f32, v: f32, letter: *str, dx: f32, dy: f32) {
+    if v > 0.0 { c.glow(cx, cy, 18.0, 16.0, L.accent.fade(0.55 * v)) }
+    c.circle(cx, cy, 18.0, L.part.mix(L.accent, v));
+    c.ring(cx, cy, 18.0, 1.4, L.part_edge.mix(L.accent, v));
+    mark := L.text.mix(rgb(0xffffff), v);
+    if letter.len == 0 {
+        c.triangle(cx + dx * 7.0, cy + dy * 7.0, cx - dy * 6.5 - dx * 4.0, cy + dx * 6.5 - dy * 4.0, cx + dy * 6.5 - dx * 4.0, cy - dx * 6.5 - dy * 4.0, mark);
+    } else {
+        c.label(cx, cy, 15.0, .bold, mark, .center, letter*);
+    }
+};
+
+// A shoulder button or trigger with its name, lit by `v`.
+plate := proc(c: *Canvas, x: f32, y: f32, w: f32, h: f32, name: *str, v: f32) {
+    if v > 0.0 { c.glow(x + w / 2.0, y + h / 2.0, h / 2.0, 14.0, L.accent.fade(0.5 * v)) }
+    c.rect(x, y, w, h, 7.0, L.part.mix(L.accent, v));
+    c.frame(x, y, w, h, 7.0, 1.4, L.part_edge.mix(L.accent, v));
+    c.label(x + w / 2.0, y + h / 2.0, 12.5, .bold, L.dim.mix(rgb(0xffffff), v), .center, name*);
+};
+
+// ---- two Joy-Cons used as one, upright on either side of their grip
+
+// The left one; the right one is its mirror image.
+upright_sd := proc(x: f32, y: f32) -> f32 {
+    // round outside, flat where it slides on the grip
+    round := kit.sd_box(x, y, 236.0, 198.0, 124.0, 142.0, 62.0);
+    return kit.maxf(round, kit.sd_box(x, y, 174.0, 198.0, 62.0, 142.0, 8.0));
+};
+
+grip_sd := proc(x: f32, y: f32) -> f32 { return kit.sd_box(x, y, 320.0, 198.0, 84.0, 134.0, 10.0) };
+
+pair_sd := proc(x: f32, y: f32) -> f32 {
+    return kit.minf(upright_sd(kit.minf(x, 640.0 - x), y), grip_sd(x, y));
+};
+
+pair_body := proc(c: *Canvas) {
+    c.soft(102.0, 46.0, 538.0, 372.0, proc(x: f32, y: f32) -> f32 { return pair_sd(x, y - 16.0) }, 26.0, rgba(0x00000090));
+    // the grip, and its four player lights
+    c.shape_fade(236.0, 64.0, 404.0, 332.0, grip_sd, L.body_top, L.body_bottom);
+    c.edge(236.0, 64.0, 404.0, 332.0, grip_sd, 1.6, L.body_edge);
+    c.rect(262.0, 90.0, 116.0, 216.0, 14.0, rgba(0x00000030));
+    for i: in 0..4 {
+        c.rect(287.0 + f32.from(i) * 18.0, 194.0, 12.0, 8.0, 2.0, rgb(0x7be07b) if i == 0 else L.well);
+    }
+    right := proc(x: f32, y: f32) -> f32 { return upright_sd(640.0 - x, y) };
+    c.shape_fade(112.0, 56.0, 236.0, 340.0, upright_sd, L.body_top.mix(JOYCON_BLUE, 0.55), L.body_bottom.mix(JOYCON_BLUE, 0.35));
+    c.edge(112.0, 56.0, 236.0, 340.0, upright_sd, 1.6, L.body_edge.mix(JOYCON_BLUE, 0.6));
+    c.shape_fade(404.0, 56.0, 528.0, 340.0, right, L.body_top.mix(JOYCON_RED, 0.55), L.body_bottom.mix(JOYCON_RED, 0.35));
+    c.edge(404.0, 56.0, 528.0, 340.0, right, 1.6, L.body_edge.mix(JOYCON_RED, 0.6));
+    well(c, 174.0, 132.0, 1.0);
+    well(c, 466.0, 234.0, 1.0);
+};
+
+pair := proc(this: *mut App, c: *Canvas, p: *media.Gamepad) {
+    lit := proc(b: media.PadButton) -> f32 { return this*.light[usize.from(media.PadButton.tag_of(b))] };
+    plate(c, 146.0, 2.0, 84.0, 24.0, "ZL"&, p.axis(.left_trigger));
+    plate(c, 134.0, 30.0, 100.0, 22.0, "L"&, lit(.left_shoulder));
+    plate(c, 410.0, 2.0, 84.0, 24.0, "ZR"&, p.axis(.right_trigger));
+    plate(c, 406.0, 30.0, 100.0, 22.0, "R"&, lit(.right_shoulder));
+
+    small(c, 216.0, 76.0, lit(.back), 1.0, .nintendo, .back);
+    stick(c, 174.0, 132.0, p.axis(.left_x), p.axis(.left_y), lit(.left_stick), 1.0);
+    round_button(c, 174.0, 200.0, lit(.dpad_up), ""&, 0.0, -1.0);
+    round_button(c, 174.0, 268.0, lit(.dpad_down), ""&, 0.0, 1.0);
+    round_button(c, 140.0, 234.0, lit(.dpad_left), ""&, -1.0, 0.0);
+    round_button(c, 208.0, 234.0, lit(.dpad_right), ""&, 1.0, 0.0);
+    small(c, 206.0, 306.0, lit(.misc), 1.0, .nintendo, .misc);
+
+    small(c, 424.0, 76.0, lit(.start), 1.0, .nintendo, .start);
+    round_button(c, 466.0, 98.0, lit(.north), "X"&, 0.0, 0.0);
+    round_button(c, 466.0, 166.0, lit(.south), "B"&, 0.0, 0.0);
+    round_button(c, 432.0, 132.0, lit(.west), "Y"&, 0.0, 0.0);
+    round_button(c, 500.0, 132.0, lit(.east), "A"&, 0.0, 0.0);
+    stick(c, 466.0, 234.0, p.axis(.right_x), p.axis(.right_y), lit(.right_stick), 1.0);
+    guide(c, 434.0, 306.0, lit(.guide), 1.0, .nintendo);
 };
 
 // The guide button: Xbox's big round one, PlayStation's and Nintendo's small

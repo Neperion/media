@@ -308,7 +308,8 @@ for l: in media.languages(langs mut&[0..]) { println(f"{l.tag()#s}") }    // "de
   "Keypad Enter"), for "Press Z to jump" and key binding screens. X11: the
   server's keymap; Wayland: the compositor's (read by media); Windows:
   ToUnicode on the keyboard layout; a page: the Keyboard Map API (Chrome,
-  Edge; English names elsewhere).
+  Edge; English names elsewhere). `media.super_name()` is what the key
+  between Ctrl and Alt is called there: "Win", "Cmd" or "Super".
 - A window that draws its own title bar (`.borderless`):
   `win mut&.set_drag_areas(areas)` says which parts move the window
   (`edges` 0; a double click maximizes or restores) and which resize it
@@ -1144,7 +1145,7 @@ Windows and in a page:
 | Program | What it shows |
 |---|---|
 | `testers/gamepad.nox` | The controller drawn on screen, lighting up as it's used: buttons, the d-pad, both sticks with their recent path, how far each trigger is pulled. It rumbles each motor alone or both, and draws and labels it Xbox, PlayStation or Nintendo style (`pad.kind`), and shows what the pad has beyond that: motion, touchpad fingers, battery, light colour, player lights, trigger feel, HD rumble, and a wired DualSense's haptics (tap, buzz, a sweep from hand to hand). It counts the buttons that worked and names those still to press, says where each stick rests (and whether it drifts), and copies all that as a text. A Joy-Con alone is drawn sideways. |
-| `testers/keyboard.nox` | A whole keyboard, ANSI or ISO (it switches itself when the key beside left Shift is pressed). Keys light up while held and stay marked once tested. Once a key has typed something, its cap shows what it types on your layout. Below: the text typed, and the last key with its modifiers. |
+| `testers/keyboard.nox` | A whole keyboard with the caps of your layout, ANSI or ISO. The system tells it; in a browser that doesn't, it starts from your language and corrects itself as you type, or you choose one of the 20 it knows (`testers/kit/keyboards.nox`). Keys light up while held and stay marked once tested. Below: the text typed, and the last key with its modifiers. |
 | `testers/mouse.nox` | A play area where the pointer leaves a trail and clicks ripple out in each button's colour. A mouse drawn beside it lights its buttons and turns its wheel. Also: click counts (and double or triple clicks), the pointer's speed, capture (moves as distances, shown by a cursor of its own), and every pointer shape, shown while over its name. |
 | `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
 | `testers/files.nox` | Files or text dragged onto it (a highlight and a dot while held over, a ring where they land), Open files, Open a folder and Save as through the system's dialogs, a button opening the Nox website in the browser, the files listed, and the first picture among them shown (a GIF animated) or the text. |

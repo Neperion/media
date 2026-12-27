@@ -121,9 +121,11 @@ export class Media {
         // what each key types on the person's layout (Chrome and Edge only),
         // by key number: Window.key_char
         this.layout = new Map();
-        navigator.keyboard?.getLayoutMap?.().then((m) => {
+        const readLayout = () => navigator.keyboard?.getLayoutMap?.().then((m) => {
             for (const [code, text] of m) if (KEYS[code]) this.layout.set(KEYS[code], text);
         }).catch(() => { });
+        readLayout();
+        watch(window, "focus", readLayout);     // (it may have been changed meanwhile)
         // the battery (Chrome and Edge only; unknown elsewhere), kept up to date
         this.battery = null;
         navigator.getBattery?.().then((b) => { this.battery = b; }).catch(() => { });
@@ -310,6 +312,10 @@ export class Media {
                     const state = b.charging ? (full ? 4 : 3) : 2;
                     const seconds = !b.charging && Number.isFinite(b.dischargingTime) ? b.dischargingTime : -1;
                     o.set([state, Math.round(b.level * 100), seconds]);
+                },
+                media_super_name() {
+                    const system = navigator.userAgentData?.platform || navigator.platform || "";
+                    return /^win/i.test(system) ? 1 : /^(mac|iph|ipad)/i.test(system) ? 2 : 0;
                 },
                 media_languages(out, cap) {
                     const bytes = new TextEncoder().encode((navigator.languages ?? [navigator.language]).join("\0"));

@@ -140,6 +140,7 @@ export {
     CameraState,
     power,
     languages,
+    super_name,
     seconds,
     run,
     image,
@@ -266,6 +267,9 @@ power := backend.power;
 // The languages the person reads, most wanted first, into `out`: the
 // filled part (`l&.tag()`: "de-DE").
 languages := backend.languages;
+// What the key `.left_super` is called on the person's keyboard: "Win",
+// "Cmd" or "Super" (for "Press Win+S").
+super_name := backend.super_name;
 
 with T: type {
     // Runs the program's frames: `frame(state)` again and again until it

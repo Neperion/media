@@ -21,6 +21,7 @@ export {
     Window,
     power,
     languages,
+    super_name,
     message_box,
     seconds,
 }
@@ -2204,6 +2205,8 @@ power := proc() -> types.Power {
     }
     return out;
 };
+
+super_name := proc() -> *str { return "Cmd"& };
 
 // The languages the person reads ([NSLocale preferredLanguages]).
 languages := proc(out: *mut []types.Language) -> *mut []types.Language {
