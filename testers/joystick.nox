@@ -119,13 +119,13 @@ App.force := proc(this: *mut Self, f: media.Force, what: *str) {
 
 describe := proc(this: *mut App, u: *mut ui.Ui) {
     s := this*.shell mut&;
-    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(20.0), .gap = 16.0 }, proc() {
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
         u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
             this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
-            this*.status_box = s.place("status"&, .{ .width = .{ .fixed = 360.0 }, .height = .grow });
+            this*.status_box = s.place("status"&, .{ .width = .{ .fixed = 0.0 if s.narrow() else 360.0 }, .height = .grow });
         });
-        u.row(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
-            u.box(kit.card(.{ .width = .{ .fixed = 350.0 }, .height = .grow, .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = s.side(350.0), .height = s.fill(260.0), .padding = ui.Insets.all(16.0), .gap = 8.0 }), proc() {
                 u.heading("Plugged in");
                 for j: in this.sticks() {
                     u.scope(u64.from(j*.id), proc() {
@@ -164,12 +164,10 @@ draw_still := proc(this: *mut App, c: *Canvas) {
     k := s*.u.scale;
     tr := s.rect_of(this*.title_box);
     t := c.fit(tr, tr.w / k, tr.h / k);
-    kit.icon_badge(t&, 0.0, 4.0, 48.0, .joystick);
-    _ = t&.text(64.0, 26.0, 22.0, .bold, L.text, "Joysticks");
     if this*.taken > 0 {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, f"Wheels, flight and arcade sticks, pads: raw. {this*.taken} mapping lines make known pads gamepads.");
+        kit.title(t&, tr.w / k, .joystick, "Joysticks"&, L.dim, f"Wheels, flight and arcade sticks, pads: raw. {this*.taken} mapping lines make known pads gamepads.");
     } else {
-        _ = t&.text(64.0, 47.0, 13.0, .regular, L.dim, "Wheels, flight and arcade sticks, pads: raw. Pads the browser knows are gamepads too.");
+        kit.title(t&, tr.w / k, .joystick, "Joysticks"&, L.dim, "Wheels, flight and arcade sticks, pads: raw. Pads the browser knows are gamepads too.");
     }
 };
 

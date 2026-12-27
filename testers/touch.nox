@@ -1,0 +1,265 @@
+// Touch and pen tester: every finger on the screen with its number and a
+// trail, how many at once, and a pen's pressure, tilt, twist, buttons and
+// eraser. Draw all over the area: the squares passed light up, so a dead
+// part of a touch screen stays dark.
+//
+//     nox run testers/touch.nox            (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+ui := import("../../ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+Color := kit.Color;
+rgb := kit.rgb;
+rgba := kit.rgba;
+L := kit.LOOK;
+
+FINGERS := 10;
+TRAIL := 28;
+CELL: f32 = 36.0;           // the squares of the area, normal pixels
+CELLS := 4096;
+
+COLORS := [rgb(0x6d9cff), rgb(0xff7aa8), rgb(0x4fd18b), rgb(0xffc35a), rgb(0xb18cff)];
+
+Finger := struct {
+    id: u32 = 0,
+    down: bool = false,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    pressure: f32 = 0.0,
+    gone_at: f64 = -10.0,
+    trail: [TRAIL][2]f32 = [[0.0, 0.0]].repeat(TRAIL),
+    len: usize = 0,
+};
+
+App := struct {
+    shell: kit.Shell,
+    fingers: [FINGERS]Finger = [Finger{ }].repeat(FINGERS),
+    most: u32 = 0,                      // fingers at once, the most so far
+    pen: ?media.PenEvent = null,        // as last heard, while it is near
+    pen_seen: bool = false,
+    hardest: f32 = 0.0,                 // the pen's strongest press so far
+    pen_trail: [96][3]f32 = [[0.0, 0.0, 0.0]].repeat(96),
+    pen_len: usize = 0,
+    cells: [CELLS]bool = [false].repeat(CELLS),
+    grid: [2]usize = [0, 0],            // columns and rows of the area
+    title_box: u32 = 0,
+    area_box: u32 = 0,
+    pen_box: u32 = 0,
+};
+
+App.now_down := proc(this: *Self) -> u32 {
+    n: u32 = 0;
+    for f: in this*.fingers& { if f*.down { n += 1 } }
+    return n;
+};
+
+App.on_finger := proc(this: *mut Self, e: media.FingerEvent) {
+    slot: ?usize = null;
+    free: ?usize = null;
+    for f: in this*.fingers&, i: usize in 0.. {
+        if f*.down and f*.id == e.id { slot = i }
+        if !f*.down and free == null { free = i }
+    }
+    ending := e.phase == .up or e.phase == .cancelled;
+    if slot == null and ending { return }
+    at := (slot if slot != null else free)? orelse return;
+    f := this*.fingers[at] mut&;
+    if slot == null { f* = .{ .id = e.id, .down = true } }
+    f*.x = e.x;
+    f*.y = e.y;
+    f*.pressure = e.pressure;
+    if f*.len == TRAIL {
+        for i: in 1..TRAIL { f*.trail[i - 1] = f*.trail[i] }
+        f*.len -= 1;
+    }
+    f*.trail[f*.len] = [e.x, e.y];
+    f*.len += 1;
+    if ending {
+        f*.down = false;
+        f*.gone_at = this*.shell.now;
+    }
+    this*.most = std.math.max(this*.most, this.now_down());
+    this.pass(e.x, e.y);
+};
+
+App.on_pen := proc(this: *mut Self, e: media.PenEvent) {
+    if e.phase == .away {
+        this*.pen = null;
+        return;
+    }
+    this*.pen = e;
+    this*.pen_seen = true;
+    this*.hardest = kit.maxf(this*.hardest, e.pressure);
+    if this*.pen_len == this*.pen_trail.len {
+        for i: in 1..this*.pen_trail.len { this*.pen_trail[i - 1] = this*.pen_trail[i] }
+        this*.pen_len -= 1;
+    }
+    this*.pen_trail[this*.pen_len] = [e.x, e.y, e.pressure];
+    this*.pen_len += 1;
+    if e.pressure > 0.0 { this.pass(e.x, e.y) }
+};
+
+// The square under (x, y) works.
+App.pass := proc(this: *mut Self, x: f32, y: f32) {
+    r := this*.shell&.rect_of(this*.area_box);
+    if this*.grid[0] == 0 or !r.contains(x, y) { return }
+    cx := std.math.min(usize.from((x - r.x) / r.w * f32.from(this*.grid[0])), this*.grid[0] - 1);
+    cy := std.math.min(usize.from((y - r.y) / r.h * f32.from(this*.grid[1])), this*.grid[1] - 1);
+    this*.cells[cy * this*.grid[0] + cx] = true;
+};
+
+App.clear := proc(this: *mut Self) {
+    this*.cells = [false].repeat(CELLS);
+    this*.most = 0;
+    this*.hardest = 0.0;
+    this*.pen_len = 0;
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .finger => f: do { this.on_finger(f) }
+            .pen => p: do { this.on_pen(p) }
+            else { }
+        }
+    }
+    // the squares: as many as fit the area, all dark again when that changes
+    r := s.rect_of(this*.area_box);
+    if r.w > 0.0 {
+        k := s*.u.scale;
+        cols := std.math.max(usize.from(r.w / k / CELL), 1);
+        rows := std.math.max(usize.from(r.h / k / CELL), 1);
+        if cols * rows <= CELLS and (cols != this*.grid[0] or rows != this*.grid[1]) {
+            this*.grid = [cols, rows];
+            this*.cells = [false].repeat(CELLS);
+            s.invalidate();
+        }
+    }
+    moving := this.now_down() > 0 or this*.pen != null;
+    for f: in this*.fingers& { if s*.now - f*.gone_at < 0.6 { moving = true } }
+    s*.animate = moving;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            if u.button("Start again") { this.clear() }
+        });
+        s.panels(.{ .width = .grow, .height = .grow, .gap = 16.0 }, proc() {
+            u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(1.0) }), proc() {
+                this*.area_box = s.place("area"&, .{ .width = .grow, .height = .grow });
+            });
+            u.box(kit.card(.{ .width = s.side(280.0), .height = s.fill(200.0), .padding = ui.Insets.all(16.0) }), proc() {
+                this*.pen_box = s.place("pen"&, .{ .width = .grow, .height = .grow });
+            });
+        });
+    });
+};
+
+// ---------------------------------------------------------------- pictures
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.title(t&, tr.w / k, .touch, "Touch and pen"&, L.dim, "Rub the whole area: a square that stays dark didn't feel you.");
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    r := s.rect_of(this*.area_box);
+    area := c.cut(r.x, r.y, r.w, r.h);
+    // the squares
+    cw := r.w / f32.from(this*.grid[0]);
+    ch := r.h / f32.from(this*.grid[1]);
+    lit: usize = 0;
+    for y: in 0..this*.grid[1] {
+        for x: in 0..this*.grid[0] {
+            px := r.x + f32.from(x) * cw;
+            py := r.y + f32.from(y) * ch;
+            if this*.cells[y * this*.grid[0] + x] {
+                lit += 1;
+                area&.rect(px + 1.5 * k, py + 1.5 * k, cw - 3.0 * k, ch - 3.0 * k, 5.0 * k, L.good.fade(0.22));
+            } else {
+                area&.circle(px + cw / 2.0, py + ch / 2.0, 1.2 * k, rgba(0xffffff18));
+            }
+        }
+    }
+    // the pen's line, as wide as it is pressed
+    for i: in 1..this*.pen_len {
+        a := this*.pen_trail[i - 1];
+        b := this*.pen_trail[i];
+        if b[2] <= 0.0 { continue }
+        area&.line(a[0], a[1], b[0], b[1], (1.0 + 12.0 * b[2]) * k, L.text.fade(0.2 + 0.8 * f32.from(i) / f32.from(this*.pen_len)));
+    }
+    // the fingers
+    for f: in this*.fingers&, i: usize in 0.. {
+        fade := 1.0 if f*.down else kit.clamp01(1.0 - f32.from(s*.now - f*.gone_at) / 0.6);
+        if fade <= 0.0 or f*.len == 0 { continue }
+        col := COLORS[i % COLORS.len];
+        for j: in 1..f*.len {
+            a := f*.trail[j - 1];
+            b := f*.trail[j];
+            area&.line(a[0], a[1], b[0], b[1], 5.0 * k, col.fade(fade * 0.6 * f32.from(j) / f32.from(f*.len)));
+        }
+        area&.glow(f*.x, f*.y, 26.0 * k, 16.0 * k, col.fade(0.35 * fade));
+        area&.ring(f*.x, f*.y, (34.0 + 10.0 * f*.pressure) * k, 3.0 * k, col.fade(fade));
+        tag := area&.view(f*.x, f*.y, k);
+        tag&.label(0.0, -58.0, 15.0, .bold, col.fade(fade), .center, f"{i + 1}");
+    }
+    mid := c.view(r.x, r.y, k);
+    if lit == 0 and this.now_down() == 0 and this*.pen == null {
+        kit.message(mid&, r.w / k / 2.0, r.h / k / 2.0, "Touch here"&, "with every finger you have, or a pen"&);
+    }
+    // what a pen says, or how many fingers
+    pr := s.rect_of(this*.pen_box);
+    p := c.fit(pr, pr.w / k, pr.h / k);
+    w := pr.w / k;
+    all := this*.grid[0] * this*.grid[1];
+    done := lit * 100 / all if all > 0 else 0;
+    p&.label(0.0, 8.0, 14.0, .bold, L.text, .left, "Fingers");
+    p&.label(w, 8.0, 14.0, .bold, L.accent, .right, f"{this.now_down()} now, {this*.most} at most");
+    p&.label(0.0, 32.0, 14.0, .bold, L.text, .left, "Area");
+    p&.label(w, 32.0, 14.0, .bold, L.good if done == 100 else L.accent, .right, f"{done}%");
+    p&.line(0.0, 52.0, w, 52.0, 1.0, L.card_edge);
+    p&.label(0.0, 72.0, 14.0, .bold, L.text, .left, "Pen");
+    if this*.pen? => e: {
+        what: *str = "Eraser"& if e.eraser else "Tip"&;
+        p&.label(w, 72.0, 14.0, .bold, L.accent, .right, f"{what}{" + button"& if e.buttons != 0 else ""&}");
+        kit.meter(p&, 0.0, 88.0, w, "Press"&, e.pressure);
+        p&.label(0.0, 132.0, 12.5, .regular, L.dim, .left, f"Tilt {e.tilt[0]#.0f}°, {e.tilt[1]#.0f}°   Twist {e.twist#.0f}°");
+        p&.label(0.0, 152.0, 12.5, .regular, L.dim, .left, f"Hardest press {this*.hardest * 100.0#.0f}%");
+    } else {
+        p&.label(w, 72.0, 13.0, .regular, L.faint, .right, f"{"Out of reach"& if this*.pen_seen else "None yet"&}");
+    }
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Touch and pen"&, [1080, 780])? orelse return 1 };
+    media.run(app mut&, App.step);
+    return 0;
+};

@@ -5,6 +5,7 @@ shell := import("shell.nox");
 parts := import("parts.nox");
 
 export {
+    WEB,
     Shell,
     Rect,
     Look,
@@ -29,12 +30,14 @@ export {
     card,
     icon_badge,
     pill,
+    title,
     meter,
     message,
     maxf,
     minf,
 }
 
+WEB := shell.web;              // built for a page
 Shell := shell.Shell;
 Rect := shell.Rect;
 Look := shell.Look;
@@ -59,6 +62,7 @@ Icon := parts.Icon;
 card := parts.card;
 icon_badge := parts.icon_badge;
 pill := parts.pill;
+title := parts.title;
 meter := parts.meter;
 message := parts.message;
 maxf := parts.maxf;

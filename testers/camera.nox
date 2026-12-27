@@ -1,0 +1,249 @@
+// Camera tester: what the camera sees, as a mirror or as others see you,
+// its size, its pictures a second, and which camera when there are
+// several. A page's camera stays off until asked for.
+//
+//     nox run testers/camera.nox           (close the window to quit)
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+ui := import("../../ui/ui.nox");
+kit := import("kit/kit.nox");
+
+Canvas := kit.Canvas;
+L := kit.LOOK;
+
+MAX_W := 1920;
+MAX_H := 1080;
+
+SIZES: [3][2]u32 = [[640, 480], [1280, 720], [1920, 1080]];
+SIZE_NAMES: [3]*str = ["480p"&, "720p"&, "1080p"&];
+
+App := struct {
+    shell: kit.Shell,
+    camera: ?media.Camera = null,
+    list: [16]media.CameraInfo = undefined,
+    count: usize = 0,
+    listed_at: f64 = -10.0,
+    chosen: ?u32 = null,                // which camera (null: the system's first)
+    want: usize = 1,                    // of SIZES
+    mirrored: bool = true,
+    seen: [2]u32 = [0, 0],              // the size of the picture there is (0: none)
+    failed: bool = false,
+    pictures: u32 = 0,                  // since `counted_at`
+    counted_at: f64 = 0.0,
+    rate: f32 = 0.0,
+
+    // the pictures' boxes
+    title_box: u32 = 0,
+    view_box: u32 = 0,
+};
+
+static picture: [MAX_W * MAX_H]u32 = undefined;     // the camera's, 0xFFRRGGBB
+
+App.turn_on := proc(this: *mut Self) {
+    this.turn_off();
+    switch media.Camera.open(.{ .camera = this*.chosen, .size = SIZES[this*.want], .fps = 30 }) {
+        .ok => c: do { this*.camera = c }
+        .err do { this*.failed = true }
+    }
+    this*.counted_at = this*.shell.now;
+};
+
+App.turn_off := proc(this: *mut Self) {
+    if this*.camera? => c: { c mut&.close() }
+    this*.camera = null;
+    this*.seen = [0, 0];
+    this*.failed = false;
+    this*.pictures = 0;
+    this*.rate = 0.0;
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .key => k: do {
+                if !k.down or k.repeat { continue }
+                if k.key == .m { this*.mirrored = !this*.mirrored }
+                if k.key == .space {
+                    if this*.camera == null { this.turn_on() } else { this.turn_off() }
+                }
+                s.invalidate();
+            }
+            else { }
+        }
+    }
+    // the cameras there are, looked at again now and then
+    if s*.now - this*.listed_at > 1.0 {
+        this*.listed_at = s*.now;
+        n := media.cameras(this*.list mut&[0..]).len;
+        if n != this*.count { s.invalidate() }
+        this*.count = n;
+    }
+    if this*.camera? => slot: {
+        cam := slot mut&;
+        size := cam.size();
+        if size[0] > 0 and size[0] <= MAX_W and size[1] <= MAX_H {
+            if cam.frame(picture mut&[0..usize.from(size[0]) * usize.from(size[1])]) {
+                this*.seen = size;
+                this*.pictures += 1;
+            }
+        }
+    }
+    past := f32.from(s*.now - this*.counted_at);
+    if past >= 1.0 {
+        this*.rate = f32.from(this*.pictures) / past;
+        this*.pictures = 0;
+        this*.counted_at = s*.now;
+    }
+    s*.animate = this*.camera != null;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    if !s*.running { this.turn_off() }
+    return s.next();
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 10.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            if this*.camera == null {
+                if u.button_primary("Turn on") { this.turn_on() }
+            } else {
+                if u.button("Turn off") { this.turn_off() }
+            }
+        });
+        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(1.0) }), proc() {
+            this*.view_box = s.place("view"&, .{ .width = .grow, .height = .grow });
+        });
+        u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 10.0 }), proc() {
+            u.row(.{ .width = .grow, .align_y = .center, .gap = 8.0, .wrap = true }, proc() {
+                for name: in SIZE_NAMES&, i: usize in 0.. {
+                    if u.button_styled(name**, u*.theme.primary if i == this*.want else u*.theme.button) {
+                        this*.want = i;
+                        if this*.camera != null { this.turn_on() }
+                    }
+                }
+                _ = u.checkbox("Mirrored", this*.mirrored mut&);
+            });
+            if this*.count > 1 {
+                u.row(.{ .width = .grow, .align_y = .center, .gap = 8.0, .wrap = true }, proc() {
+                    for info: in this*.list&[0..this*.count], i: usize in 0.. {
+                        u.scope(u64.from(i), proc() {
+                            here := info*.id == (this*.chosen? orelse this*.list[0].id);
+                            style := u*.theme.primary if here else u*.theme.button;
+                            name := info.name();
+                            pressed := u.button_styled(f"{name#s}", style) if name.len > 0 else u.button_styled(f"Camera {i + 1}", style);
+                            if pressed {
+                                this*.chosen = info*.id;
+                                this.turn_on();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+};
+
+// ---------------------------------------------------------------- pictures
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.title(t&, tr.w / k, .camera, "Camera"&, L.dim, "What it sees stays on this computer. Space turns it on, M mirrors it.");
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    vr := s.rect_of(this*.view_box);
+    v := c.fit(vr, vr.w / k, vr.h / k);
+    vw := vr.w / k;
+    vh := vr.h / k;
+    if this*.seen[0] > 0 {
+        w := f32.from(this*.seen[0]);
+        h := f32.from(this*.seen[1]);
+        z := kit.minf(vr.w / w, vr.h / h);
+        this.show(c, vr.x + (vr.w - w * z) / 2.0, vr.y + (vr.h - h * z) / 2.0, z);
+        label: [64]u8 = undefined;
+        text := f"{this*.seen[0]} × {this*.seen[1]}, {this*.rate#.0f} pictures a second".write_to(label mut&[..]).ok orelse ""&;
+        v&.rect(12.0, vh - 40.0, v&.measure(12.5, .bold, text) + 34.0, 28.0, 14.0, L.well.fade(0.85));
+        kit.pill(v&, 12.0 + v&.measure(12.5, .bold, text) + 34.0, vh - 26.0, text, L.good, 0.0);
+        return;
+    }
+    title: *str = "The camera is off"&;
+    body: *str = "Turn it on to see what it sees."&;
+    if this*.failed {
+        title = "No camera"&;
+        body = "Plug one in, then turn it on."&;
+    } else if this*.camera? => cam: {
+        switch cam&.state() {
+            .denied do {
+                title = "Not allowed"&;
+                body = "The browser or the system said no to the camera."&;
+            }
+            .gone do {
+                title = "No camera"&;
+                body = "It isn't there, or another program has it."&;
+            }
+            else {
+                title = "Starting"&;
+                body = "A browser asks you first."&;
+            }
+        }
+    }
+    kit.message(v&, vw / 2.0, vh / 2.0, title, body);
+};
+
+// The camera's picture at (x0, y0) in pixels, `z` times its size: the mean
+// of the two by two pixels round each place, enough for a face.
+App.show := proc(this: *Self, c: *Canvas, x0: f32, y0: f32, z: f32) {
+    iw := i32.from(this*.seen[0]);
+    ih := i32.from(this*.seen[1]);
+    w := i32.from(f32.from(iw) * z);
+    h := i32.from(f32.from(ih) * z);
+    ox := i32.from(x0);
+    oy := i32.from(y0);
+    step := i32.from(65536.0 / z);
+    stride := i32.from(c*.width);
+    for y: in std.math.max(0, -oy)..std.math.min(h, i32.from(c*.height) - oy) {
+        sy := std.math.min((y * step) >> 16, ih - 1);
+        sy2 := std.math.min(sy + 1, ih - 1);
+        a := picture&[usize.from(sy * iw)..usize.from(sy * iw + iw)];
+        b := picture&[usize.from(sy2 * iw)..usize.from(sy2 * iw + iw)];
+        line := c*.pixels[usize.from((oy + y) * stride + ox)..];
+        for x: in 0..std.math.min(w, stride - ox) {
+            sx := std.math.min((x * step) >> 16, iw - 1);
+            if this*.mirrored { sx = iw - 1 - sx }
+            sx2 := std.math.min(sx + 1, iw - 1);
+            // the mean of four, channel by channel in one go
+            m := ((a[usize.from(sx)]* >> 2) & 0x3f3f3f) + ((a[usize.from(sx2)]* >> 2) & 0x3f3f3f)
+                + ((b[usize.from(sx)]* >> 2) & 0x3f3f3f) + ((b[usize.from(sx2)]* >> 2) & 0x3f3f3f);
+            line[usize.from(x)]* = m;
+        }
+    }
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{ .shell = kit.Shell.open("Camera"&, [1080, 780])? orelse return 1 };
+    if !kit.WEB { app.turn_on() }
+    media.run(app mut&, App.step);
+    return 0;
+};

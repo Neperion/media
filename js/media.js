@@ -9,6 +9,10 @@
 //   const program = await load(fetch("app.wasm"), media.imports());
 //   await media.start(program);   // runs main, then its frames (media.run)
 //
+// In the middle of an ordinary page (a demo between paragraphs), give
+// `{ embedded: true }` as Media's second argument: the page keeps its
+// title, its focus, its scrolling and its Tab key (see the constructor).
+//
 // Keys are numbered by where they are on the keyboard (USB HID usages, as
 // media.Key), from KeyboardEvent.code.
 
@@ -85,8 +89,23 @@ function modsOf(e) {
 
 export class Media {
     // `parent`: the element the program's canvases go in (they fill it).
+    // `options.embedded`: the program is a part of the page, not all of it.
+    // It doesn't take the focus when it opens nor change the page's title;
+    // the wheel scrolls the page until the program has the focus, and a
+    // finger's drag up or down always does; Tab goes to the page's next
+    // element; and only a click or a key in the program starts its sound.
+    // `options.hardware`: a PretendHardware (media-pretend.js), whose
+    // controllers, camera and microphone the program sees too.
     constructor(parent = document.body, options = {}) {
         this.parent = parent;
+        this.hardware = options.hardware ?? null;
+        this.mediaDevices = this.hardware?.mediaDevices ?? navigator.mediaDevices;
+        this.embedded = Boolean(options.embedded);
+        this.cleanups = [];             // what `stop` undoes
+        const watch = (target, kind, f, how) => {
+            target?.addEventListener?.(kind, f, how);
+            this.cleanups.push(() => target?.removeEventListener?.(kind, f, how));
+        };
         this.windows = [null];          // by id; 0 is none
         this.program = null;
         this.memory = null;
@@ -97,7 +116,7 @@ export class Media {
         this.soundDevices = [];
         this.cameras = [null];          // by id: { video, stream, state, fresh, canvas }
         this.findSoundDevices(true);
-        navigator.mediaDevices?.addEventListener?.("devicechange", () => this.findSoundDevices(true));
+        watch(this.mediaDevices, "devicechange", () => this.findSoundDevices(true));
         this.workletUrl = options.workletUrl ?? new URL("media-sound.js", import.meta.url);
         // what each key types on the person's layout (Chrome and Edge only),
         // by key number: Window.key_char
@@ -112,22 +131,24 @@ export class Media {
         this.watchingLook = false;
         this.look = null;
         for (const query of ["(prefers-color-scheme: dark)", "(prefers-color-scheme: light)", "(prefers-contrast: more)", "(forced-colors: active)", "(prefers-reduced-motion: reduce)"]) {
-            matchMedia(query).addEventListener?.("change", () => this.lookChanged());
+            watch(matchMedia(query), "change", () => this.lookChanged());
         }
         // hidden (another tab, minimized) or shown again
-        document.addEventListener("visibilitychange", () => this.tell([OCCLUDED, document.hidden ? 1 : 0]));
+        watch(document, "visibilitychange", () => this.tell([OCCLUDED, document.hidden ? 1 : 0]));
         // the window went to another screen, or the screens changed (where the browser says)
-        screen.addEventListener?.("change", () => this.tell([SCREEN_CHANGED]));
+        watch(screen, "change", () => this.tell([SCREEN_CHANGED]));
         window.getScreenDetails && navigator.permissions?.query({ name: "window-management" }).then((p) => {
             if (p.state === "granted") window.getScreenDetails().then((d) => d.addEventListener("screenschange", () => this.tell([SCREENS_CHANGED])));
         }).catch(() => { });
         this.running = false;
+        this.paused = false;
+        this.onResume = null;
         this.start0 = performance.now();
         // a page may only start sound or lock the pointer after a click or
         // a key: try again at each one
-        const gesture = () => this.gesture();
-        addEventListener("pointerdown", gesture, true);
-        addEventListener("keydown", gesture, true);
+        const gesture = (e) => { if (!this.embedded || this.owns(e.target)) this.gesture(); };
+        watch(window, "pointerdown", gesture, true);
+        watch(window, "keydown", gesture, true);
         // A page reads the clipboard only when the user pastes: keep the
         // text for Window.clipboard. The program sees the Ctrl+V key at its
         // next frame, when the text is already here. (Line ends: \n, as on
@@ -136,7 +157,7 @@ export class Media {
         this.clipItems = new Map();     // every kind (MIME type) pasted or set: its bytes
         this.notes = new Map();         // the notifications showing, by id
         this.padsSeen = [];             // by the Gamepad API's index: what the program was told
-        addEventListener("paste", (e) => {
+        watch(window, "paste", (e) => {
             if (e.defaultPrevented || !this.windows.some((w) => w && w.canvas === document.activeElement)) return;
             const text = e.clipboardData?.getData("text/plain");
             if (text) this.clip = new TextEncoder().encode(text.replace(/\r\n?/g, "\n"));
@@ -160,6 +181,11 @@ export class Media {
         });
     }
 
+    // Whether an element of the page is one of the program's.
+    owns(element) {
+        return this.windows.some((w) => w && (w.canvas === element || (w.input && w.input === element)));
+    }
+
     // The imports of the module "media", to pass to nox.js's `load`.
     imports() {
         const self = this;
@@ -177,7 +203,9 @@ export class Media {
                 },
                 media_window_title(id, title, titleLen) {
                     const w = self.windows[id];
-                    if (w) w.title = document.title = text(title, titleLen);
+                    if (!w) return;
+                    w.title = text(title, titleLen);
+                    if (!self.embedded) document.title = w.title;
                 },
                 media_window_size(id, out) {
                     const w = self.windows[id];
@@ -238,6 +266,9 @@ export class Media {
                     const w = self.windows[id];
                     if (w) w.canvas.style.opacity = opacity >= 1 ? "" : String(opacity);
                 },
+                // the page has the focus, if not the program in it: gamepads
+                // are the page's, so an embedded program goes on hearing them
+                media_page_focused() { return self.embedded && document.hasFocus() ? 1 : 0; },
                 media_window_captured(id) {
                     return self.windows[id]?.wantCapture ? 1 : 0;
                 },
@@ -329,7 +360,7 @@ export class Media {
                     self.sound = null;
                 },
                 media_listen_open(rate, channels) {
-                    if (typeof AudioContext === "undefined" || !navigator.mediaDevices?.getUserMedia) return 0;
+                    if (typeof AudioContext === "undefined" || !self.mediaDevices?.getUserMedia) return 0;
                     self.listenWanted = { rate: rate >>> 0, channels: channels >>> 0 };
                     self.startListening();
                     return 1;
@@ -579,6 +610,7 @@ export class Media {
         let last = performance.now();
         const sound = (now) => {
             if (!this.running) return;
+            if (this.paused) { last = now; requestAnimationFrame(sound); return; }
             this.feedSound((now - last) / 1000);
             this.giveHeard();
             last = now;
@@ -587,6 +619,7 @@ export class Media {
         requestAnimationFrame(sound);
         const frame = async () => {
             if (!this.running) return;
+            if (this.paused) { this.onResume = () => requestAnimationFrame(frame); return; }
             let going = false;
             try {
                 going = Boolean(await call.media_frame());
@@ -603,7 +636,39 @@ export class Media {
         return 0;
     }
 
-    stop() { this.running = false; }
+    // No frames and no sound until `resume` (a program scrolled out of
+    // view, say).
+    pause() {
+        if (this.paused) return;
+        this.paused = true;
+        this.sound?.context.suspend().catch(() => { });
+    }
+
+    resume() {
+        if (!this.paused) return;
+        this.paused = false;
+        this.sound?.context.resume().catch(() => { });
+        const next = this.onResume;
+        this.onResume = null;
+        next?.();
+    }
+
+    // Ends the program for good: its canvases, sound, microphone and
+    // cameras go, and the page is as it was.
+    stop() {
+        this.running = false;
+        this.soundWanted = null;
+        this.listenWanted = null;
+        this.sound?.context.close().catch(() => { });
+        this.sound = null;
+        this.stopListening();
+        for (let i = 1; i < this.cameras.length; i++) this.closeCamera(i);
+        this.awake = false;
+        this.holdAwake();
+        for (let i = 1; i < this.windows.length; i++) this.closeWindow(i);
+        for (const f of this.cleanups) f();
+        this.cleanups = [];
+    }
 
     // What changed on the gamepads since the last look, as records for
     // every window: [PAD_ADDED, index], [PAD_REMOVED, index],
@@ -613,7 +678,7 @@ export class Media {
     // [JOY_AXIS, index, axis, value] for every one (JOY_ADDED after PAD_ADDED).
     // (A page sees a gamepad only after one of its buttons is pressed.)
     updatePads() {
-        const pads = navigator.getGamepads?.() ?? [];
+        const pads = this.hardware?.getGamepads() ?? navigator.getGamepads?.() ?? [];
         const seen = this.padsSeen;
         const records = [];
         for (let i = 0; i < Math.max(pads.length, seen.length); i++) {
@@ -675,7 +740,7 @@ export class Media {
         canvas.tabIndex = 0;            // takes the keyboard's focus
         canvas.style.display = "block";
         canvas.style.outline = "none";
-        canvas.style.touchAction = "none";
+        canvas.style.touchAction = this.embedded ? "pan-y" : "none";
         const ratio = scaled ? devicePixelRatio : 1;
         canvas.width = Math.max(1, Math.round(width * ratio));
         canvas.height = Math.max(1, Math.round(height * ratio));
@@ -687,14 +752,14 @@ export class Media {
             canvas.style.height = `${scaled ? height : height / devicePixelRatio}px`;
         }
         this.parent.appendChild(canvas);
-        if (title) document.title = title;
+        if (title && !this.embedded) document.title = title;
         const id = this.windows.length;
         const w = { id, canvas, title, events: [], padRecords: [], files: { names: [], datas: [], text: "" }, wantCapture: false, wantFullscreen: false, image: null, last: null, held: new Set(), scale: devicePixelRatio, normal: scaled ? [width, height] : null };
         this.windows.push(w);
         this.listen(w, resizable);
         // focused once the program's call returns, so a tooltip made
         // floating right after never takes the focus from its parent
-        w.focusOnOpen = true;
+        w.focusOnOpen = !this.embedded || this.windows.some((o) => o && this.owns(document.activeElement));
         queueMicrotask(() => { if (w.focusOnOpen) canvas.focus(); });
         return id;
     }
@@ -760,7 +825,7 @@ export class Media {
         const w = this.windows[id], p = this.windows[parentId];
         if (!w || !p) return;
         const c = w.canvas;
-        if (p.title) document.title = p.title;     // (the page's title stays the parent's)
+        if (p.title && !this.embedded) document.title = p.title;     // (the page's title stays the parent's)
         const r = p.canvas.getBoundingClientRect();
         const kx = r.width / Math.max(p.canvas.width, 1), ky = r.height / Math.max(p.canvas.height, 1);
         const width = c.width * kx, height = c.height * ky;
@@ -855,6 +920,9 @@ export class Media {
             if (e.isComposing || e.keyCode === 229) return;
             const code = KEYS[e.code] ?? 0;
             push(KEY, code, 1, e.repeat ? 1 : 0, modsOf(e));
+            // in a page around it, Tab leaves the program (which hears of
+            // it; the focus going lets the key go)
+            if (this.embedded && e.code === "Tab") { w.held.add(code); return; }
             if (e.key.length >= 1 && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey) {
                 push(TEXT, e.key.codePointAt(0));
             }
@@ -990,10 +1058,10 @@ export class Media {
             });
         });
         on(c, "pointerdown", (e) => {
-            (w.textOn ? w.input : c).focus({ preventScroll: true });
+            if (e.isTrusted) (w.textOn ? w.input : c).focus({ preventScroll: true });
             if (e.pointerType === "touch") finger(e, 0);
             if (e.pointerType === "pen") pen(e, e.button === 0 || e.button === 5 ? PEN_DOWN : PEN_BUTTON);
-            c.setPointerCapture?.(e.pointerId);
+            if (e.isTrusted) c.setPointerCapture?.(e.pointerId);     // (a made-up event has no pointer to hold)
             e.preventDefault();
             if (!actsAsMouse(e)) return;
             const [x, y] = where(e);
@@ -1015,6 +1083,7 @@ export class Media {
         });
         on(c, "contextmenu", (e) => e.preventDefault());
         on(c, "wheel", (e) => {
+            if (this.embedded && !e.pretend && !this.owns(document.activeElement)) return;   // the page scrolls
             // a notch is about 100 pixels, or 3 lines
             const scale = e.deltaMode === 1 ? 1 / 3 : e.deltaMode === 2 ? 1 : 1 / 100;
             push(WHEEL, -e.deltaX * scale + 0, -e.deltaY * scale + 0);
@@ -1150,6 +1219,7 @@ export class Media {
             const sound = { context, node, ...want, sent: 0, played: 0 };
             node.port.onmessage = (e) => { sound.played = e.data; };
             node.connect(context.destination);
+            if (this.soundWanted !== want) { context.close().catch(() => { }); return; }   // stopped meanwhile
             this.sound = sound;
             if (context.state !== "running") await context.resume().catch(() => { });
         } catch (e) {
@@ -1197,7 +1267,7 @@ export class Media {
     // The browser's list; `tell`: a `.sound_devices` event to each window.
     async findSoundDevices(tell) {
         try {
-            this.soundDevices = (await navigator.mediaDevices?.enumerateDevices?.()) ?? [];
+            this.soundDevices = (await this.mediaDevices?.enumerateDevices?.()) ?? [];
         } catch {
             this.soundDevices = [];
         }
@@ -1217,7 +1287,7 @@ export class Media {
         const list = this.soundDevices.filter((d) => d.kind === "videoinput");
         const asked = { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } };
         if (index >= 0 && list[index]?.deviceId) asked.deviceId = { exact: list[index].deviceId };
-        const start = navigator.mediaDevices?.getUserMedia?.({ video: asked, audio: false });
+        const start = this.mediaDevices?.getUserMedia?.({ video: asked, audio: false });
         if (!start) { c.state = 3; return id; }
         start.then((stream) => {
             if (c.state === 3) { for (const t of stream.getTracks()) t.stop(); return; }
@@ -1283,7 +1353,7 @@ export class Media {
         if (this.startingListen) return;
         this.startingListen = true;
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({
+            const stream = await this.mediaDevices.getUserMedia({
                 audio: { channelCount: want.channels, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
             });
             if (this.listenWanted !== want) {
