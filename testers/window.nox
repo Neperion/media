@@ -113,6 +113,20 @@ App.colour_event := proc(this: *mut Self, e: media.Event) {
     if next { this*.colour = (now + 1) % COLOURS.len }
 };
 
+// A Mac's window also goes fullscreen by its green button or Control-
+// Command-F: it is when it covers a screen, its title bar gone.
+App.see_full := proc(this: *mut Self, size: [2]u32) {
+    screens: [4]media.Screen = [media.Screen{ }].repeat(4);
+    full := false;
+    for sc: in this*.shell.win mut&.screens(screens mut&[0..]) {
+        if i32.from(size[0]) == sc*.bounds[2] and i32.from(size[1]) >= sc*.usable[3] { full = true }
+    }
+    if full != this*.full {
+        this*.full = full;
+        this*.shell mut&.invalidate();
+    }
+};
+
 App.step := proc(this: *mut Self) -> bool {
     s := this*.shell mut&;
     for e: in s.poll() {
@@ -123,6 +137,7 @@ App.step := proc(this: *mut Self) -> bool {
         switch e* {
             .resized => r: do {
                 this*.resizes += 1;
+                if MAC { this.see_full(r) }
                 this.note(f"Resized to {r[0]} × {r[1]}", L.accent);
             }
             .focus => on: do {

@@ -683,8 +683,10 @@ screen_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
         // (AppKit also says so when the window comes back from the Dock or
         // from fullscreen, on the screen it was on)
         now := screen_number(s*.window);
-        if now == 0 or now == s*.screen { return 0 }
+        was := s*.screen;
+        if now == 0 or now == was { return 0 }
         s*.screen = now;
+        if was == 0 { return 0 }        // (its first one)
         s.push(.screen_changed);
     }
     return 0;
@@ -1426,8 +1428,8 @@ Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
             to = f64.from(std.math.clamp(v, 0.0, 1.0));
             colour = [1.0, 0.8, 0.0];
         }
-        .failed do {
-            to = 1.0;
+        .failed => v: do {
+            to = f64.from(std.math.clamp(v, 0.0, 1.0));
             colour = [1.0, 0.27, 0.23];
         }
     }
