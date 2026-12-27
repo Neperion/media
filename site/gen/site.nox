@@ -1,0 +1,355 @@
+// media's website, generated from this repository:
+//
+//   nox run site/gen/site.nox -- [--media DIR] [--www DIR] [--out DIR] [--base URL]
+//
+// - The guide is README.md: each `###` part of its "Use" is a page under
+//   guide/, and so are "Getting started", "In a page" and "Testing without
+//   a screen".
+// - site/content/ holds the other pages, in Markdown with HTML where a page
+//   needs it: the home page, and test/, a page per kind of device. A line
+//   `BENCH name` is the panel where the program `name` runs
+//   (site/static/bench.js).
+// - site/static/ is copied as it is.
+//
+// The Markdown, the colours of the code, the search and the light or dark
+// switch are the Nox website's own (Neperion/noxlang, beside this
+// repository, with Neperion/nox as its `core`): `--www` says where. The
+// programs are built apart (site/build.sh).
+std := import("std.nox");
+using std.prelude;
+markdown := import("../../../noxlang/gen/markdown.nox");
+search := import("../../../noxlang/gen/search.nox");
+blogs := import("../../../noxlang/gen/blog.nox");
+fs := std.fs;
+Stream := std.Stream;
+
+REPO := "https://github.com/Neperion/media";
+NOX_SITE := "https://neperion.github.io/noxlang/";
+
+Page := struct {
+    out: *str,              // where it goes in the site
+    section: *str,          // "" (the home page), "test", "demos" or "guide"
+    source: *str,           // the file it comes from, in the repository
+    title: *str = ""&,      // text; for the guide, the heading
+    summary: *str = ""&,
+    text: *str,             // the Markdown after the front matter
+    body: *str = ""&,
+    toc: *[]markdown.Heading = std.mem.empty(markdown.Heading),
+};
+
+Site := struct {
+    a: Allocator,
+    s: Stream,
+    media: *str = "."&,
+    www: *str = "../noxlang"&,
+    out: *str = "_site"&,
+    base: *str = "https://neperion.github.io/media"&,
+    pages: List(Page) = .{ },
+};
+
+main := proc() -> Result(Error) {
+    arena := std.heap.ArenaAllocator.new(std.heap.allocator);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    site := Site{ .a = a, .s = Stream.blocking() };
+    args := std.os.args();
+    with i: usize = 1 while i + 1 < args.len {
+        defer i += 2;
+        name := args[i]*;
+        value := try (*str).parse(args[i + 1]*);
+        if name.eq("--media"&) { site.media = value }
+        else if name.eq("--www"&) { site.www = value }
+        else if name.eq("--out"&) { site.out = value }
+        else if name.eq("--base"&) { site.base = value.trim_end("/"&) }
+        else {
+            eprintln(f"site: unknown option {name#s}");
+            std.os.exit(2);
+        }
+    }
+    try site mut&.collect();
+    for page: in site.pages.elems { try site mut&.render(page) }
+    for page: in site.pages.elems { try site mut&.write(page) }
+    try site mut&.copy(try f"{site.www}/static/brand".allocate(a), "brand"&);
+    for name: in ["theme.js"&, "code.js"&] {
+        try site mut&.put(name, try site mut&.read(try f"{site.www}/static/{name}".allocate(a)));
+    }
+    find := try site mut&.read(try f"{site.www}/static/search.js".allocate(a));
+    try site mut&.put("search.js"&, try replace(a, find, "Search the docs and the blogs"&, "Search media's pages"&));
+    try site mut&.copy(try f"{site.media}/site/static".allocate(a), ""&);
+    try site mut&.write_search();
+    println(f"site: {site.pages.elems.len} pages in {site.out}");
+    return .ok;
+};
+
+// ------------------------------------------------------------------ files
+
+Site.read := proc(this: *mut Self, path: *str) -> Result(Error, *str) {
+    return try (*str).parse(try fs.read_file(this*.s, this*.a, path));
+};
+
+// Writes `out` in the site, with the folders above it.
+Site.put := proc(this: *mut Self, out: *str, bytes: *[]u8) -> Result(Error) {
+    path := try f"{this*.out}/{out}".allocate(this*.a);
+    for c: in path, i: usize in 0.. {
+        if c* != '/' or i == 0 { continue }
+        dir := path.part(0, i);
+        if !fs.exists(this*.s, dir) { try fs.make_dir(this*.s, dir) }
+    }
+    return try fs.write_file(this*.s, path, bytes);
+};
+
+// Every file under `from`, into the folder `to` of the site.
+Site.copy := proc(this: *mut Self, from: *str, to: *str) -> Result(Error) {
+    a := this*.a;
+    walker := try fs.walk(this*.s, a, from);
+    defer walker mut&.drop(this*.s);
+    while (try walker mut&.next(this*.s))? => entry: {
+        if entry.kind != .file { continue }
+        path := try a.dupe(entry.path);
+        for c: in path { if c* == '\\' { c* = '/' } }
+        name := (try (*str).parse(path)).part(from.len + 1, path.len);
+        try this.put(try f"{to}{"/"& if to.len > 0 else ""&}{name}".allocate(a), try fs.read_file(this*.s, a, path));
+    }
+    return .ok;
+};
+
+replace := proc(a: Allocator, text: *str, old: *str, new: *str) -> Result(AllocError, *str) {
+    out: String = .{ };
+    rest := text;
+    while rest.index_of(old)? => at: {
+        try out mut&.append(a, rest.part(0, at));
+        try out mut&.append(a, new);
+        rest = rest.part(at + old.len, rest.len);
+    }
+    try out mut&.append(a, rest);
+    return out.text;
+};
+
+// ------------------------------------------------------------------ pages
+
+// The pages of content/, in the order the menus show them.
+CONTENT := [
+    ("index"&, ""&),
+    ("test/index"&, "test"&),
+    ("test/keyboard"&, "test"&),
+    ("test/mouse"&, "test"&),
+    ("test/gamepad"&, "test"&),
+    ("test/joystick"&, "test"&),
+    ("test/touch"&, "test"&),
+    ("test/sound"&, "test"&),
+    ("test/camera"&, "test"&),
+    ("test/screen"&, "test"&),
+    ("demos/index"&, "demos"&),
+    ("demos/pictures"&, "demos"&),
+    ("demos/sounds"&, "demos"&),
+    ("demos/letters"&, "demos"&),
+    ("demos/files"&, "demos"&),
+];
+
+Site.collect := proc(this: *mut Self) -> Result(Error) {
+    a := this*.a;
+    for item: in CONTENT& {
+        source := try f"site/content/{item*.0}.md".allocate(a);
+        path := try f"{this*.media}/{source}".allocate(a);
+        meta := try blogs.front_matter(a, try this.read(path));
+        try this*.pages mut&.append(a, .{ .out = try f"{item*.0}.html".allocate(a), .section = item*.1, .source = source,
+            .title = meta.title, .summary = meta.summary, .text = meta.body });
+    }
+    return this.collect_guide();
+};
+
+// The README's parts that are the guide.
+Site.collect_guide := proc(this: *mut Self) -> Result(Error) {
+    a := this*.a;
+    readme := try this.read(try f"{this*.media}/README.md".allocate(a));
+    list: String = .{ };
+    try list mut&.append(a, "# Guide\n\nEverything media does, part by part. The same text is media's\n[README](README.md).\n\n"&);
+    first := this*.pages.elems.len;
+    try this*.pages mut&.append(a, .{ .out = "guide/index.html"&, .section = "guide"&, .source = "README.md"&, .title = "Guide"&,
+        .summary = "How to use media from Nox: windows, input, controllers, sound, cameras, pictures and text."&, .text = ""& });
+    // cut at the headings outside code
+    part: String = .{ };
+    title: *str = ""&;
+    using_it := false;      // in "## Use"
+    fenced := false;
+    with lines := readme.split("\n"&) while true {
+        next := lines mut&.next();
+        line := next? orelse "## "&;
+        if line.starts_with("```"&) { fenced = !fenced }
+        starts := !fenced and (line.starts_with("## "&) or using_it and line.starts_with("### "&));
+        if starts {
+            if title.len > 0 {
+                slug := try markdown_slug(a, title);
+                text := try f"# {title}\n{part.text}".allocate(a);
+                out := try f"guide/{slug}.html".allocate(a);
+                try list mut&.print(a, f"- [{title}](#{slug})\n");
+                try this*.pages mut&.append(a, .{ .out = out, .section = "guide"&, .source = "README.md"&, .title = title, .summary = summary_of(text), .text = text });
+            }
+            part = .{ };
+            level2 := line.starts_with("## "&);
+            title = line.part(3 if level2 else 4, line.len);
+            if level2 { using_it = title.eq("Use"&) }
+            if level2 and !title.eq("Getting started"&) and !title.eq("In a page"&) and !title.eq("Testing without a screen"&) { title = ""& }
+        } else if title.len > 0 {
+            try part mut&.append(a, line);
+            try part mut&.append(a, "\n"&);
+        }
+        if next == null { break }
+    }
+    this*.pages.elems[first]*.text = list.text;
+    return .ok;
+};
+
+// The first line of prose, for search engines.
+summary_of := proc(text: *str) -> *str {
+    with lines := text.split("\n"&) while lines mut&.next()? => line: {
+        if line.len < 40 { continue }
+        first := line[0]* | 0x20;
+        if first >= 'a' and first <= 'z' and !line.contains(";"&) { return line }
+    }
+    return ""&;
+};
+
+// "Files: drops, dialogs, links" as "files-drops-dialogs-links".
+markdown_slug := proc(a: Allocator, title: *str) -> Result(Error, *str) {
+    out: String = .{ };
+    for c: in title {
+        ok := c* >= 'a' and c* <= 'z' or c* >= '0' and c* <= '9' or c* >= 'A' and c* <= 'Z';
+        if ok {
+            lower: [1]u8 = [c* | 0x20 if c* >= 'A' and c* <= 'Z' else c*];
+            try out mut&.append(a, try (*str).parse(lower&[..]));
+        } else if out.text.len > 0 and !out.text.ends_with("-"&) {
+            try out mut&.append(a, "-"&);
+        }
+    }
+    return out.text.trim_end("-"&);
+};
+
+root_of := proc(out: *str) -> *str { return "../"& if out.index_of_scalar('/') != null else ""& };
+
+// A link of a page: to a guide page by its `#slug` from the guide's list,
+// to another page of the site (`test/gamepad.md`, from the site's root), to
+// a file of the repository, or as it is.
+Context := struct { site: *mut Site, page: *Page };
+
+rewrite := proc(ctx: usize, a: Allocator, url: *str) -> Result(AllocError, *str) {
+    c := (*Context).from(ctx);
+    page := c*.page;
+    if page*.out.eq("guide/index.html"&) and url.starts_with("#"&) { return try f"{url.part(1, url.len)}.html".allocate(a) }
+    for scheme: in ["http:"&, "https:"&, "mailto:"&, "#"&] { if url.starts_with(scheme) { return url } }
+    end := url.index_of_scalar('#')? orelse url.len;
+    path := url.part(0, end);
+    if path.ends_with(".md"&) {
+        html := try f"{path.part(0, path.len - 3)}.html".allocate(a);
+        for p: in c*.site*.pages.elems {
+            if p*.out.eq(html) { return try f"{root_of(page*.out)}{html}{url.part(end, url.len)}".allocate(a) }
+        }
+    }
+    return try f"{REPO&}/{"tree"& if path.ends_with("/"&) else "blob"&}/main/{url}".allocate(a);
+};
+
+Site.render := proc(this: *mut Self, page: *mut Page) -> Result(Error) {
+    a := this*.a;
+    ctx := Context{ .site = this, .page = page };
+    doc := markdown.Doc.new(a, .{ .ctx = usize.from(ctx&), .rewrite = rewrite& });
+    try doc mut&.render(page*.text);
+    // (a program with a window doesn't run in the playground)
+    body := try replace(a, doc.html.text, " data-play>"&, ">"&);
+    body = try replace(a, body, "src=\"@/"&, try f"src=\"{root_of(page*.out)}".allocate(a));
+    body = try replace(a, body, "href=\"@/"&, try f"href=\"{root_of(page*.out)}".allocate(a));
+    page*.body = body;
+    page*.toc = doc.toc.elems;
+    if page*.title.len == 0 { page*.title = try search.plain(a, doc.title? orelse "media"&) }
+    return .ok;
+};
+
+// ------------------------------------------------------------------ writing
+
+SECTIONS := [("test"&, "Test your hardware"&), ("demos"&, "Demos"&), ("guide"&, "Guide"&)];
+
+Site.write := proc(this: *mut Self, page: *Page) -> Result(Error) {
+    a := this*.a;
+    h: String = .{ };
+    root := root_of(page*.out);
+    home := page*.section.len == 0;
+    title := try blogs.xml_escape(a, page*.title);
+    summary := try blogs.xml_escape(a, page*.summary);
+    address := page*.out.part(0, page*.out.len - "index.html"&.len) if page*.out.ends_with("index.html"&) else page*.out;
+    full := title if home else try f"{title} · media".allocate(a);
+    try h mut&.print(a, f"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{full}</title>\n");
+    try h mut&.print(a, f"<link rel=\"preload\" href=\"{root}fonts/archivo.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n<link rel=\"stylesheet\" href=\"{root}style.css\">\n<script src=\"{root}theme.js\"></script>\n<script src=\"{root}search.js\" defer></script>\n");
+    if page*.body.contains(" data-lang="&) { try h mut&.print(a, f"<script src=\"{root}code.js\" defer></script>\n") }
+    if page*.body.contains("data-bench"&) { try h mut&.print(a, f"<script src=\"{root}bench.js\" type=\"module\"></script>\n") }
+    try h mut&.print(a, f"<link rel=\"icon\" href=\"{root}icon.svg\" type=\"image/svg+xml\">\n");
+    if summary.len > 0 { try h mut&.print(a, f"<meta name=\"description\" content=\"{summary}\">\n<meta property=\"og:description\" content=\"{summary}\">\n") }
+    try h mut&.print(a, f"<link rel=\"canonical\" href=\"{this*.base}/{address}\">\n<meta property=\"og:url\" content=\"{this*.base}/{address}\">\n<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:site_name\" content=\"media\">\n<meta property=\"og:title\" content=\"{full}\">\n<meta property=\"og:image\" content=\"{this*.base}/social.png\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n</head>\n<body>\n");
+    // the bar: Nox's own layout, this library's name after it
+    try h mut&.print(a, f"<header class=\"top\"><span class=\"logo\"><a class=\"nox\" href=\"{NOX_SITE&}\" title=\"The Nox language\"><img class=\"on-light\" src=\"{root}brand/nox-wordmark-on-light.svg\" alt=\"Nox\" width=\"76\" height=\"28\"><img class=\"on-dark\" src=\"{root}brand/nox-wordmark-on-dark.svg\" alt=\"Nox\" width=\"76\" height=\"28\"></a><a class=\"name\" href=\"{root}index.html\">media</a></span><nav>");
+    for s: in SECTIONS& {
+        here: *str = " class=\"here\""& if page*.section.eq(s*.0) else ""&;
+        try h mut&.print(a, f"<a href=\"{root}{s*.0}/index.html\"{here}>{s*.1}</a>");
+    }
+    try h mut&.print(a, f"</nav><button class=\"search\" type=\"button\" aria-haspopup=\"dialog\" aria-keyshortcuts=\"/ Control+K Meta+K\">{SEARCH_ICON&}<span>Search</span><kbd>/</kbd></button><button class=\"theme\" type=\"button\" aria-label=\"Light or dark\">{THEME_ICONS&}</button><a class=\"github\" href=\"{REPO&}\" title=\"media on GitHub\" aria-label=\"media on GitHub\">{GITHUB_ICON&}</a></header>\n");
+    if page*.section.eq("guide"&) {
+        toc := page*.toc.len >= 3;
+        try h mut&.print(a, f"<div class=\"page side{" with-toc"& if toc else ""&}\">\n");
+        try this.sidebar(h mut&, page);
+        try h mut&.print(a, f"<main class=\"doc\">\n{page*.body}");
+        try this.prev_next(h mut&, page);
+        try h mut&.append(a, "</main>\n"&);
+        if toc {
+            try h mut&.append(a, "<nav class=\"toc\"><p>On this page</p><ul>\n"&);
+            for e: in page*.toc { try h mut&.print(a, f"<li><a href=\"#{e*.id}\">{e*.html}</a></li>\n") }
+            try h mut&.append(a, "</ul></nav>\n"&);
+        }
+        try h mut&.append(a, "</div>\n"&);
+    } else {
+        try h mut&.print(a, f"<main class=\"{"home"& if home else "sheet"&}\">\n{page*.body}</main>\n");
+    }
+    try h mut&.print(a, f"<footer>\n<p>A mistake on this page? <a href=\"{REPO&}/issues/new\">Report it</a> or <a href=\"{REPO&}/edit/main/{page*.source}\">correct it on GitHub</a>.</p>\n<p>media is free software under the MIT licence, written in <a href=\"{NOX_SITE&}\">Nox</a>. <a href=\"{REPO&}\">Source</a></p>\n</footer>\n</body>\n</html>\n");
+    return this.put(page*.out, h.text);
+};
+
+Site.sidebar := proc(this: *mut Self, h: *mut String, page: *Page) -> Result(AllocError) {
+    a := this*.a;
+    try h.append(a, "<nav class=\"side\" aria-label=\"Guide\"><details open><summary class=\"section\">Guide</summary><ul>\n"&);
+    for p: in this*.pages.elems {
+        if !p*.section.eq("guide"&) or p*.out.eq("guide/index.html"&) { continue }
+        here: *str = " class=\"here\""& if p*.out.eq(page*.out) else ""&;
+        try h.print(a, f"<li><a href=\"../{p*.out}\"{here}>{p*.title}</a></li>\n");
+    }
+    try h.append(a, "</ul></details></nav>\n"&);
+    try h.append(a, FOLD&);
+    return .ok;
+};
+
+// Folds the list on a phone (the width style.css puts it above the page at).
+FOLD := "<script>(() => { const list = document.querySelector('nav.side details'), phone = matchMedia('(max-width: 760px)'); const fold = () => { list.open = !phone.matches; list.firstElementChild.tabIndex = phone.matches ? 0 : -1; }; fold(); phone.addEventListener('change', fold); })()</script>\n";
+
+Site.prev_next := proc(this: *mut Self, h: *mut String, page: *Page) -> Result(AllocError) {
+    a := this*.a;
+    if page*.out.eq("guide/index.html"&) { return .ok }
+    pages := this*.pages.elems;
+    try h.append(a, "<nav class=\"prev-next\" aria-label=\"Previous and next page\">"&);
+    for p: in pages, n: in 0.. {
+        if !p*.out.eq(page*.out) { continue }
+        if !pages[n - 1]*.out.eq("guide/index.html"&) { try h.print(a, f"<a class=\"prev\" href=\"../{pages[n - 1]*.out}\">← {pages[n - 1]*.title}</a>") }
+        if n + 1 < pages.len { try h.print(a, f"<a class=\"next\" href=\"../{pages[n + 1]*.out}\">{pages[n + 1]*.title} →</a>") }
+    }
+    try h.append(a, "</nav>\n"&);
+    return .ok;
+};
+
+Site.write_search := proc(this: *mut Self) -> Result(Error) {
+    index := search.Index.new(this*.a);
+    for page: in this*.pages.elems {
+        part: *str = ""&;
+        for s: in SECTIONS& { if page*.section.eq(s*.0) { part = s*.1 } }
+        try index mut&.add(page*.out, page*.title if page*.section.len > 0 else "Home"&, part, page*.body, page*.toc);
+    }
+    return this.put("search-index.js"&, try index mut&.finish());
+};
+
+SEARCH_ICON := "<svg viewBox=\"0 0 16 16\" width=\"15\" height=\"15\" aria-hidden=\"true\"><circle cx=\"6.8\" cy=\"6.8\" r=\"4.6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"/><path d=\"M10.4 10.4l4 4\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>";
+THEME_ICONS := "<svg class=\"on-dark\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"3\" fill=\"currentColor\"/><path d=\"M8 1v1.8M8 13.2V15M1 8h1.8M13.2 8H15M3.05 3.05l1.27 1.27M11.68 11.68l1.27 1.27M3.05 12.95l1.27-1.27M11.68 4.32l1.27-1.27\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg><svg class=\"on-light\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M13.6 9.9A6 6 0 0 1 6.1 2.4a6 6 0 1 0 7.5 7.5z\" fill=\"currentColor\"/></svg>";
+GITHUB_ICON := "<svg viewBox=\"0 0 16 16\" width=\"18\" height=\"18\" aria-hidden=\"true\"><path fill=\"currentColor\" d=\"M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z\"/></svg>";

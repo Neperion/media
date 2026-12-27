@@ -1,0 +1,59 @@
+// The list of files both demos have beside their picture: a row a file,
+// with a bar as long as the file is big. Pressing a row chooses it.
+std := import("std.nox");
+using std.prelude;
+kit := import("../../testers/kit/kit.nox");
+
+export {
+    Row,
+    describe,
+    draw,
+    ROW,
+}
+
+L := kit.LOOK;
+ROW: f32 = 38.0;            // a row's height
+
+Row := struct {
+    name: *str,
+    bytes: usize = 0,
+};
+
+// The rows, in the UI; the one pressed. `boxes` gets where they are.
+describe := proc(s: *mut kit.Shell, rows: *[]Row, boxes: *mut []u32) -> ?usize {
+    picked: ?usize = null;
+    u := s*.u mut&;
+    u.column(.{ .width = .grow, .gap = 2.0 }, proc() {
+        for r: in rows, i: usize in 0.. {
+            u.scope(u64.from(i), proc() {
+                box := s.place("row"&, .{ .width = .grow, .height = .{ .fixed = ROW } });
+                boxes[i]* = box;
+                if u.press(box).clicked { picked = i }
+            });
+        }
+    });
+    return picked;
+};
+
+draw := proc(s: *kit.Shell, c: *kit.Canvas, rows: *[]Row, boxes: *[]u32, chosen: usize) {
+    k := s*.u.scale;
+    most: usize = 1;
+    for r: in rows { most = std.math.max(most, r*.bytes) }
+    for r: in rows, i: usize in 0.. {
+        at := s.rect_of(boxes[i]*);
+        if at.w <= 0.0 { continue }
+        v := c.fit(at, at.w / k, at.h / k);
+        w := at.w / k;
+        on := i == chosen;
+        if on { v&.rect(0.0, 0.0, w, ROW, 7.0, L.accent.fade(0.16)) }
+        v&.label(10.0, 13.0, 13.5, .bold, L.text if on else L.dim, .left, f"{r*.name}");
+        if r*.bytes >= 1024 * 1024 {
+            v&.label(w - 10.0, 13.0, 12.5, .regular, L.text if on else L.dim, .right, f"{f32.from(r*.bytes) / 1048576.0#.1f} MB");
+        } else {
+            v&.label(w - 10.0, 13.0, 12.5, .regular, L.text if on else L.dim, .right, f"{(r*.bytes + 512) / 1024} KB");
+        }
+        long := w - 20.0;
+        v&.rect(10.0, 25.0, long, 5.0, 2.5, L.well);
+        v&.rect(10.0, 25.0, kit.maxf(long * f32.from(r*.bytes) / f32.from(most), 5.0), 5.0, 2.5, L.accent if on else L.faint);
+    }
+};

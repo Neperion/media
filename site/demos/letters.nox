@@ -1,0 +1,223 @@
+// Letters: what is typed, drawn from a variable font as big as it fits,
+// its weight and width on sliders, and the points its curves are made of.
+//
+//     nox run site/demos/letters.nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../../media.nox");
+ui := import("../../../ui/ui.nox");
+kit := import("../../testers/kit/kit.nox");
+
+text := media.text;
+Canvas := kit.Canvas;
+L := kit.LOOK;
+
+ARCHIVO := builtin.read_file("assets/archivo.ttf");
+
+App := struct {
+    shell: kit.Shell,
+    font: text.Font,
+    typed: String = .{ },
+    weight: f32 = 600.0,
+    width: f32 = 100.0,
+    breathe: bool = false,          // the weight goes up and down by itself
+    points: bool = true,
+    dots: usize = 0,                // points drawn, all letters together
+    title_box: u32 = 0,
+    view_box: u32 = 0,
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    _ = s.poll();
+    s*.animate = this*.breathe;
+    if this*.breathe { this*.weight = 500.0 + 400.0 * f32.from(std.math.sin(s*.now * 1.4)) }
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    return s.next();
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 } }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+        });
+        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(1.0) }), proc() {
+            this*.view_box = s.place("view"&, .{ .width = .grow, .height = .grow });
+        });
+        u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(16.0), .gap = 12.0 }), proc() {
+            _ = u.text_field("typed"&, this*.typed mut&);
+            s.panels(.{ .width = .grow, .gap = 12.0, .align_y = .center }, proc() {
+                pull := proc(name: *str, value: *mut f32, lo: f32, hi: f32) {
+                    u.row(.{ .width = .grow, .align_y = .center, .gap = 10.0 }, proc() {
+                        u.box(.{ .width = .{ .fixed = 52.0 } }, proc() { u.label(name*) });
+                        _ = u.slider(name, value, lo, hi);
+                        u.box(.{ .width = .{ .fixed = 34.0 }, .align_x = .end }, proc() { u.label(f"{value*#.0f}") });
+                    });
+                };
+                pull("Weight"&, this*.weight mut&, 100.0, 900.0);
+                pull("Width"&, this*.width mut&, 62.0, 125.0);
+                u.row(.{ .gap = 14.0, .align_y = .center }, proc() {
+                    _ = u.checkbox("Points", this*.points mut&);
+                    _ = u.checkbox("Breathe", this*.breathe mut&);
+                });
+            });
+        });
+    });
+};
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    kit.title(t&, tr.w / k, .keyboard, "Letters"&, L.dim, "Type below. The letters are drawn from their outlines each time.");
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    a := std.heap.allocator;
+    s := this*.shell&;
+    k := s*.u.scale;
+    r := s.rect_of(this*.view_box);
+    v := c.cut(r.x, r.y, r.w, r.h);
+    font := this*.font mut&;
+    axes := [text.Variation{ .axis = "wght"&, .value = this*.weight }, text.Variation{ .axis = "wdth"&, .value = this*.width }];
+    font.set_variations(axes&);
+    typed := this*.typed.text;
+    if typed.len == 0 { return }
+    // as big as fits
+    em := kit.minf(r.w * 0.92 / kit.maxf(text.width(font, 1000.0, typed) / 1000.0, 0.01), r.h * 0.86);
+    em = kit.minf(em, 1400.0);
+    sc := font.scale(em);
+    pen := r.x + (r.w - text.width(font, em, typed)) / 2.0;
+    base := r.y + r.h / 2.0 + em * 0.34;
+    guide := L.accent.fade(0.35);
+    v&.rect(r.x, base, r.w, 1.0, 0.0, guide);
+    prev: u32 = 0;
+    i: usize = 0;
+    this*.dots = 0;
+    while i < typed.len {
+        (code:, n:) = text.next_char(typed, i);
+        i += n;
+        g := font.glyph_index(code);
+        if prev != 0 { pen += font.kerning(prev, g) * sc }
+        prev = g;
+        if font.outline(a, g).ok => shape: {
+            outline := shape;
+            defer outline mut&.drop(a);
+            if text.rasterize(a, outline&, sc, pen - f32.from(i32.from(pen))).ok => got: {
+                bitmap := got;
+                defer bitmap mut&.drop(a);
+                fill(v&, bitmap&, i32.from(pen), i32.from(base), L.text.fade(0.22) if this*.points else L.text);
+            }
+            if this*.points { this.draw_points(v&, outline&, pen, base, sc, k) }
+        }
+        pen += font.advance(g) * sc;
+    }
+    if this*.points {
+        n := c.view(r.x, r.y, k);
+        n&.label(14.0, r.h / k - 16.0, 12.5, .regular, L.dim, .left, f"{this*.dots} points");
+    }
+};
+
+// Coverage onto the canvas.
+fill := proc(c: *Canvas, b: *text.Bitmap, x: i32, y: i32, color: kit.Color) {
+    stride := i32.from(c*.width);
+    for row: in 0..i32.from(b*.height) {
+        py := y + b*.top + row;
+        if py < c*.clip.y0 or py >= c*.clip.y1 { continue }
+        for col: in 0..i32.from(b*.width) {
+            px := x + b*.left + col;
+            if px < c*.clip.x0 or px >= c*.clip.x1 { continue }
+            v := b*.pixels[usize.from(row) * usize.from(b*.width) + usize.from(col)]*;
+            if v > 0 { kit.blend(c*.pixels[usize.from(py * stride + px)], color, f32.from(v) / 255.0) }
+        }
+    }
+};
+
+// The outline, its points on it (squares) and the ones that pull its
+// curves (circles, tied to where they pull).
+App.draw_points := proc(this: *mut Self, c: *Canvas, o: *text.Outline, pen: f32, base: f32, sc: f32, k: f32) {
+    line := L.text.fade(0.9);
+    tie := L.accent.fade(0.55);
+    x: f32 = 0.0;
+    y: f32 = 0.0;
+    start: [2]f32 = [0.0, 0.0];
+    at := proc(px: f32, py: f32) -> [2]f32 { return [pen + px * sc, base - py * sc] };
+    dot := proc(p: [2]f32) {
+        c.rect(p[0] - 3.0 * k, p[1] - 3.0 * k, 6.0 * k, 6.0 * k, 1.0 * k, L.warn);
+        this*.dots += 1;
+    };
+    knob := proc(p: [2]f32) {
+        c.circle(p[0], p[1], 2.6 * k, L.accent);
+        this*.dots += 1;
+    };
+    // (a contour closes with a straight line, when it doesn't end where it began)
+    for cmd: in o*.cmds {
+        switch cmd* {
+            .move => p: do {
+                if x != start[0] or y != start[1] { c.line(x, y, start[0], start[1], 1.4 * k, line) }
+                here := at(p[0], p[1]);
+                start = here;
+                x = here[0];
+                y = here[1];
+                dot(here);
+            }
+            .line => p: do {
+                to := at(p[0], p[1]);
+                c.line(x, y, to[0], to[1], 1.4 * k, line);
+                dot(to);
+                x = to[0];
+                y = to[1];
+            }
+            .quad => p: do {
+                pull := at(p[0], p[1]);
+                to := at(p[2], p[3]);
+                c.line(x, y, pull[0], pull[1], 1.0 * k, tie);
+                c.line(pull[0], pull[1], to[0], to[1], 1.0 * k, tie);
+                px := x;
+                py := y;
+                for i: in 1..9 {
+                    t := f32.from(i) / 8.0;
+                    q := 1.0 - t;
+                    nx := q * q * x + 2.0 * q * t * pull[0] + t * t * to[0];
+                    ny := q * q * y + 2.0 * q * t * pull[1] + t * t * to[1];
+                    c.line(px, py, nx, ny, 1.4 * k, line);
+                    px = nx;
+                    py = ny;
+                }
+                knob(pull);
+                dot(to);
+                x = to[0];
+                y = to[1];
+            }
+            .cubic do { }                   // (this font has none)
+        }
+    }
+    if x != start[0] or y != start[1] { c.line(x, y, start[0], start[1], 1.4 * k, line) }
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    app = .{
+        .shell = kit.Shell.open("Letters"&, [1080, 720])? orelse return 1,
+        .font = text.Font.parse(ARCHIVO&).ok orelse return 1,
+    };
+    _ = app.typed mut&.append(std.heap.allocator, "Rag"&);
+    media.run(app mut&, App.step);
+    return 0;
+};

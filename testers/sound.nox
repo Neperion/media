@@ -216,6 +216,7 @@ Synth.render := proc(this: *mut Self, block: *mut []f32) {
 // ---------------------------------------------------------------- the app
 
 WAVES := ["Sine"&, "Square"&, "Saw"&, "Triangle"&, "Noise"&];
+WAVES_SHORT := ["Sin"&, "Sqr"&, "Saw"&, "Tri"&, "Noise"&];
 FIRST_NOTE: u32 = 60;       // C4
 NOTES := 24;
 
@@ -449,7 +450,7 @@ describe := proc(this: *mut App, u: *mut ui.Ui) {
                     u.spacer();
                     _ = u.checkbox("Playing", this*.tone mut&);
                 });
-                _ = u.tabs("wave"&, WAVES&[..], this*.wave mut&);
+                _ = u.tabs("wave"&, WAVES_SHORT&[..] if s.narrow() else WAVES&[..], this*.wave mut&);
                 u.row(.{ .width = .grow, .gap = 10.0, .align_y = .center }, proc() {
                     u.box(.{ .width = .{ .fixed = 60.0 } }, proc() { u.label("Pitch") });
                     _ = u.slider("pitch"&, this*.pitch mut&, 0.0, 1.0);

@@ -1,0 +1,253 @@
+// Sound files: one tune in five formats, each read when it is first
+// picked: its size and how long that took. The tune goes on where it was
+// when the format changes. A click on the wave jumps there; drop a sound
+// file to hear it.
+//
+//     nox run site/demos/sounds.nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../../media.nox");
+ui := import("../../../ui/ui.nox");
+kit := import("../../testers/kit/kit.nox");
+list := import("list.nox");
+
+sound := media.sound;
+Canvas := kit.Canvas;
+Atomic := std.atomic.Value;
+L := kit.LOOK;
+
+FLAC := builtin.read_file("assets/tune.flac");
+MP3 := builtin.read_file("assets/tune.mp3");
+VORBIS := builtin.read_file("assets/tune.ogg");
+OPUS := builtin.read_file("assets/tune.opus");
+
+RATE := 48000;
+YOURS := 5;                 // the row of a file dropped here
+ROWS := 6;
+WAVE := 1024;               // columns of the wave
+
+// What the sound thread plays: one of the clips, at a place counted in
+// frames of 48 kHz, which is the same place in each of them.
+Player := struct {
+    clips: [ROWS]?sound.Sound = [null].repeat(ROWS),
+    which: Atomic(u32) = .{ .raw = 0 },
+    playing: Atomic(u32) = .{ .raw = 0 },
+    at: Atomic(u32) = .{ .raw = 0 },
+    jump: Atomic(u32) = .{ .raw = NO_JUMP },
+};
+NO_JUMP: u32 = 0xffffffff;
+
+Player.render := proc(this: *mut Self, out: *mut []f32) {
+    jump := this*.jump mut&.swap(NO_JUMP, .acquire);
+    at := this*.at&.load(.relaxed) if jump == NO_JUMP else jump;
+    for o: in out { o* = 0.0 }
+    clip := this*.clips[usize.from(this*.which&.load(.acquire))]? orelse return;
+    if this*.playing&.load(.relaxed) != 0 {
+        frames := clip&.frames();
+        ch := usize.from(clip.channels);
+        step := f64.from(clip.rate) / f64.from(RATE);
+        for i: in 0..out.len / 2 {
+            t := f64.from(at) * step;
+            f := usize.from(t);
+            if f + 1 >= frames { at = 0; continue }      // round again
+            k := f32.from(t - f64.from(f));
+            for side: in 0..2 {
+                c := side if ch > 1 else 0;
+                x := clip.samples[f * ch + c]*;
+                y := clip.samples[(f + 1) * ch + c]*;
+                out[i * 2 + side]* = (x + (y - x) * k) * 0.8;
+            }
+            at += 1;
+        }
+    }
+    this*.at mut&.store(at, .release);
+};
+
+App := struct {
+    shell: kit.Shell,
+    player: Player = .{ },
+    speakers: ?media.Speakers = null,
+    rows: [ROWS]list.Row,
+    files: [ROWS]*[]u8,
+    count: usize = YOURS,
+    chosen: usize = 0,
+    took: [ROWS]f64 = [0.0].repeat(ROWS),
+    problem: ?*str = null,
+    wave: [WAVE][2]f32 = [[0.0, 0.0]].repeat(WAVE),
+    boxes: [ROWS]u32 = [0].repeat(ROWS),
+    title_box: u32 = 0,
+    wave_box: u32 = 0,
+};
+
+App.pick := proc(this: *mut Self, which: usize) {
+    a := std.heap.allocator;
+    this*.problem = null;
+    if this*.player.clips[which] == null {
+        start := media.seconds();
+        switch sound.decode(a, this*.files[which]) {
+            .ok => clip: do { this*.player.clips[which] = clip }
+            .err => why: do {
+                this*.problem = why.describe();
+                return;
+            }
+        }
+        this*.took[which] = media.seconds() - start;
+    }
+    this*.chosen = which;
+    this*.player.which mut&.store(u32.from(which), .release);
+    // the wave: the lowest and highest of each column's samples
+    clip := this*.player.clips[which]? orelse return;
+    n := clip.samples.len;
+    for w: in this*.wave mut&, i: in 0.. {
+        lo: f32 = 0.0;
+        hi: f32 = 0.0;
+        for v: in clip.samples[i * n / WAVE..(i + 1) * n / WAVE] {
+            lo = kit.minf(lo, v*);
+            hi = kit.maxf(hi, v*);
+        }
+        w* = [lo, hi];
+    }
+    this*.shell mut&.invalidate();
+};
+
+App.seconds := proc(this: *Self) -> f32 {
+    clip := this*.player.clips[this*.chosen]? orelse return 1.0;
+    return kit.maxf(f32.from(clip&.frames()) / f32.from(clip.rate), 0.01);
+};
+
+App.toggle := proc(this: *mut Self) {
+    this*.player.playing mut&.store(1 - this*.player.playing&.load(.relaxed), .relaxed);
+};
+
+App.step := proc(this: *mut Self) -> bool {
+    s := this*.shell mut&;
+    for e: in s.poll() {
+        switch e* {
+            .key => k: do { if k.down and !k.repeat and k.key == .space { this.toggle() } }
+            .button => b: do {
+                r := s.rect_of(this*.wave_box);
+                if b.button == .left and b.down and r.contains(b.x, b.y) {
+                    this*.player.jump mut&.store(u32.from((b.x - r.x) / r.w * this.seconds() * f32.from(RATE)), .release);
+                }
+            }
+            .drop do { this.take() }
+            .chosen => got: do { if got { this.take() } }
+            else { }
+        }
+    }
+    s*.animate = this*.player.playing&.load(.relaxed) != 0;
+    if s.wants_frame() {
+        u := s.begin_ui();
+        describe(this, u);
+        if s.end_ui() {
+            b := s.base();
+            draw_still(this, b&);
+        }
+        c := s.frame();
+        draw_moving(this, c&);
+        s.present();
+    }
+    if !s*.running and this*.speakers? => sp: {
+        sp mut&.close();
+        this*.speakers = null;
+    }
+    return s.next();
+};
+
+// A sound file given to the program, on a row of its own.
+App.take := proc(this: *mut Self) {
+    if this*.shell.win mut&.files().paths.len == 0 { return }
+    bytes := this*.shell.win mut&.read_file(0, std.heap.allocator).ok orelse return;
+    // (the clip before it stays in memory: the sound thread may be in it)
+    this*.player.clips[YOURS] = null;
+    this*.files[YOURS] = bytes;
+    this*.rows[YOURS] = .{ .name = "Yours"&, .bytes = bytes.len };
+    this*.count = ROWS;
+    this*.player.jump mut&.store(0, .release);
+    this.pick(YOURS);
+};
+
+// ---------------------------------------------------------------- UI
+
+describe := proc(this: *mut App, u: *mut ui.Ui) {
+    s := this*.shell mut&;
+    u.column(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(12.0 if s.narrow() else 20.0), .gap = 12.0 if s.narrow() else 16.0 }, proc() {
+        u.row(.{ .width = .grow, .height = .{ .fixed = 56.0 }, .align_y = .center, .gap = 8.0 }, proc() {
+            this*.title_box = s.place("title"&, .{ .width = .grow, .height = .grow });
+            if u.button("Open yours…") {
+                filters := [media.FileFilter{ .name = "Sound"&, .patterns = "*.wav;*.flac;*.ogg;*.opus;*.mp3;*.mp2"& }];
+                _ = s*.win mut&.choose_file(.{ .title = "Open a sound"&, .filters = filters& });
+            }
+            if u.button_primary("Pause" if this*.player.playing&.load(.relaxed) != 0 else "Play") { this.toggle() }
+        });
+        u.box(kit.card(.{ .width = .grow, .height = .grow, .padding = ui.Insets.all(16.0) }), proc() {
+            this*.wave_box = s.place("wave"&, .{ .width = .grow, .height = .grow });
+        });
+        u.box(kit.card(.{ .width = .grow, .padding = ui.Insets.all(12.0) }), proc() {
+            if list.describe(s, this*.rows&[0..this*.count], this*.boxes mut&[0..])? => which: { this.pick(which) }
+        });
+    });
+};
+
+draw_still := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    tr := s.rect_of(this*.title_box);
+    t := c.fit(tr, tr.w / k, tr.h / k);
+    if this*.problem? => why: {
+        kit.title(t&, tr.w / k, .sound, "Sound files"&, L.warn, f"Can't read it: {why}");
+    } else if this*.speakers == null {
+        kit.title(t&, tr.w / k, .sound, "Sound files"&, L.warn, "No speakers here");
+    } else if this*.player.clips[this*.chosen]? => clip: {
+        kit.title(t&, tr.w / k, .sound, "Sound files"&, L.dim, f"{this.seconds()#.1f} s at {clip.rate} Hz, opened in {this*.took[this*.chosen] * 1000.0#.0f} ms");
+    }
+    list.draw(s, c, this*.rows&[0..this*.count], this*.boxes&[0..], this*.chosen);
+};
+
+draw_moving := proc(this: *mut App, c: *Canvas) {
+    s := this*.shell&;
+    k := s*.u.scale;
+    r := s.rect_of(this*.wave_box);
+    v := c.fit(r, r.w / k, r.h / k);
+    w := r.w / k;
+    h := r.h / k;
+    here := f32.from(this*.player.at&.load(.acquire)) / f32.from(RATE) / this.seconds() * w;
+    x: f32 = 0.0;
+    while x < w {
+        a := this*.wave[std.math.min(usize.from(x / w * f32.from(WAVE)), WAVE - 1)];
+        top := h / 2.0 - a[1] * h * 0.48;
+        tall := kit.maxf((a[1] - a[0]) * h * 0.48, 2.0);
+        v&.rect(x, top, 2.4, tall, 1.2, L.accent if x < here else L.part_edge);
+        x += 4.0;
+    }
+    v&.rect(here, 0.0, 2.0, h, 1.0, L.text);
+};
+
+static app: App = undefined;
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    // the WAV file is written here, by media, from the FLAC one: the same
+    // samples
+    start := media.seconds();
+    whole := sound.decode(a, FLAC&).ok orelse return 1;
+    took := media.seconds() - start;
+    plain := sound.wav.encode(a, whole&, .pcm16).ok orelse return 1;
+    app = .{
+        .shell = kit.Shell.open("Sound files"&, [1080, 720])? orelse return 1,
+        .files = [plain, FLAC&, MP3&, VORBIS&, OPUS&, FLAC&],
+        .rows = [list.Row{ .name = "WAV"& }, list.Row{ .name = "FLAC"& }, list.Row{ .name = "MP3, 96 kbit/s"& }, list.Row{ .name = "Ogg Vorbis, quality 2"& },
+            list.Row{ .name = "Opus, 48 kbit/s"& }, list.Row{ .name = "Yours"& }],
+    };
+    for r: in app.rows mut&, f: in app.files& { r*.bytes = f*.len }
+    app.player.clips[1] = whole;
+    app.took[1] = took;
+    app mut&.pick(1);
+    switch media.Speakers.open(media.SoundOptions{ }, app.player mut&, Player.render) {
+        .ok => sp: do { app.speakers = sp }
+        .err do { }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

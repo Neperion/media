@@ -1,0 +1,73 @@
+# Builds the website (site/), tries it in Chrome and publishes it on GitHub
+# Pages. Runs on every push to main, every day (to pick up a newer Nox),
+# and by hand. A pull request that touches the site is built and tried only.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [site/**, README.md, js/**, testers/**, media.nox, platform/web.nox, .github/workflows/pages.yml]
+  schedule:
+    - cron: "32 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/ui
+          path: ui
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/noxlang
+          path: noxlang
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: noxlang/core
+      - name: Build the compiler from its seed
+        run: sh noxlang/core/bootstrap/build.sh --from seed
+      - name: Point ui at this media
+        # (as ci.yml does: the testers use ui with the media built here)
+        run: |
+          perl -0pi -e 's|^    \.media = \.\{\n.*?\n    \},|    .media = .{ .path = "../media" },|ms' ui/build.nox
+          grep -n 'media = ' ui/build.nox
+      - name: Build the site
+        working-directory: media
+        run: sh site/build.sh _site
+      - name: Try it in Chrome
+        working-directory: media
+        run: |
+          (cd /tmp && npm install --no-save --silent playwright-core)
+          PLAYWRIGHT=/tmp/node_modules/playwright-core/index.mjs CHROME=$(command -v google-chrome) node site/check.mjs _site
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: media/_site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

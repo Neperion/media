@@ -4,6 +4,10 @@ A window, its keyboard, mouse and gamepads, and sound, for Nox programs: on Linu
 (Wayland, X11 or the bare screen), Windows and macOS, and in a page. Written in Nox down to each
 system's own interfaces, with no SDL or other C library in between.
 
+**[Try it in your browser](https://neperion.github.io/media/)**: test your
+controller, keyboard, mouse, touch screen, microphone or camera, with the
+programs in `testers/`.
+
 | Where | Window, input | Sound | State |
 |---|---|---|---|
 | Linux, Wayland | wayland-client (xdg-shell and the usual extensions), keymaps read by media itself; gamepads and joysticks through evdev | ALSA (to PipeWire or PulseAudio) | works (tried on Weston) |
@@ -1087,6 +1091,50 @@ const program = await load(fetch("hello.wasm"), media.imports());
 await media.start(program);
 ```
 
+A program that is one part of a page, not all of it:
+
+```js
+const media = new Media(box, { embedded: true });
+```
+
+The window then fills `box` and takes the keyboard once clicked. The
+page's title, icon and scrolling stay the page's, Tab leaves the window,
+a finger moving up or down scrolls the page (set the canvas's
+`touch-action` to `none` to give those to the program too), and the
+program hears a controller only while the page has the focus.
+`media.pause()` and `media.resume()` stop its frames and sound and take
+them up again, for one that scrolled out of view. `media.stop()` ends it
+and frees what it held: sound, cameras, listeners, the canvas.
+
+### Pretend hardware
+
+`js/media-pretend.js` plugs in devices nobody has at hand, to see what a
+program does with them or to test it:
+
+```js
+import { PretendHardware } from "./media-pretend.js";
+const hardware = new PretendHardware();
+const media = new Media(box, { embedded: true, hardware });
+// ... load and start the program, then:
+const pad = hardware.plug("dualsense");
+pad.press("south");
+pad.stick("left", 0.7, -0.2);
+pad.addEventListener("rumble", (e) => console.log(e.detail));
+pad.faults.drift = [0.1, 0, 0, 0];      // a worn left stick
+pad.faults.dead.add("east");            // a button that does nothing
+pad.unplug();
+hardware.camera = true;                 // a test card, moving
+hardware.microphone = true;             // a made-up voice
+await hardware.play("touch", media);    // five fingers
+```
+
+`plug` knows `xbox`, `dualsense`, `dualshock4`, `switchpro`, `joycons`
+(both as one), `joycon_left`, `joycon_right`, `wheel` and `flight`. `play`
+knows `gamepad`, `joystick`, `keyboard`, `mouse`, `touch`, `pen` and
+`piano`. Real controllers keep working beside the pretend ones. The
+program can't tell them apart, so a page that shows one should say so.
+They stand for what a browser reports, not for the desktop's drivers.
+
 ## Testers
 
 Programs that try each part of the library, made to look like finished
@@ -1095,13 +1143,15 @@ Windows and in a page:
 
 | Program | What it shows |
 |---|---|
-| `testers/gamepad.nox` | The controller drawn on screen, lighting up as it's used: buttons, the d-pad, both sticks with their recent path, how far each trigger is pulled. It rumbles each motor alone or both, and draws and labels it Xbox, PlayStation or Nintendo style (`pad.kind`), and shows what the pad has beyond that: motion, touchpad fingers, battery, light colour, player lights, trigger feel, HD rumble, and a wired DualSense's haptics (tap, buzz, a sweep from hand to hand). |
+| `testers/gamepad.nox` | The controller drawn on screen, lighting up as it's used: buttons, the d-pad, both sticks with their recent path, how far each trigger is pulled. It rumbles each motor alone or both, and draws and labels it Xbox, PlayStation or Nintendo style (`pad.kind`), and shows what the pad has beyond that: motion, touchpad fingers, battery, light colour, player lights, trigger feel, HD rumble, and a wired DualSense's haptics (tap, buzz, a sweep from hand to hand). It counts the buttons that worked and names those still to press, says where each stick rests (and whether it drifts), and copies all that as a text. A Joy-Con alone is drawn sideways. |
 | `testers/keyboard.nox` | A whole keyboard, ANSI or ISO (it switches itself when the key beside left Shift is pressed). Keys light up while held and stay marked once tested. Once a key has typed something, its cap shows what it types on your layout. Below: the text typed, and the last key with its modifiers. |
 | `testers/mouse.nox` | A play area where the pointer leaves a trail and clicks ripple out in each button's colour. A mouse drawn beside it lights its buttons and turns its wheel. Also: click counts (and double or triple clicks), the pointer's speed, capture (moves as distances, shown by a cursor of its own), and every pointer shape, shown while over its name. |
 | `testers/sound.nox` | Each speaker alone or both, and a tone generator (sine, square, saw, triangle, noise). A two-octave piano played with the mouse or the keys A to ' (W, E, T... for the black keys). A live scope and a level for each channel. The mixer playing three sounds made at start (kick, chime, hat) where the pan slider says, the microphone's wave and level, and the sound devices there are. |
 | `testers/files.nox` | Files or text dragged onto it (a highlight and a dot while held over, a ring where they land), Open files, Open a folder and Save as through the system's dialogs, a button opening the Nox website in the browser, the files listed, and the first picture among them shown (a GIF animated) or the text. |
 | `testers/joystick.nox` | Every controller plugged in, raw: its axes as bars from the middle, its hats as compasses, its buttons as numbered lights that flash when pressed; what kind it is, its vendor, product and GUID, and whether a mapping makes it a gamepad (the testers carry SDL_GameControllerDB). A wheel with force feedback gets a spring, pulls left and right, a shake and Stop. |
-| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, the desktop's look, power and languages, see-through, taskbar progress, a message box, a pointer picture, a tray icon with a menu, notifications, a picture, HTML and text on the clipboard and the kinds it holds, and what happened lately (moves, the pointer coming and going, screen changes, being hidden, the look changing). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. |
+| `testers/touch.nox` | Fingers as rings with their trails, and the squares of the screen they reached: one that stays dark didn't feel them. The most fingers at once, and a pen's pressure, tilt, twist and eraser. |
+| `testers/camera.nox` | The camera's picture, its real size and pictures a second, at 480p, 720p or 1080p, mirrored or not. Off until it's turned on. |
+| `testers/window.nox` | The size in pixels and in normal pixels, the scale, focus, fullscreen, the title, the clipboard, minimize/maximize/restore, borderless, on top, keep awake, asking for attention, its own icon, the screens, the desktop's look, power and languages, see-through, taskbar progress, a message box, a pointer picture, a tray icon with a menu, notifications, a picture, HTML and text on the clipboard and the kinds it holds, and what happened lately (moves, the pointer coming and going, screen changes, being hidden, the look changing). Marks sit on the corners of the drawn area, and a patch of single-pixel lines shows whether pixels arrive sharp. Colours fills the screen with one plain colour after another, to find dead pixels. |
 
 ```sh
 nox run testers/gamepad.nox
@@ -1136,7 +1186,7 @@ headless Chrome and keeps a picture of it.
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
-- `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page.
+- `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page; `js/media-pretend.js`: its pretend hardware.
 - `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `variations.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
@@ -1147,6 +1197,7 @@ headless Chrome and keeps a picture of it.
   popup menu (right click) and a tooltip (rest on the blue square).
 - `examples/touch.nox`: draw with fingers and pens (pressure, eraser); their events printed.
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
+- `site/`: the website. `gen/site.nox` makes its pages from `content/` and this README, `demos/` are programs of its own, `static/bench.js` runs programs in the pages, `build.sh` builds it all and `check.mjs` tries the result in Chrome. `.github/workflows/pages.yml` publishes it.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
   loops, HDR within 3 levels of the floats read in Python), and what the

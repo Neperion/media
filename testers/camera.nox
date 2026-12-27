@@ -243,7 +243,6 @@ static app: App = undefined;
 
 main := proc() -> i32 {
     app = .{ .shell = kit.Shell.open("Camera"&, [1080, 780])? orelse return 1 };
-    if !kit.WEB { app.turn_on() }
     media.run(app mut&, App.step);
     return 0;
 };

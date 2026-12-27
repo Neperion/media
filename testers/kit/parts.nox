@@ -133,6 +133,13 @@ icon_badge := proc(c: *Canvas, x: f32, y: f32, size: f32, icon: Icon) {
 // The tester's name beside its badge and a line about it, in what
 // `width` leaves: a line too long for it goes on under itself.
 title := proc(c: *Canvas, width: f32, icon: Icon, name: *str, color: Color, line: Format) {
+    // beside wide buttons on a phone: the name alone, smaller if it must be
+    if width - 64.0 < c.measure(16.0, .bold, name) {
+        fits := 22.0 * width / c.measure(22.0, .bold, name);
+        size := fits if fits < 22.0 else 22.0;
+        c.label(0.0, 28.0, size, .bold, L.text, .left, name*);
+        return;
+    }
     icon_badge(c, 0.0, 4.0, 48.0, icon);
     buf: [512]u8 = undefined;
     text: *[]u8 = line.write_to(buf mut&[..]).ok orelse ""&;
@@ -150,11 +157,16 @@ title := proc(c: *Canvas, width: f32, icon: Icon, name: *str, color: Color, line
             cut = i;
         }
     }
-    _ = c.text(64.0, 20.0, 20.0, .bold, L.text, f"{name}");
-    if cut > 0 { _ = c.bytes(64.0, 37.0, 12.0, .regular, color, text[0..cut]) }
     from: usize = cut + 1 if cut > 0 else 0;
-    second := c.cut(64.0, 38.0, room, 20.0);
-    _ = second&.bytes(64.0, 52.0, 12.0, .regular, color, text[from..]);
+    if cut == 0 or c.measure(12.0, .regular, text[from..]) > room {
+        fits := 22.0 * room / c.measure(22.0, .bold, name);
+        size := fits if fits < 22.0 else 22.0;
+        c.label(64.0, 28.0, size, .bold, L.text, .left, name*);
+        return;
+    }
+    _ = c.text(64.0, 20.0, 20.0, .bold, L.text, f"{name}");
+    _ = c.bytes(64.0, 37.0, 12.0, .regular, color, text[0..cut]);
+    _ = c.bytes(64.0, 52.0, 12.0, .regular, color, text[from..]);
 };
 
 // A status pill whose right end is at x: a dot of `color` and the text.

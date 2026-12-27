@@ -6,6 +6,7 @@ parts := import("parts.nox");
 
 export {
     WEB,
+    blend,
     Shell,
     Rect,
     Look,
@@ -56,6 +57,7 @@ sd_triangle := canvas.sd_triangle;
 smin := canvas.smin;
 length := canvas.length;
 clamp01 := canvas.clamp01;
+blend := canvas.blend;
 absf := canvas.absf;
 smooth := canvas.smooth;
 Icon := parts.Icon;
