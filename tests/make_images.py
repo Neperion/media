@@ -64,7 +64,7 @@ for name, pic in [("photo", photo), ("alpha", alpha), ("small", small)]:
 # JPEG (Pillow's libjpeg reads them for the expected pixels: other
 # decoders round a little differently, so image_test allows 3 levels)
 from PIL import ImageOps
-import shutil
+import io, shutil
 def save_jpeg(name, pic, **kw):
     path = os.path.join(here, name + ".jpg")
     pic.save(path, **kw)
@@ -122,6 +122,16 @@ if shutil.which("jpegtran"):
         with open(path, "wb") as out:
             subprocess.run(["jpegtran", *args, os.path.join(here, "photo_420.jpg")], stdout=out, check=True)
         open(path + ".rgba", "wb").write(Image.open(path).convert("RGBA").tobytes())
+if shutil.which("djpeg"):
+    # files cut short, as djpeg (libjpeg-turbo's) shows them: without the
+    # end marker, in the middle, between restart markers, and in a
+    # progressive one's last scan (earlier, djpeg would smooth the blocks)
+    for name, src, part in [("cut_end", "photo_420", None), ("cut", "photo_422", 0.75), ("cut_restarts", "restarts", 0.7), ("cut_progressive", "photo_420_progressive", 0.9)]:
+        data = open(os.path.join(here, src + ".jpg"), "rb").read()
+        path = os.path.join(here, name + ".jpg")
+        open(path, "wb").write(data[:-2] if part is None else data[:int(len(data) * part)])
+        ppm = subprocess.run(["djpeg", "-ppm", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        open(path + ".rgba", "wb").write(Image.open(io.BytesIO(ppm)).convert("RGBA").tobytes())
 # GIF: a still one, interlaced, with a see-through colour; an animation
 # (frames over a smaller area, each disposal), every frame's pixels in turn
 from PIL import ImageDraw, ImageSequence

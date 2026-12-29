@@ -2,13 +2,15 @@
 // RGB, CMYK and YCCK (Adobe's), any chroma subsampling, restart markers;
 // turned upright as its EXIF orientation says (as browsers show it).
 // Chroma is upsampled smoothly (bilinear), as libjpeg's "fancy" way does.
-// Not read: arithmetic coding, lossless and 12-bit JPEGs (rare).
+// A file cut short is read as far as it goes. Not read: arithmetic coding,
+// lossless and 12-bit JPEGs (rare).
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
 
 export {
     decode,
+    decode_whole,
 }
 
 Image := types.Image;
@@ -70,21 +72,29 @@ Huffman.build := proc(this: *mut Self, counts: *[16]u8, values: *[]u8) -> bool {
     return true;
 };
 
-// The entropy-coded bits, 0xFF00 read as 0xFF; at a marker the bits run
-// out (zeros follow) and `marker` says which.
+// The entropy-coded bits, 0xFF00 read as 0xFF; at a marker, or the end of
+// the file, the bits run out: zeros follow, and `marker` says which it was
+// (the end marker for a file without one).
 Bits := struct {
     bytes: *[]u8,
     at: usize,
     acc: u32 = 0,                   // the next bits, from the top
     count: u32 = 0,
+    padding: u32 = 0,               // how many zeros were put after the last real bit
     marker: u8 = 0,
     ok: bool = true,
+};
+
+// Whether bits were read past the last real one.
+Bits.spent := proc(this: *Self) -> bool {
+    return this*.padding > this*.count;
 };
 
 Bits.fill := proc(this: *mut Self) {
     while this*.count <= 24 {
         b: u32 = 0;
-        if this*.marker == 0 and this*.at < this*.bytes.len {
+        if this*.marker == 0 and this*.at >= this*.bytes.len { this*.marker = 0xd9 }
+        if this*.marker == 0 {
             b = u32.from(this*.bytes[this*.at]*);
             if b == 0xff {
                 next: u8 = this*.bytes[this*.at + 1]* if this*.at + 1 < this*.bytes.len else 0xd9;
@@ -102,6 +112,7 @@ Bits.fill := proc(this: *mut Self) {
                 this*.at += 1;
             }
         }
+        if this*.marker != 0 { this*.padding += 8 }
         this*.acc |= b << (24 - this*.count);
         this*.count += 8;
     }
@@ -157,21 +168,26 @@ Bits.decode := proc(this: *mut Self, h: *Huffman) -> u8 {
     return 0;
 };
 
-// After a restart interval: the RSTn marker, then fresh bits.
+// After a restart interval: the RSTn marker, then fresh bits. False when
+// another marker is there; the end of the picture leaves the bits spent.
 Bits.restart := proc(this: *mut Self) -> bool {
-    this*.acc = 0;
-    this*.count = 0;
     if this*.marker == 0 {
         // (the marker not reached yet: look for it)
         while this*.at + 1 < this*.bytes.len and !(this*.bytes[this*.at]* == 0xff and this*.bytes[this*.at + 1]* >= 0xd0 and this*.bytes[this*.at + 1]* <= 0xd7) {
             this*.at += 1;
         }
-        if this*.at + 1 >= this*.bytes.len { return false }
-        this*.marker = this*.bytes[this*.at + 1]*;
+        this*.marker = this*.bytes[this*.at + 1]* if this*.at + 1 < this*.bytes.len else 0xd9;
+    }
+    this*.acc = 0;
+    this*.count = 0;
+    if this*.marker == 0xd9 {
+        this*.padding = 1;
+        return true;
     }
     if this*.marker < 0xd0 or this*.marker > 0xd7 { return false }
     this*.at += 2;
     this*.marker = 0;
+    this*.padding = 0;
     return true;
 };
 
@@ -211,6 +227,8 @@ Decoder := struct {
     orientation: u8 = 1,            // EXIF's (1: upright)
     eob_run: u32 = 0,
     tabled: bool = false,           // a DHT came (Motion JPEG's frames leave them out)
+    scanned: bool = false,          // a scan came: a file that ends now has a picture
+    cut: bool = false,              // a scan's data ended before its picture did
 };
 
 // JPEG's example Huffman tables (Annex K.3: luminance DC and AC, then
@@ -256,27 +274,43 @@ big16 := proc(b: *[]u8, at: usize) -> usize {
     return usize.from(b[at]*) << 8 | usize.from(b[at + 1]*);
 };
 
-// Reads a JPEG picture; `drop` it with the same allocator.
+// Reads a JPEG picture; `drop` it with the same allocator. A file that ends
+// too soon, once its picture has begun, gives what came: the rest is grey
+// (or, progressive, coarser), as libjpeg does.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    return read(a, bytes, false);
+};
+
+// `decode`, but `.truncated` for a file that is cut short, wherever that is
+// (for a camera's pictures: the next one is better than half of this one).
+decode_whole := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    return read(a, bytes, true);
+};
+
+read := proc(a: Allocator, bytes: *[]u8, whole: bool) -> Result(ImageError, Image) {
     if bytes.len < 4 or bytes[0]* != 0xff or bytes[1]* != 0xd8 {
         return .unknown_format;
     }
     d := Decoder{ .a = a, .bytes = bytes };
     defer d mut&.drop();
     at: usize = 2;
+    ended := false;
     while true {
         // the next marker (fill bytes before it allowed)
-        if at + 2 > bytes.len { return .truncated }
+        while at + 1 < bytes.len and bytes[at]* == 0xff and bytes[at + 1]* == 0xff { at += 1 }
+        if at + 2 > bytes.len { break }
         if bytes[at]* != 0xff { return .{ .corrupt = "a JPEG marker was expected"& } }
-        while at + 1 < bytes.len and bytes[at + 1]* == 0xff { at += 1 }
-        if at + 2 > bytes.len { return .truncated }
         marker := bytes[at + 1]*;
         at += 2;
-        if marker == 0xd9 { break }                             // EOI
+        if marker == 0xd9 {                                     // EOI
+            ended = true;
+            break;
+        }
         if marker >= 0xd0 and marker <= 0xd7 { continue }       // a stray RSTn
-        if at + 2 > bytes.len { return .truncated }
+        if at + 2 > bytes.len { break }
         length := big16(bytes, at);
-        if length < 2 or at + length > bytes.len { return .truncated }
+        if length < 2 { return .{ .corrupt = "a JPEG segment shorter than its length"& } }
+        if at + length > bytes.len { break }
         body := bytes[at + 2..at + length];
         at += length;
         switch marker {
@@ -299,6 +333,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
                     d.tabled = true;
                 }
                 at = try d mut&.scan(body, at);
+                d.scanned = true;
             }
             0xe0 do { if body.starts_with("JFIF\x00"&) { d.jfif = true } }
             0xe1 do { if body.starts_with("Exif\x00\x00"&) { d.orientation = exif_orientation(body[6..]) } }
@@ -306,7 +341,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
             else { }
         }
     }
-    if !d.framed { return .truncated }
+    if !d.scanned or (whole and (d.cut or !ended)) { return .truncated }
     d mut&.finish();
     image := try d&.colours();
     return orient(a, image, d.orientation);
@@ -319,10 +354,11 @@ Decoder.frame := proc(this: *mut Self, body: *[]u8, progressive: bool) -> Result
     if body[0]* != 8 { return .{ .unsupported = "a JPEG with other than 8-bit samples"& } }
     this*.height = u32.truncate(big16(body, 1));
     this*.width = u32.truncate(big16(body, 3));
-    this*.count = usize.from(body[5]*);
     this*.progressive = progressive;
     if this*.width == 0 or this*.height == 0 { return .{ .unsupported = "a JPEG whose height comes later (DNL)"& } }
-    if this*.count != 1 and this*.count != 3 and this*.count != 4 { return .{ .unsupported = "a JPEG with that many colour components"& } }
+    count := usize.from(body[5]*);
+    if count != 1 and count != 3 and count != 4 { return .{ .unsupported = "a JPEG with that many colour components"& } }
+    this*.count = count;            // (only now: `drop` goes by it)
     if body.len < 6 + this*.count * 3 { return .truncated }
     if u64.from(this*.width) * u64.from(this*.height) > 1 << 28 { return .too_large }
     for i: in 0..this*.count {
@@ -444,6 +480,11 @@ Decoder.scan := proc(this: *mut Self, body: *[]u8, at: usize) -> Result(ImageErr
                 for c: in this*.comps mut&[0..this*.count] { c*.dc = 0 }
                 this*.eob_run = 0;
             }
+            done += 1;
+            if bits&.spent() {              // cut short: nothing for this one
+                this*.cut = true;
+                continue;
+            }
             for i: in 0..n {
                 c := this*.comps[which[i]] mut&;
                 if single {
@@ -456,8 +497,11 @@ Decoder.scan := proc(this: *mut Self, body: *[]u8, at: usize) -> Result(ImageErr
                     }
                 }
             }
+            if bits&.spent() {
+                this*.cut = true;
+                bits.ok = true;             // (or the zeros after the end made no sense)
+            }
             if !bits.ok { return .{ .corrupt = "a JPEG with damaged coded data"& } }
-            done += 1;
         }
     }
     // the next marker

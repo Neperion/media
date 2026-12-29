@@ -69,10 +69,10 @@ bgrx := proc(src: *[]u8, width: u32, height: u32, stride: i64, out: *mut []u32) 
     return true;
 };
 
-// A Motion JPEG picture of `width` by `height` (false: it isn't one, or
-// not of that size).
+// A Motion JPEG picture of `width` by `height` (false: it isn't one, not
+// of that size, or part of it was lost on the way).
 mjpeg := proc(a: Allocator, src: *[]u8, width: u32, height: u32, out: *mut []u32) -> bool {
-    switch jpeg.decode(a, src) {
+    switch jpeg.decode_whole(a, src) {
         .ok => decoded: do {
             pic := decoded;
             defer pic mut&.drop(a);

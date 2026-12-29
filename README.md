@@ -922,6 +922,9 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
   inverted ones too), turned upright by its EXIF orientation. Within 3
   levels of libjpeg's output (Pillow's), a 12-megapixel photo in about
   0.3 s (-O fast). Not read: arithmetic coding, lossless and 12-bit JPEG.
+  A file cut short gives what there is of its picture, as libjpeg does
+  (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
+  refuses it with `.truncated`.
 - GIF: `decode` gives the first frame; `decode_frames` every frame as it
   is seen (disposal, transparency, interlacing, local palettes), with
   browsers' timing (a delay under 20 ms plays as 100 ms).
@@ -1223,7 +1226,8 @@ headless Chrome and keeps a picture of it.
 - `site/`: the website. `gen/site.nox` makes its pages from `content/` and this README, `demos/` are programs of its own, `tutorials/game/` the tutorial's game after each step, `static/bench.js` runs programs in the pages, `static/lesson.js` a step beside its code, `build.sh` builds it all and `check.mjs` tries the result in Chrome. `.github/workflows/pages.yml` publishes it. The reference is made from the comments in the source: every public name needs one right above it, the comment lines in `media.nox`'s export list are its headings, a comment that ends with the line `Internal.` keeps a name out, and so does `// Internal.` between a struct's fields for the ones after it.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
-  loops, HDR within 3 levels of the floats read in Python), and what the
+  loops, HDR within 3 levels of the floats read in Python), JPEGs cut
+  short against djpeg's pictures and at every byte, what the
   encoders write read back (PNG in each colour layout, TGA, ICO and CUR
   hot spots, HDR within RGBE's precision)
   (`tests/make_images.py` makes

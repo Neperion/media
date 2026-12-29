@@ -221,6 +221,41 @@ hdr_round := proc(a: std.mem.Allocator) -> bool {
     return ok;
 };
 
+// A JPEG ends too soon wherever it is cut; `decode_whole` says so, and
+// `decode` once there is no picture to give.
+cut_checks := proc(a: std.mem.Allocator) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, "tests/images/restarts.jpg"&).ok orelse return missing("restarts.jpg"&);
+    defer a.free(bytes);
+    ok := true;
+    read: usize = 0;
+    for n: in 4..bytes.len + 1 {
+        switch image.jpeg.decode(a, bytes[0..n]) {
+            .ok => pic: do {
+                p := pic;
+                ok = ok and p.width == 61 and p.height == 37;
+                p mut&.drop(a);
+                read += 1;
+            }
+            .err => why: do { ok = ok and why == .truncated and read == 0 }
+        }
+        switch image.jpeg.decode_whole(a, bytes[0..n]) {
+            .ok => pic: do {
+                p := pic;
+                p mut&.drop(a);
+                ok = ok and n == bytes.len;
+            }
+            .err => why: do { ok = ok and why == .truncated and n < bytes.len }
+        }
+    }
+    // a header damaged to claim 12 components: refused
+    at: usize = 0;
+    while !(bytes[at]* == 0xff and bytes[at + 1]* == 0xc0) { at += 1 }
+    bytes[at + 9]* = 12;
+    ok = ok and image.jpeg.decode(a, bytes) == .err;
+    println(f"jpeg cut at every byte: {read} of {bytes.len - 3} give a picture, {"ok"& if ok else "WRONG"&}");
+    return ok;
+};
+
 main := proc() -> i32 {
     a := std.heap.allocator;
     names := ["photo"&, "alpha"&, "small"&];
@@ -243,7 +278,8 @@ main := proc() -> i32 {
         expect := f"tests/images/{name}.png.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check(a, file, expect) { failed += 1 }
     }
-    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&];
+    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&,
+        "cut"&, "cut_end"&, "cut_restarts"&, "cut_progressive"&];
     for name: in jpegs {
         file_buf: [128]u8 = undefined;
         expect_buf: [128]u8 = undefined;
@@ -328,6 +364,7 @@ main := proc() -> i32 {
     _ = std.fs.write_file(s, "tests/images/out.ico"&, ico_file);
     if !same_back(a, "ico"&, ico_file, pic&) { failed += 1 }
     if !hdr_round(a) { failed += 1 }
+    if !cut_checks(a) { failed += 1 }
     // PNG in each colour layout
     big := image.Image.new(a, 320, 200).ok orelse return 1;
     defer big mut&.drop(a);
