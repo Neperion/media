@@ -1,7 +1,7 @@
 // media.image: reads the files in tests/images/ (made by tests/make_images.py
 // with Pillow) and checks their pixels against the .rgba files beside
-// them (JPEG within 3 levels of libjpeg's; GIF every frame); QOI written
-// and read back.
+// them (JPEG within 3 levels of libjpeg's; GIF every frame); every format
+// it writes written and read back.
 std := import("std.nox");
 using std.prelude;
 image := import("../image.nox");
@@ -256,6 +256,88 @@ cut_checks := proc(a: std.mem.Allocator) -> bool {
     return ok;
 };
 
+// A picture written as JPEG and read back: its size, `parts` colour
+// components, and off by `near` levels at most on average. Written as
+// out_`name`.jpg too, with the pixels read (for make_images.py --check).
+jpeg_round := proc(a: std.mem.Allocator, name: *str, pic: *image.Image, options: image.jpeg.Options, parts: u8, near: f64) -> bool {
+    file := image.jpeg.encode_with(a, pic, options).ok orelse return false;
+    defer a.free(file);
+    back := image.decode(a, file).ok orelse return false;
+    b := back;
+    defer b mut&.drop(a);
+    total: u64 = 0;
+    for p: in pic*.pixels, q: in b.pixels {
+        for d: in [i32.from(p*.r) - i32.from(q*.r), i32.from(p*.g) - i32.from(q*.g), i32.from(p*.b) - i32.from(q*.b)] {
+            total += u64.from(u32.bitcast(std.math.abs(d)));
+        }
+    }
+    off := f64.from(total) / f64.from(pic*.pixels.len * 3);
+    at: usize = 0;              // the frame's header: 0xFF, 0xC0
+    while at + 9 < file.len and !(file[at]* == 0xff and file[at + 1]* == 0xc0) { at += 1 }
+    got := file[at + 9]*;
+    ok := b.width == pic*.width and b.height == pic*.height and got == parts and off <= near;
+    println(f"jpeg {name}, {pic*.width}x{pic*.height}: {pic*.pixels.len * 4} -> {file.len} bytes, {got} components, {off} levels off, {"ok"& if ok else "WRONG"&}");
+    s := std.Stream.blocking();
+    path: [128]u8 = undefined;
+    _ = std.fs.write_file(s, f"tests/images/out_{name}.jpg".write_to(path mut&).ok orelse return false, file);
+    _ = std.fs.write_file(s, f"tests/images/out_{name}.rgba".write_to(path mut&).ok orelse return false, ([*]u8).from(b.pixels.ptr)[0..b.pixels.len * 4]);
+    return ok;
+};
+
+jpeg_writing := proc(a: std.mem.Allocator) -> bool {
+    pic := image.Image.new(a, 203, 101).ok orelse return false;
+    defer pic mut&.drop(a);
+    for p: in pic.pixels, i: in 0.. {
+        x := i % 203;
+        y := i / 203;
+        p* = .{ .r = u8.truncate(x * 255 / 202), .g = u8.truncate(y * 255 / 100), .b = u8.truncate((x + y) * 255 / 302), .a = u8.truncate(i) };
+        if x / 20 % 3 == 1 and y / 15 % 2 == 1 { p* = .{ .r = 250, .g = 30, .b = 30, .a = 0 } }
+    }
+    ok := jpeg_round(a, "half"&, pic&, .{ }, 3, 4.0);
+    ok = jpeg_round(a, "full"&, pic&, .{ .quality = 95, .chroma = .full }, 3, 1.0) and ok;
+    // finer is bigger
+    coarse := image.jpeg.encode_with(a, pic&, .{ .quality = 40 }).ok orelse return false;
+    defer a.free(coarse);
+    fine := image.jpeg.encode(a, pic&).ok orelse return false;
+    defer a.free(fine);
+    ok = ok and coarse.len < fine.len;
+    for p: in pic.pixels { p*.g = p*.r; p*.b = p*.r }
+    ok = jpeg_round(a, "grey"&, pic&, .{ }, 1, 1.0) and ok;
+    // every size around a unit of blocks, noise at the finest (its codes
+    // are the longest) and the coarsest
+    seed: u32 = 1;
+    for h: u32 in 1..18 {
+        for w: u32 in 1..18 {
+            small := image.Image.new(a, w, h).ok orelse return false;
+            defer small mut&.drop(a);
+            for p: in small.pixels {
+                seed = u32.wrapping.add(u32.wrapping.mul(seed, 1664525), 1013904223);
+                p* = .{ .r = 255 if seed >> 29 & 1 == 1 else 0, .g = 255 if seed >> 30 & 1 == 1 else 0, .b = 255 if seed >> 31 == 1 else 0, .a = 255 };
+            }
+            for quality: u32 in [1, 100] {
+                file := image.jpeg.encode_with(a, small&, .{ .quality = quality, .chroma = .full if (w + h) % 2 == 0 else .half }).ok orelse return false;
+                defer a.free(file);
+                back := image.jpeg.decode_whole(a, file).ok orelse return false;
+                b := back;
+                defer b mut&.drop(a);
+                if b.width != w or b.height != h { return false }
+                if quality == 100 and (w + h) % 2 == 0 {
+                    for p: in small.pixels, q: in b.pixels {
+                        if std.math.abs(i32.from(p*.r) - i32.from(q*.r)) > 6 or std.math.abs(i32.from(p*.g) - i32.from(q*.g)) > 6 or std.math.abs(i32.from(p*.b) - i32.from(q*.b)) > 6 {
+                            println(f"jpeg {w}x{h}: far off");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    none := image.Image{ .width = 0, .height = 5, .pixels = pic.pixels[0..0] };
+    ok = ok and image.jpeg.encode(a, none&) == .err;
+    println(f"jpeg writing: {"ok"& if ok else "WRONG"&}");
+    return ok;
+};
+
 main := proc() -> i32 {
     a := std.heap.allocator;
     names := ["photo"&, "alpha"&, "small"&];
@@ -365,6 +447,7 @@ main := proc() -> i32 {
     if !same_back(a, "ico"&, ico_file, pic&) { failed += 1 }
     if !hdr_round(a) { failed += 1 }
     if !cut_checks(a) { failed += 1 }
+    if !jpeg_writing(a) { failed += 1 }
     // PNG in each colour layout
     big := image.Image.new(a, 320, 200).ok orelse return 1;
     defer big mut&.drop(a);

@@ -11,6 +11,16 @@ if sys.argv[1:] == ["--check"]:
         got = Image.open(os.path.join(here, f"out.{kind}")).convert("RGBA").tobytes()
         print(f"out.{kind}:", "ok" if got == want else "DIFFERS")
         bad += got != want
+    # JPEG: Pillow reads the pixels media.image itself reads (3 levels off
+    # at most), in the colour layouts asked for
+    from PIL import ImageChops
+    for name, mode in [("out_half", "RGB"), ("out_full", "RGB"), ("out_grey", "L")]:
+        got = Image.open(os.path.join(here, name + ".jpg"))
+        own = Image.frombytes("RGBA", got.size, open(os.path.join(here, name + ".rgba"), "rb").read()).convert("RGB")
+        far = max(high for _, high in ImageChops.difference(got.convert("RGB"), own).getextrema())
+        ok = got.mode == mode and far <= 3
+        print(f"{name}.jpg:", "ok" if ok else f"DIFFERS ({got.mode}, {far} levels)")
+        bad += not ok
     # HDR: ImageMagick reads it, at its size
     size = subprocess.run(["identify", "-format", "%wx%h", os.path.join(here, "out.hdr")], capture_output=True, text=True).stdout
     print("out.hdr:", "ok" if size == "40x9" else "DIFFERS")
