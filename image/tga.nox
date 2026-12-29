@@ -153,8 +153,9 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
         image.pixels[ty * w + tx]* = p;
         if p.a != 0 { any_alpha = true }
     }
-    // files with only 0s for opacity mean opaque
-    if !any_alpha {
+    // a header without opacity bits, and only 0s where they would be: opaque.
+    // (A header with them is believed: games ship pictures not to be seen.)
+    if !any_alpha and alpha_bits == 0 {
         for q: in image.pixels { q*.a = 255 }
     }
     return image;

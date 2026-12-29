@@ -255,7 +255,7 @@ main := proc() -> i32 {
     if !check_frames(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&, 1, 1) { failed += 1 }
     if !check_frames(a, "tests/images/anim.gif"&, "tests/images/anim.gif.rgba"&, 4, 3) { failed += 1 }
     // TGA, ICO/CUR, HDR
-    for name: in ["photo"&, "photo_rle"&, "alpha"&, "alpha_rle"&, "small"&, "small_rle"&, "gray"&, "gray_rle"&, "five"&, "corner"&] {
+    for name: in ["photo"&, "photo_rle"&, "alpha"&, "alpha_rle"&, "small"&, "small_rle"&, "gray"&, "gray_rle"&, "five"&, "corner"&, "unseen"&, "no_opacity"&] {
         file_buf: [128]u8 = undefined;
         expect_buf: [128]u8 = undefined;
         file := f"tests/images/{name}.tga".write_to(file_buf mut&).ok orelse return 1;

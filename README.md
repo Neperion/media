@@ -908,6 +908,8 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
   (`image/LICENSE-libwebp`).
 - TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
   not, any corner first; written run-length coded with a TGA 2 footer.
+  Opacity is what the file says, 0 all over too; 32-bit files whose
+  header has no opacity bits are opaque when those bytes are all 0.
   TGA has no magic number, so `decode` tries it last, when its header
   makes sense.
 - ICO/CUR: PNG pictures and bitmaps with their masks (1 to 32 bits);
@@ -1223,7 +1225,8 @@ headless Chrome and keeps a picture of it.
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
   loops, HDR within 3 levels of the floats read in Python), and what the
   encoders write read back (PNG in each colour layout, TGA, ICO and CUR
-  hot spots, HDR within RGBE's precision) (`tests/make_images.py` makes
+  hot spots, HDR within RGBE's precision)
+  (`tests/make_images.py` makes
   them; `--check` has Pillow read back what the test wrote).
 - `tests/xi2_test.nox`: XInput 2's device list and device events, as bytes made in the test
   (a pen, its eraser, a mouse; a pen's motion with valuators, a touch).

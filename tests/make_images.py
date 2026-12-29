@@ -180,6 +180,17 @@ for y in range(h):
         want += bytes(px[x, y]) + b"\xff"
 open(os.path.join(here, "corner.tga"), "wb").write(corner)
 open(os.path.join(here, "corner.tga.rgba"), "wb").write(want)
+# 32 bits with an opacity of 0 all over: not to be seen when the header
+# says there are opacity bits, opaque when it says there are none
+for name, desc in [("unseen", 0x28), ("no_opacity", 0x20)]:
+    data, want = bytearray(tga_header(2, 32, desc, w, h)), bytearray()
+    for y in range(h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            data += bytes([b, g, r, 0])
+            want += bytes([r, g, b, 0 if desc & 15 else 255])
+    open(os.path.join(here, name + ".tga"), "wb").write(data)
+    open(os.path.join(here, name + ".tga.rgba"), "wb").write(want)
 # ICO: Pillow's (PNG pictures; bitmaps with masks), the largest of 16, 32
 # and 48 read; one written here with an 8-bit palette and a mask; a pointer
 # (.cur) with its hot spot
