@@ -31,7 +31,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 
 | Library | What | State |
 |---|---|---|
-| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
+| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), JPEG (baseline, any quality), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), Ogg Opus (SILK, CELT and hybrid, up to 255 channels, as libopus decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType, CFF or CFF2 outlines, collections, variable fonts): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
 
@@ -889,7 +889,11 @@ defer anim mut&.drop(a);                    // image.webp.decode_frames the same
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
 sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
 small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .default, .best
+photo := try image.jpeg.encode_with(a, pic&, .{ .quality = 75, .chroma = .full });  // jpeg.encode: 90 and .half
 ```
+
+Pictures can be read and written on any number of threads at once, each
+call with an allocator its thread may use.
 
 - PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
   and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
@@ -908,6 +912,8 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
   (`image/LICENSE-libwebp`).
 - TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
   not, any corner first; written run-length coded with a TGA 2 footer.
+  Opacity is what the file says, 0 all over too; 32-bit files whose
+  header has no opacity bits are opaque when those bytes are all 0.
   TGA has no magic number, so `decode` tries it last, when its header
   makes sense.
 - ICO/CUR: PNG pictures and bitmaps with their masks (1 to 32 bits);
@@ -920,6 +926,15 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
   inverted ones too), turned upright by its EXIF orientation. Within 3
   levels of libjpeg's output (Pillow's), a 12-megapixel photo in about
   0.3 s (-O fast). Not read: arithmetic coding, lossless and 12-bit JPEG.
+  A file cut short gives what there is of its picture, as libjpeg does
+  (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
+  refuses it with `.truncated`.
+- JPEG is written baseline, with the standard's tables at a `quality` of 1
+  to 100 as libjpeg scales them and the colours at half size (4:2:0) or
+  whole (`.chroma = .full`, 4:4:4: for coloured text and thin lines); a
+  picture of greys without colours; opacity left out. Files are no bigger
+  than libjpeg's and as near to the picture; 1080p in about 23 ms (-O
+  fast).
 - GIF: `decode` gives the first frame; `decode_frames` every frame as it
   is seen (disposal, transparency, interlacing, local palettes), with
   browsers' timing (a delay under 20 ms plays as 100 ms).
@@ -1221,9 +1236,11 @@ headless Chrome and keeps a picture of it.
 - `site/`: the website. `gen/site.nox` makes its pages from `content/` and this README, `demos/` are programs of its own, `tutorials/game/` the tutorial's game after each step, `static/bench.js` runs programs in the pages, `static/lesson.js` a step beside its code, `build.sh` builds it all and `check.mjs` tries the result in Chrome. `.github/workflows/pages.yml` publishes it. The reference is made from the comments in the source: every public name needs one right above it, the comment lines in `media.nox`'s export list are its headings, a comment that ends with the line `Internal.` keeps a name out, and so does `// Internal.` between a struct's fields for the ones after it.
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
-  loops, HDR within 3 levels of the floats read in Python), and what the
-  encoders write read back (PNG in each colour layout, TGA, ICO and CUR
-  hot spots, HDR within RGBE's precision) (`tests/make_images.py` makes
+  loops, HDR within 3 levels of the floats read in Python), JPEGs cut
+  short against djpeg's pictures and at every byte, what the
+  encoders write read back (PNG in each colour layout, JPEG at each size
+  around a unit, TGA, ICO and CUR hot spots, HDR within RGBE's precision),
+  and all of it on four threads at once (`tests/make_images.py` makes
   them; `--check` has Pillow read back what the test wrote).
 - `tests/xi2_test.nox`: XInput 2's device list and device events, as bytes made in the test
   (a pen, its eraser, a mouse; a pen's motion with valuators, a touch).

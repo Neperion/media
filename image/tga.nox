@@ -100,14 +100,18 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     grey := kind == 3 or kind == 11;
     rle := kind >= 9;
     at := 18 + id_length;
-    // the palette
-    static palette: [65536]Rgba = undefined;
+    // the palette (its entries before `map_first`, if a pixel names one, are
+    // black and see-through)
+    known := map_first + map_length if mapped else 0;
+    if known > 65536 { return .{ .corrupt = "a TGA palette past 65536 colours"& } }
+    palette := a.alloc(Rgba, known).ok orelse return .out_of_memory;
+    defer a.free(palette);
     if mapped {
         entry := usize.from((map_bits + 7) / 8);
-        if map_first + map_length > 65536 { return .{ .corrupt = "a TGA palette past 65536 colours"& } }
         if at + map_length * entry > bytes.len { return .truncated }
+        for p: in palette[0..map_first] { p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
         for i: in 0..map_length {
-            palette[map_first + i] = pixel(bytes, at + i * entry, map_bits, false, alpha_bits if map_bits == 16 else 0);
+            palette[map_first + i]* = pixel(bytes, at + i * entry, map_bits, false, alpha_bits if map_bits == 16 else 0);
         }
         at += map_length * entry;
     }
@@ -130,7 +134,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
             n := usize.from(head & 0x7f) + 1;
             if head & 0x80 != 0 {
                 if at + step > bytes.len { return dropped(a, image mut&, .truncated) }
-                repeated = value(bytes, at, bits, grey, alpha_bits, mapped, palette&, map_first + map_length)? orelse return dropped(a, image mut&, .{ .corrupt = "a TGA pixel outside its palette"& });
+                repeated = value(bytes, at, bits, grey, alpha_bits, mapped, palette)? orelse return dropped(a, image mut&, .{ .corrupt = "a TGA pixel outside its palette"& });
                 at += step;
                 run = n;
             } else {
@@ -142,7 +146,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
             run -= 1;
         } else {
             if at + step > bytes.len { return dropped(a, image mut&, .truncated) }
-            p = value(bytes, at, bits, grey, alpha_bits, mapped, palette&, map_first + map_length)? orelse return dropped(a, image mut&, .{ .corrupt = "a TGA pixel outside its palette"& });
+            p = value(bytes, at, bits, grey, alpha_bits, mapped, palette)? orelse return dropped(a, image mut&, .{ .corrupt = "a TGA pixel outside its palette"& });
             at += step;
             if raw > 0 { raw -= 1 }
         }
@@ -153,17 +157,18 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
         image.pixels[ty * w + tx]* = p;
         if p.a != 0 { any_alpha = true }
     }
-    // files with only 0s for opacity mean opaque
-    if !any_alpha {
+    // a header without opacity bits, and only 0s where they would be: opaque.
+    // (A header with them is believed: games ship pictures not to be seen.)
+    if !any_alpha and alpha_bits == 0 {
         for q: in image.pixels { q*.a = 255 }
     }
     return image;
 };
 
-value := proc(bytes: *[]u8, at: usize, bits: u32, grey: bool, alpha_bits: u32, mapped: bool, palette: *[65536]Rgba, known: usize) -> ?Rgba {
+value := proc(bytes: *[]u8, at: usize, bits: u32, grey: bool, alpha_bits: u32, mapped: bool, palette: *[]Rgba) -> ?Rgba {
     if mapped {
         index := usize.from(bytes[at]*) if bits == 8 else usize.from(le16(bytes, at));
-        if index >= known { return null }
+        if index >= palette.len { return null }
         return palette[index]*;
     }
     return pixel(bytes, at, bits, grey, alpha_bits);

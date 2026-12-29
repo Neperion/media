@@ -89,9 +89,13 @@ Node := struct {
     right: u32,
 };
 
+// Room for package-merge's nodes, by level (too much for a thread's
+// stack: `deflate` allocates it).
+Levels := struct { nodes: [16][MAX_SYMBOLS * 2]Node };
+
 // The lengths of an optimal code with none longer than `limit`, for
-// `freqs` (package-merge), then its canonical bits.
-Code.build := proc(this: *mut Self, freqs: *[]u32, limit: u32) {
+// `freqs` (package-merge, working in `room`), then its canonical bits.
+Code.build := proc(this: *mut Self, freqs: *[]u32, limit: u32, room: *mut Levels) {
     n := freqs.len;
     for i: in 0..MAX_SYMBOLS {
         this*.lengths[i] = 0;
@@ -124,9 +128,8 @@ Code.build := proc(this: *mut Self, freqs: *[]u32, limit: u32) {
     }
     // levels from the longest length up: each the leaves merged with the
     // pairs of the level before
-    static levels: [16][MAX_SYMBOLS * 2]Node = undefined;
     sizes: [16]usize = [0].repeat(16);
-    for i: in 0..count { levels[0][i] = leaves[i] }
+    for i: in 0..count { room*.nodes[0][i] = leaves[i] }
     sizes[0] = count;
     for level: in 1..usize.from(limit) {
         below := sizes[level - 1];
@@ -139,15 +142,15 @@ Code.build := proc(this: *mut Self, freqs: *[]u32, limit: u32) {
             if pi == pairs {
                 take_leaf = true;
             } else if li < count {
-                pw := levels[level - 1][pi * 2].weight + levels[level - 1][pi * 2 + 1].weight;
+                pw := room*.nodes[level - 1][pi * 2].weight + room*.nodes[level - 1][pi * 2 + 1].weight;
                 take_leaf = leaves[li].weight <= pw;
             }
             if take_leaf {
-                levels[level][k] = leaves[li];
+                room*.nodes[level][k] = leaves[li];
                 li += 1;
             } else {
-                pw := levels[level - 1][pi * 2].weight + levels[level - 1][pi * 2 + 1].weight;
-                levels[level][k] = .{ .weight = pw, .leaf = -1, .left = u32.truncate(pi * 2), .right = u32.truncate(pi * 2 + 1) };
+                pw := room*.nodes[level - 1][pi * 2].weight + room*.nodes[level - 1][pi * 2 + 1].weight;
+                room*.nodes[level][k] = .{ .weight = pw, .leaf = -1, .left = u32.truncate(pi * 2), .right = u32.truncate(pi * 2 + 1) };
                 pi += 1;
             }
             k += 1;
@@ -157,7 +160,7 @@ Code.build := proc(this: *mut Self, freqs: *[]u32, limit: u32) {
     // the first 2n - 2 nodes of the last level: each leaf in them, however
     // deep, adds one to its symbol's length
     top := usize.from(limit) - 1;
-    for i: in 0..std.math.min(2 * count - 2, sizes[top]) { this.count_leaves(levels&[0..], top, u32.truncate(i)) }
+    for i: in 0..std.math.min(2 * count - 2, sizes[top]) { this.count_leaves(room*.nodes&[0..], top, u32.truncate(i)) }
     this.assign(n);
 };
 
@@ -191,7 +194,10 @@ Code.assign := proc(this: *mut Self, n: usize) {
     }
 };
 
-// The fixed codes (RFC 1951 3.2.6).
+// The fixed codes (RFC 1951 3.2.6), made at compile time too.
+FIXED_LITERALS := fixed_literals();
+FIXED_DISTANCES := fixed_distances();
+
 fixed_literals := proc() -> Code {
     c := Code{ };
     for i: in 0..288 { c.lengths[i] = 8 if i < 144 else 9 if i < 256 else 7 if i < 280 else 8 }
@@ -207,25 +213,30 @@ fixed_distances := proc() -> Code {
 };
 
 // Codes by length, and by distance (1..256 directly, beyond by 128s).
-static LENGTH_CODES: [259]u8 = undefined;
-static DIST_NEAR: [257]u8 = undefined;
-static DIST_FAR: [257]u8 = undefined;
-static codes_ready: bool = false;
+// Made at compile time, so that every thread can read them.
+LENGTH_CODES: [259]u8 = length_codes();
+DIST_NEAR: [257]u8 = dist_codes(1, 0, 1);
+DIST_FAR: [257]u8 = dist_codes(128, 1, 2);
 
-make_codes := proc() {
-    for length: in 3..259 {
+length_codes := proc() -> [259]u8 {
+    out: [259]u8 = [0].repeat(259);
+    for length: usize in 3..259 {
         k: usize = 0;
         while k < 28 and usize.from(LENGTH_BASE[k + 1]) <= length { k += 1 }
-        LENGTH_CODES[length] = u8.truncate(k);
+        out[length] = u8.truncate(k);
     }
-    slow := proc(distance: usize) -> u8 {
+    return out;
+};
+
+// At `i`, from `first` on: the code of distance `i * step + offset`.
+dist_codes := proc(step: usize, offset: usize, first: usize) -> [257]u8 {
+    out: [257]u8 = [0].repeat(257);
+    for i: usize in first..257 {
         k: usize = 0;
-        while k < 29 and usize.from(DIST_BASE[k + 1]) <= distance { k += 1 }
-        return u8.truncate(k);
-    };
-    for d: in 1..257 { DIST_NEAR[d] = slow(d) }
-    for i: in 2..257 { DIST_FAR[i] = slow(i * 128 + 1) }
-    codes_ready = true;
+        while k < 29 and usize.from(DIST_BASE[k + 1]) <= i * step + offset { k += 1 }
+        out[i] = u8.truncate(k);
+    }
+    return out;
 };
 
 length_code := proc(length: usize) -> usize {
@@ -249,7 +260,7 @@ Block := struct {
 };
 
 // Writes the block in the smallest of its three forms.
-write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool) {
+write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool, room: *mut Levels) {
     lit_freq: [286]u32 = [0].repeat(286);
     dist_freq: [30]u32 = [0].repeat(30);
     for s: in block*.symbols.elems {
@@ -261,10 +272,10 @@ write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool) {
         }
     }
     lit_freq[256] = 1;
-    static lit: Code = undefined;
-    static dist: Code = undefined;
-    lit mut&.build(lit_freq&[0..], 15);
-    dist mut&.build(dist_freq&[0..], 15);
+    lit := Code{ };
+    dist := Code{ };
+    lit mut&.build(lit_freq&[0..], 15, room);
+    dist mut&.build(dist_freq&[0..], 15, room);
     // the lengths, run-length coded with 16/17/18
     hlit: usize = 286;
     while hlit > 257 and lit.lengths[hlit - 1] == 0 { hlit -= 1 }
@@ -316,7 +327,7 @@ write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool) {
         i = j;
     }
     cl := Code{ };
-    cl mut&.build(cl_freq&[0..], 7);
+    cl mut&.build(cl_freq&[0..], 7, room);
     hclen: usize = 19;
     while hclen > 4 and cl.lengths[usize.from(CL_ORDER[hclen - 1])] == 0 { hclen -= 1 }
     // sizes in bits
@@ -338,15 +349,7 @@ write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool) {
         dynamic += u64.from(cl.lengths[usize.from(r*.length)]);
         if r*.length == 16 { dynamic += 2 } else if r*.length == 17 { dynamic += 3 } else if r*.length == 18 { dynamic += 7 }
     }
-    static fixed_lit: Code = undefined;
-    static fixed_dist: Code = undefined;
-    static fixed_ready: bool = false;
-    if !fixed_ready {
-        fixed_lit = fixed_literals();
-        fixed_dist = fixed_distances();
-        fixed_ready = true;
-    }
-    fixed := 3 + extra_bits(fixed_lit&, fixed_dist&, block*.symbols.elems);
+    fixed := 3 + extra_bits(FIXED_LITERALS&, FIXED_DISTANCES&, block*.symbols.elems);
     raw := block*.end - block*.start;
     stored := u64.from(raw) * 8 + u64.from(std.math.max((raw + 65534) / 65535, 1)) * 40 + 8;
     if stored <= fixed and stored <= dynamic {
@@ -369,8 +372,8 @@ write_block := proc(out: *mut Bits, data: *[]u8, block: *Block, last: bool) {
     }
     use_fixed := fixed <= dynamic;
     out.put((u32.from(1) if last else 0) | (u32.from(2) if use_fixed else 4), 3);
-    lc := fixed_lit& if use_fixed else lit&;
-    dc := fixed_dist& if use_fixed else dist&;
+    lc := FIXED_LITERALS& if use_fixed else lit&;
+    dc := FIXED_DISTANCES& if use_fixed else dist&;
     if !use_fixed {
         out.put(u32.truncate(hlit - 257), 5);
         out.put(u32.truncate(hdist - 1), 5);
@@ -418,7 +421,6 @@ match_length := proc(data: *[]u8, a: usize, b: usize, limit: usize) -> usize {
 
 // The raw DEFLATE stream of `data`, allocated with `a`; null when out of memory.
 deflate := proc(a: Allocator, data: *[]u8, level: Level) -> ?*mut []u8 {
-    if !codes_ready { make_codes() }
     // zlib's levels 1, 6 and 9 (less of the chain at 9): links followed,
     // the match long enough to stop looking, the longest one still
     // checked against the next byte's, and the one after which only a
@@ -448,6 +450,8 @@ deflate := proc(a: Allocator, data: *[]u8, level: Level) -> ?*mut []u8 {
     prev := a.alloc(i32, WINDOW).ok orelse return null;
     defer a.free(prev);
     for h: in head { h* = -1 }
+    room := a.create(Levels).ok orelse return null;
+    defer a.destroy(room);
     block := Block{ };
     defer block.symbols mut&.drop(a);
     insert := proc(data: *[]u8, head: *mut []i32, prev: *mut []i32, i: usize) {
@@ -504,7 +508,7 @@ deflate := proc(a: Allocator, data: *[]u8, level: Level) -> ?*mut []u8 {
                     i += m[0] - 1;
                     if block.symbols.elems.len >= BLOCK_SYMBOLS {
                         block.end = i;
-                        write_block(out mut&, data, block&, false);
+                        write_block(out mut&, data, block&, false, room);
                         block.symbols mut&.clear();
                         block.start = i;
                     }
@@ -521,13 +525,13 @@ deflate := proc(a: Allocator, data: *[]u8, level: Level) -> ?*mut []u8 {
         }
         if block.symbols.elems.len >= BLOCK_SYMBOLS {
             block.end = i;
-            write_block(out mut&, data, block&, false);
+            write_block(out mut&, data, block&, false, room);
             block.symbols mut&.clear();
             block.start = i;
         }
     }
     block.end = data.len;
-    write_block(out mut&, data, block&, true);
+    write_block(out mut&, data, block&, true, room);
     out mut&.flush();
     if !out.ok {
         out.out mut&.drop(a);

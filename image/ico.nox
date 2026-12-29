@@ -92,7 +92,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
 // The picture nearest `side` pixels across (the smallest at least that
 // large, else the largest); 0: the largest.
 decode_icon := proc(a: Allocator, bytes: *[]u8, side: u32) -> Result(ImageError, Icon) {
-    static list: [256]Entry = undefined;
+    list: [256]Entry = undefined;
     count := std.math.min(try entries(bytes, list mut&), 256);
     pick: usize = 0;
     for i: in 1..count {
@@ -138,7 +138,7 @@ write := proc(a: Allocator, images: *[]Image, kind: u32, hot_x: u32, hot_y: u32)
     if images.len == 0 or images.len > 255 {
         return .{ .unsupported = "an icon file needs 1 to 255 pictures"& };
     }
-    static files: [255]*mut []u8 = undefined;
+    files: [255]*mut []u8 = undefined;
     made: usize = 0;
     defer for f: in files&[0..made] { a.free(f*) };
     total := 6 + images.len * 16;

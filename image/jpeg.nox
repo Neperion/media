@@ -2,13 +2,19 @@
 // RGB, CMYK and YCCK (Adobe's), any chroma subsampling, restart markers;
 // turned upright as its EXIF orientation says (as browsers show it).
 // Chroma is upsampled smoothly (bilinear), as libjpeg's "fancy" way does.
-// Not read: arithmetic coding, lossless and 12-bit JPEGs (rare).
+// A file cut short is read as far as it goes. Not read: arithmetic coding,
+// lossless and 12-bit JPEGs (rare). Written: baseline, grey or YCbCr.
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
 
 export {
     decode,
+    decode_whole,
+    encode,
+    encode_with,
+    Options,
+    Chroma,
 }
 
 Image := types.Image;
@@ -70,21 +76,29 @@ Huffman.build := proc(this: *mut Self, counts: *[16]u8, values: *[]u8) -> bool {
     return true;
 };
 
-// The entropy-coded bits, 0xFF00 read as 0xFF; at a marker the bits run
-// out (zeros follow) and `marker` says which.
+// The entropy-coded bits, 0xFF00 read as 0xFF; at a marker, or the end of
+// the file, the bits run out: zeros follow, and `marker` says which it was
+// (the end marker for a file without one).
 Bits := struct {
     bytes: *[]u8,
     at: usize,
     acc: u32 = 0,                   // the next bits, from the top
     count: u32 = 0,
+    padding: u32 = 0,               // how many zeros were put after the last real bit
     marker: u8 = 0,
     ok: bool = true,
+};
+
+// Whether bits were read past the last real one.
+Bits.spent := proc(this: *Self) -> bool {
+    return this*.padding > this*.count;
 };
 
 Bits.fill := proc(this: *mut Self) {
     while this*.count <= 24 {
         b: u32 = 0;
-        if this*.marker == 0 and this*.at < this*.bytes.len {
+        if this*.marker == 0 and this*.at >= this*.bytes.len { this*.marker = 0xd9 }
+        if this*.marker == 0 {
             b = u32.from(this*.bytes[this*.at]*);
             if b == 0xff {
                 next: u8 = this*.bytes[this*.at + 1]* if this*.at + 1 < this*.bytes.len else 0xd9;
@@ -102,6 +116,7 @@ Bits.fill := proc(this: *mut Self) {
                 this*.at += 1;
             }
         }
+        if this*.marker != 0 { this*.padding += 8 }
         this*.acc |= b << (24 - this*.count);
         this*.count += 8;
     }
@@ -157,21 +172,26 @@ Bits.decode := proc(this: *mut Self, h: *Huffman) -> u8 {
     return 0;
 };
 
-// After a restart interval: the RSTn marker, then fresh bits.
+// After a restart interval: the RSTn marker, then fresh bits. False when
+// another marker is there; the end of the picture leaves the bits spent.
 Bits.restart := proc(this: *mut Self) -> bool {
-    this*.acc = 0;
-    this*.count = 0;
     if this*.marker == 0 {
         // (the marker not reached yet: look for it)
         while this*.at + 1 < this*.bytes.len and !(this*.bytes[this*.at]* == 0xff and this*.bytes[this*.at + 1]* >= 0xd0 and this*.bytes[this*.at + 1]* <= 0xd7) {
             this*.at += 1;
         }
-        if this*.at + 1 >= this*.bytes.len { return false }
-        this*.marker = this*.bytes[this*.at + 1]*;
+        this*.marker = this*.bytes[this*.at + 1]* if this*.at + 1 < this*.bytes.len else 0xd9;
+    }
+    this*.acc = 0;
+    this*.count = 0;
+    if this*.marker == 0xd9 {
+        this*.padding = 1;
+        return true;
     }
     if this*.marker < 0xd0 or this*.marker > 0xd7 { return false }
     this*.at += 2;
     this*.marker = 0;
+    this*.padding = 0;
     return true;
 };
 
@@ -211,6 +231,8 @@ Decoder := struct {
     orientation: u8 = 1,            // EXIF's (1: upright)
     eob_run: u32 = 0,
     tabled: bool = false,           // a DHT came (Motion JPEG's frames leave them out)
+    scanned: bool = false,          // a scan came: a file that ends now has a picture
+    cut: bool = false,              // a scan's data ended before its picture did
 };
 
 // JPEG's example Huffman tables (Annex K.3: luminance DC and AC, then
@@ -256,27 +278,43 @@ big16 := proc(b: *[]u8, at: usize) -> usize {
     return usize.from(b[at]*) << 8 | usize.from(b[at + 1]*);
 };
 
-// Reads a JPEG picture; `drop` it with the same allocator.
+// Reads a JPEG picture; `drop` it with the same allocator. A file that ends
+// too soon, once its picture has begun, gives what came: the rest is grey
+// (or, progressive, coarser), as libjpeg does.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    return read(a, bytes, false);
+};
+
+// `decode`, but `.truncated` for a file that is cut short, wherever that is
+// (for a camera's pictures: the next one is better than half of this one).
+decode_whole := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+    return read(a, bytes, true);
+};
+
+read := proc(a: Allocator, bytes: *[]u8, whole: bool) -> Result(ImageError, Image) {
     if bytes.len < 4 or bytes[0]* != 0xff or bytes[1]* != 0xd8 {
         return .unknown_format;
     }
     d := Decoder{ .a = a, .bytes = bytes };
     defer d mut&.drop();
     at: usize = 2;
+    ended := false;
     while true {
         // the next marker (fill bytes before it allowed)
-        if at + 2 > bytes.len { return .truncated }
+        while at + 1 < bytes.len and bytes[at]* == 0xff and bytes[at + 1]* == 0xff { at += 1 }
+        if at + 2 > bytes.len { break }
         if bytes[at]* != 0xff { return .{ .corrupt = "a JPEG marker was expected"& } }
-        while at + 1 < bytes.len and bytes[at + 1]* == 0xff { at += 1 }
-        if at + 2 > bytes.len { return .truncated }
         marker := bytes[at + 1]*;
         at += 2;
-        if marker == 0xd9 { break }                             // EOI
+        if marker == 0xd9 {                                     // EOI
+            ended = true;
+            break;
+        }
         if marker >= 0xd0 and marker <= 0xd7 { continue }       // a stray RSTn
-        if at + 2 > bytes.len { return .truncated }
+        if at + 2 > bytes.len { break }
         length := big16(bytes, at);
-        if length < 2 or at + length > bytes.len { return .truncated }
+        if length < 2 { return .{ .corrupt = "a JPEG segment shorter than its length"& } }
+        if at + length > bytes.len { break }
         body := bytes[at + 2..at + length];
         at += length;
         switch marker {
@@ -299,6 +337,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
                     d.tabled = true;
                 }
                 at = try d mut&.scan(body, at);
+                d.scanned = true;
             }
             0xe0 do { if body.starts_with("JFIF\x00"&) { d.jfif = true } }
             0xe1 do { if body.starts_with("Exif\x00\x00"&) { d.orientation = exif_orientation(body[6..]) } }
@@ -306,7 +345,7 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
             else { }
         }
     }
-    if !d.framed { return .truncated }
+    if !d.scanned or (whole and (d.cut or !ended)) { return .truncated }
     d mut&.finish();
     image := try d&.colours();
     return orient(a, image, d.orientation);
@@ -319,10 +358,11 @@ Decoder.frame := proc(this: *mut Self, body: *[]u8, progressive: bool) -> Result
     if body[0]* != 8 { return .{ .unsupported = "a JPEG with other than 8-bit samples"& } }
     this*.height = u32.truncate(big16(body, 1));
     this*.width = u32.truncate(big16(body, 3));
-    this*.count = usize.from(body[5]*);
     this*.progressive = progressive;
     if this*.width == 0 or this*.height == 0 { return .{ .unsupported = "a JPEG whose height comes later (DNL)"& } }
-    if this*.count != 1 and this*.count != 3 and this*.count != 4 { return .{ .unsupported = "a JPEG with that many colour components"& } }
+    count := usize.from(body[5]*);
+    if count != 1 and count != 3 and count != 4 { return .{ .unsupported = "a JPEG with that many colour components"& } }
+    this*.count = count;            // (only now: `drop` goes by it)
     if body.len < 6 + this*.count * 3 { return .truncated }
     if u64.from(this*.width) * u64.from(this*.height) > 1 << 28 { return .too_large }
     for i: in 0..this*.count {
@@ -444,6 +484,11 @@ Decoder.scan := proc(this: *mut Self, body: *[]u8, at: usize) -> Result(ImageErr
                 for c: in this*.comps mut&[0..this*.count] { c*.dc = 0 }
                 this*.eob_run = 0;
             }
+            done += 1;
+            if bits&.spent() {              // cut short: nothing for this one
+                this*.cut = true;
+                continue;
+            }
             for i: in 0..n {
                 c := this*.comps[which[i]] mut&;
                 if single {
@@ -456,8 +501,11 @@ Decoder.scan := proc(this: *mut Self, body: *[]u8, at: usize) -> Result(ImageErr
                     }
                 }
             }
+            if bits&.spent() {
+                this*.cut = true;
+                bits.ok = true;             // (or the zeros after the end made no sense)
+            }
             if !bits.ok { return .{ .corrupt = "a JPEG with damaged coded data"& } }
-            done += 1;
         }
     }
     // the next marker
@@ -825,4 +873,299 @@ orient := proc(a: Allocator, image: Image, orientation: u8) -> Result(ImageError
 dropped := proc(a: Allocator, image: *mut Image) -> ImageError {
     image.drop(a);
     return .out_of_memory;
+};
+
+// ------------------------------------------------------------ writing
+
+// How finely a written picture keeps its colours: `.half` the width and
+// height of its brightness (4:2:0, as photos usually are), or `.full`
+// (4:4:4: coloured edges and text stay sharp, in a bigger file).
+Chroma := union { half:, full: };
+
+// `quality` as libjpeg's, 1 to 100 (75 is its default; past 95 files grow
+// a lot for little).
+Options := struct { quality: u32 = 90, chroma: Chroma = .half };
+
+// JPEG's example quantization tables (Annex K.1), brightness's and the
+// colours', in natural order.
+LUMA_QUANT: [64]u8 = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+];
+CHROMA_QUANT: [64]u8 = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+];
+
+// A table's codes, by value: the bits, and how many above bit 16.
+Codes := struct { of: [256]u32 = [0].repeat(256) };
+
+// Those of STANDARD_TABLES' table at `at`; where the next one starts.
+Codes.standard := proc(this: *mut Self, at: usize) -> usize {
+    code: u32 = 0;
+    k := at + 17;
+    for len: u32 in 1..17 {
+        for _ in 0..usize.from(STANDARD_TABLES[at + usize.from(len)]) {
+            this*.of[usize.from(STANDARD_TABLES[k])] = len << 16 | code;
+            code += 1;
+            k += 1;
+        }
+        code <<= 1;
+    }
+    return k;
+};
+
+// One kind of block, brightness's or the colours': its table as the file
+// has it, what `transform`'s frequencies are multiplied with, and its codes.
+Kind := struct {
+    quant: [64]u8 = [0].repeat(64),
+    scale: [64]f32 = [0.0].repeat(64),
+    dc: Codes = .{ },
+    ac: Codes = .{ },
+};
+
+// How much too big `transform` leaves each row and column.
+TRANSFORM_SCALE: [8]f32 = [1.0, 1.387039845, 1.306562965, 1.175875602, 1.0, 0.785694958, 0.541196100, 0.275899379];
+
+// `table` at `quality`, as libjpeg scales it: 50 leaves it, 100 is all ones.
+Kind.set := proc(this: *mut Self, table: *[64]u8, quality: u32) {
+    q := std.math.clamp(quality, 1, 100);
+    percent := 5000 / q if q < 50 else 200 - 2 * q;
+    for t: in table, i: in 0.. {
+        v := std.math.clamp((u32.from(t*) * percent + 50) / 100, 1, 255);
+        this*.quant[i] = u8.truncate(v);
+        this*.scale[i] = 1.0 / (f32.from(v) * TRANSFORM_SCALE[i / 8] * TRANSFORM_SCALE[i % 8] * 8.0);
+    }
+};
+
+// The file as it is written: the bits, most significant first, and a 0
+// byte after each 0xFF of theirs, so that it isn't read as a marker.
+Writer := struct {
+    a: Allocator,
+    out: List(u8) = .{ },
+    acc: u64 = 0,
+    count: u32 = 0,
+};
+
+// The low `n` bits of `v` (which has no others). There is room for them.
+Writer.bits := proc(this: *mut Self, v: u32, n: u32) {
+    this*.acc = this*.acc << n | u64.from(v);
+    this*.count += n;
+    if this*.count < 32 { return }
+    at := this*.out.elems.len;
+    to := this*.out.elems.ptr[0..this*.out.capacity];
+    while this*.count >= 8 {
+        this*.count -= 8;
+        b := u8.truncate(this*.acc >> this*.count);
+        to[at]* = b;
+        at += 1;
+        if b == 0xff {
+            to[at]* = 0;
+            at += 1;
+        }
+    }
+    this*.out.elems = this*.out.elems.ptr[0..at];
+};
+
+// How many bits a coefficient's size takes, and the bits themselves (v, or
+// v - 1 below 0): what `Bits.signed` reads.
+sized := proc(v: i32) -> (u32, u32) {
+    n := 32 - std.math.clz(u32.bitcast(-v if v < 0 else v));
+    return (n, u32.bitcast(v - 1 if v < 0 else v) & ((u32.from(1) << n) - 1));
+};
+
+// The most bytes a block takes: 64 coefficients of 27 bits, each byte an
+// 0xFF with its 0, and the bits left from the last.
+BLOCK_MOST: usize = 448;
+
+// A block: transformed, quantized, coded. `dc` is the last one's.
+Writer.block := proc(this: *mut Self, block: *mut [64]f32, kind: *Kind, dc: *mut i32) -> Result(ImageError) {
+    if this*.out mut&.reserve(this*.a, BLOCK_MOST) == .err { return .out_of_memory }
+    transform(block);
+    co: [64]i32 = undefined;
+    for k: in 0..64 {
+        // (to the nearest: the number is above 0 when it is cut)
+        co[k] = i32.from(block*[k] * kind*.scale[k] + 16384.5) - 16384;
+    }
+    (n:, bits:) = sized(co[0] - dc*);
+    dc* = co[0];
+    code := kind*.dc.of[usize.from(n)];
+    this.bits((code & 0xffff) << n | bits, (code >> 16) + n);
+    zeros: u32 = 0;
+    for k: in 1..64 {
+        v := co[usize.from(ZIGZAG[k])];
+        if v == 0 {
+            zeros += 1;
+            continue;
+        }
+        while zeros > 15 {
+            this.bits(kind*.ac.of[0xf0] & 0xffff, kind*.ac.of[0xf0] >> 16);         // sixteen
+            zeros -= 16;
+        }
+        (n:, bits:) = sized(v);
+        code := kind*.ac.of[usize.from(zeros << 4 | n)];
+        this.bits((code & 0xffff) << n | bits, (code >> 16) + n);
+        zeros = 0;
+    }
+    if zeros > 0 { this.bits(kind*.ac.of[0] & 0xffff, kind*.ac.of[0] >> 16) }     // only zeros left
+    return .ok;
+};
+
+// The DCT (Arai, Agui and Nakajima's, as libjpeg's float one): rows, then
+// columns. TRANSFORM_SCALE says what is left to divide by.
+transform := proc(v: *mut [64]f32) {
+    for i: in 0..8 { transform_8(v, i * 8, 1) }
+    for i: in 0..8 { transform_8(v, i, 8) }
+};
+
+transform_8 := proc(v: *mut [64]f32, at: usize, step: usize) {
+    s0 := v*[at] + v*[at + 7 * step];
+    d0 := v*[at] - v*[at + 7 * step];
+    s1 := v*[at + step] + v*[at + 6 * step];
+    d1 := v*[at + step] - v*[at + 6 * step];
+    s2 := v*[at + 2 * step] + v*[at + 5 * step];
+    d2 := v*[at + 2 * step] - v*[at + 5 * step];
+    s3 := v*[at + 3 * step] + v*[at + 4 * step];
+    d3 := v*[at + 3 * step] - v*[at + 4 * step];
+    e0 := s0 + s3;
+    e3 := s0 - s3;
+    e1 := s1 + s2;
+    e2 := (s1 - s2 + e3) * 0.707106781;
+    v*[at] = e0 + e1;
+    v*[at + 4 * step] = e0 - e1;
+    v*[at + 2 * step] = e3 + e2;
+    v*[at + 6 * step] = e3 - e2;
+    o0 := d3 + d2;
+    o1 := (d2 + d1) * 0.707106781;
+    o2 := d1 + d0;
+    o3 := (o0 - o2) * 0.382683433;
+    low := 0.541196100 * o0 + o3;
+    high := 1.306562965 * o2 + o3;
+    near := d0 + o1;
+    far := d0 - o1;
+    v*[at + 5 * step] = far + low;
+    v*[at + 3 * step] = far - low;
+    v*[at + step] = near + high;
+    v*[at + 7 * step] = near - high;
+};
+
+// The picture as a baseline JPEG at quality 90, allocated with `a`.
+encode := proc(a: Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
+    return encode_with(a, image, .{ });
+};
+
+// JPEG has no opacity: it is left out, whatever the colours under it. A
+// picture whose pixels are all grey is written without colours.
+encode_with := proc(a: Allocator, image: *Image, options: Options) -> Result(ImageError, *mut []u8) {
+    if image*.width == 0 or image*.height == 0 or image*.width > 65535 or image*.height > 65535 {
+        return .{ .unsupported = "JPEG pictures are 1 to 65535 pixels across"& };
+    }
+    grey := true;
+    for p: in image*.pixels { grey = grey and p*.r == p*.g and p*.g == p*.b }
+    half := !grey and options.chroma == .half;
+    w := Writer{ .a = a };
+    @failed defer w.out mut&.drop(a);
+    luma: Kind = .{ };
+    chroma: Kind = .{ };
+    luma mut&.set(LUMA_QUANT&, options.quality);
+    chroma mut&.set(CHROMA_QUANT&, options.quality);
+    colours := luma.ac mut&.standard(luma.dc mut&.standard(0));     // (where their tables start)
+    _ = chroma.ac mut&.standard(chroma.dc mut&.standard(colours));
+    if w mut&.header(image, luma.quant&, chroma.quant&, grey, half, STANDARD_TABLES&[0..(colours if grey else 416)]) == .err { return .out_of_memory }
+
+    // the picture in rows of units: a block each of Y, Cb and Cr, or with
+    // the colours at half size four of Y and one each. Past the picture's
+    // edges its last pixels repeat.
+    side: usize = 16 if half else 8;
+    width := usize.from(image*.width);
+    height := usize.from(image*.height);
+    wide := (width + side - 1) / side * side;
+    all := a.alloc(f32, wide * side * 3).ok orelse return .out_of_memory;
+    defer a.free(all);
+    ys := all[0..wide * side];
+    cbs := all[wide * side..wide * side * 2];
+    crs := all[wide * side * 2..];
+    dcs: [3]i32 = [0, 0, 0];
+    block: [64]f32 = undefined;
+    top: usize = 0;
+    while top < height {
+        for y: in 0..side {
+            row := image*.pixels[std.math.min(top + y, height - 1) * width..];
+            for x: in 0..wide {
+                p := row[std.math.min(x, width - 1)]*;
+                r := f32.from(p.r);
+                g := f32.from(p.g);
+                b := f32.from(p.b);
+                at := y * wide + x;
+                ys[at]* = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                if !grey {
+                    cbs[at]* = -0.168735892 * r - 0.331264108 * g + 0.5 * b;
+                    crs[at]* = 0.5 * r - 0.418687589 * g - 0.081312411 * b;
+                }
+            }
+        }
+        left: usize = 0;
+        while left < wide {
+            for i: in 0..(4 if half else 1) {
+                from := (i / 2 * wide + i % 2) * 8 + left;
+                for k: in 0..64 { block[k] = ys[from + k / 8 * wide + k % 8]* }
+                try w mut&.block(block mut&, luma&, dcs mut&[0]);
+            }
+            for plane: in [cbs, crs], i: in 1.. {
+                if grey { break }
+                if half {
+                    for k: in 0..64 {
+                        at := left + k / 8 * 2 * wide + k % 8 * 2;
+                        block[k] = (plane[at]* + plane[at + 1]* + plane[at + wide]* + plane[at + wide + 1]*) * 0.25;
+                    }
+                } else {
+                    for k: in 0..64 { block[k] = plane[left + k / 8 * wide + k % 8]* }
+                }
+                try w mut&.block(block mut&, chroma&, dcs mut&[i]);
+            }
+            left += side;
+        }
+        top += side;
+    }
+    // the last bits, up to a whole byte with ones (put out by 32 at least)
+    if w.out mut&.reserve(a, 64) == .err { return .out_of_memory }
+    short := (8 - w.count % 8) % 8;
+    w mut&.bits((u32.from(1) << short) - 1, short);
+    while w.count > 0 {
+        w.count -= 8;
+        b := u8.truncate(w.acc >> w.count);
+        if w.out mut&.append(a, b) == .err { return .out_of_memory }
+        if b == 0xff and w.out mut&.append(a, 0) == .err { return .out_of_memory }
+    }
+    if w.out mut&.extend(a, "\xff\xd9"&) == .err { return .out_of_memory }
+    return w.out mut&.to_owned_slice(a).ok orelse return .out_of_memory;
+};
+
+// Everything before the coded data: a JFIF file's start, the quantization
+// tables, the size and how the components are sampled, the Huffman tables,
+// and the only scan's header.
+Writer.header := proc(this: *mut Self, image: *Image, luma: *[64]u8, chroma: *[64]u8, grey: bool, half: bool, codes: *[]u8) -> Result(AllocError) {
+    a := this*.a;
+    out := this*.out mut&;
+    n: u8 = 1 if grey else 3;
+    try out.extend(a, "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"&);
+    for table: in [luma, chroma], i: in 0.. {
+        if i == 1 and grey { break }
+        try out.extend(a, [0xff, 0xdb, 0, 67, u8.truncate(i)]&);
+        for k: in 0..64 { try out.append(a, table*[usize.from(ZIGZAG[k])]) }
+    }
+    w := image*.width;
+    h := image*.height;
+    try out.extend(a, [0xff, 0xc0, 0, 8 + 3 * n, 8, u8.truncate(h >> 8), u8.truncate(h), u8.truncate(w >> 8), u8.truncate(w), n]&);
+    try out.extend(a, [1, 0x22 if half else 0x11, 0]&);
+    if !grey { try out.extend(a, [2, 0x11, 1, 3, 0x11, 1]&) }
+    try out.extend(a, [0xff, 0xc4, u8.truncate((codes.len + 2) >> 8), u8.truncate(codes.len + 2)]&);
+    try out.extend(a, codes);
+    try out.extend(a, [0xff, 0xda, 0, 6 + 2 * n, n, 1, 0x00]&);
+    if !grey { try out.extend(a, [2, 0x11, 3, 0x11]&) }
+    return out.extend(a, [0, 63, 0]&);
 };

@@ -395,8 +395,7 @@ Decoder.macroblock := proc(this: *mut Self, br: *mut Bool, tokens: *mut Bool, mx
         }
     }
     // the coefficients
-    static coeffs: [384]i16 = undefined;
-    for c: in coeffs mut& { c* = 0 }
+    coeffs: [384]i16 = [0].repeat(384);
     codes: [24]u8 = [0].repeat(24);      // per block: 0 none, else a transform is needed
     any := false;
     if !skip {
