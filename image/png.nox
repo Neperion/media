@@ -331,11 +331,10 @@ encode_with := proc(a: Allocator, image: *Image, options: Options) -> Result(Ima
         grey = grey and p*.r == p*.g and p*.g == p*.b;
     }
     // the colours, while there are at most 256 (open addressing on 512 slots)
-    static palette: [256]Rgba = undefined;
-    static slots: [512]i16 = undefined;
+    palette: [256]Rgba = [.{ .r = 0, .g = 0, .b = 0, .a = 0 }].repeat(256);
+    slots: [512]i16 = [-1].repeat(512);
     colors: usize = 0;
     if !grey {
-        for s: in slots mut& { s* = -1 }
         for p: in image*.pixels {
             key := u32.from(p*.r) | u32.from(p*.g) << 8 | u32.from(p*.b) << 16 | u32.from(p*.a) << 24;
             h := usize.from(u32.wrapping.mul(key, 2654435761) >> 23);

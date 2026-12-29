@@ -208,15 +208,11 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     defer float mut&.drop(a);
     image := Image.new(a, float.width, float.height).ok orelse return .out_of_memory;
     // linear to sRGB through a table of 4096 steps
-    static table: [4097]u8 = undefined;
-    static ready: bool = false;
-    if !ready {
-        for v: in table mut&, i: in 0.. {
-            x := f64.from(i) / 4096.0;
-            s := x * 12.92 if x <= 0.0031308 else 1.055 * std.math.pow(x, 1.0 / 2.4) - 0.055;
-            v* = u8.from(std.math.clamp(s * 255.0 + 0.5, 0.0, 255.0));
-        }
-        ready = true;
+    table: [4097]u8 = undefined;
+    for v: in table mut&, i: in 0.. {
+        x := f64.from(i) / 4096.0;
+        s := x * 12.92 if x <= 0.0031308 else 1.055 * std.math.pow(x, 1.0 / 2.4) - 0.055;
+        v* = u8.from(std.math.clamp(s * 255.0 + 0.5, 0.0, 255.0));
     }
     for p: in image.pixels, i: in 0.. {
         level := proc(table: *[4097]u8, x: f32) -> u8 {

@@ -1,7 +1,7 @@
 // media.image: reads the files in tests/images/ (made by tests/make_images.py
 // with Pillow) and checks their pixels against the .rgba files beside
 // them (JPEG within 3 levels of libjpeg's; GIF every frame); every format
-// it writes written and read back.
+// it writes written and read back; all of it on several threads at once.
 std := import("std.nox");
 using std.prelude;
 image := import("../image.nox");
@@ -338,6 +338,79 @@ jpeg_writing := proc(a: std.mem.Allocator) -> bool {
     return ok;
 };
 
+// Reading and writing on several threads at once gives what it gives on
+// one: each thread does all of `Work`'s files over and over.
+Work := struct {
+    files: *[]*[]u8,
+    want: *[]u64,           // each picture's hash, and each written file's
+    a: std.mem.Allocator,
+};
+WRITERS: usize = 6;
+
+hash := proc(bytes: *[]u8) -> u64 {
+    h: u64 = 14695981039346656037;
+    for b: in bytes { h = u64.wrapping.mul(h ^ u64.from(b*), 1099511628211) }
+    return h;
+};
+
+write_as := proc(a: std.mem.Allocator, kind: usize, pic: *image.Image) -> Result(image.ImageError, *mut []u8) {
+    switch kind {
+        0 do { return image.png.encode(a, pic) }
+        1 do { return image.jpeg.encode(a, pic) }
+        2 do { return image.tga.encode(a, pic) }
+        3 do { return image.qoi.encode(a, pic) }
+        4 do { return image.bmp.encode(a, pic) }
+        else { return image.ico.encode(a, ([*]image.Image).from(pic)[0..1]) }
+    }
+};
+
+// What file `i` reads as; past the files, what a picture is written as.
+work_hash := proc(w: *Work, i: usize) -> u64 {
+    a := w*.a;
+    file := w*.files[i if i < w*.files.len else 0]*;
+    pic := image.decode(a, file).ok orelse return 1;
+    p := pic;
+    defer p mut&.drop(a);
+    if i < w*.files.len { return hash(([*]u8).from(p.pixels.ptr)[0..p.pixels.len * 4]) }
+    out := write_as(a, i - w*.files.len, p&).ok orelse return 2;
+    defer a.free(out);
+    return hash(out);
+};
+
+work_through := proc(w: *Work, first: usize, wrong: *mut usize) {
+    n := w*.want.len;
+    for round: in 0..12 {
+        for k: in 0..n {
+            i := (first + round + k) % n;
+            if work_hash(w, i) != w*.want[i]* { wrong* += 1 }
+        }
+    }
+};
+
+thread_checks := proc(a: std.mem.Allocator) -> bool {
+    names := ["photo.png"&, "pal.png"&, "photo_420.jpg"&, "photo_444_progressive.jpg"&, "still.gif"&, "anim.gif"&, "photo.qoi"&, "photo.bmp"&,
+        "photo_rle.tga"&, "small.tga"&, "gray.tga"&, "icon.ico"&, "icon_bmp.ico"&, "classic.ico"&, "bright.hdr"&, "flat.hdr"&,
+        "photo_lossless.webp"&, "big_lossless.webp"&, "alpha_lossless.webp"&, "photo_lossy.webp"&, "big_lossy.webp"&, "alpha_lossy.webp"&, "anim_lossy.webp"&];
+    files: [23]*[]u8 = undefined;
+    for name: in names, i: in 0.. {
+        path: [128]u8 = undefined;
+        files[i] = std.fs.read_file(std.Stream.blocking(), a, f"tests/images/{name}".write_to(path mut&).ok orelse return false).ok orelse return missing(name);
+    }
+    want: [23 + WRITERS]u64 = [0].repeat(23 + WRITERS);
+    work := Work{ .files = files&[0..], .want = want&[0..], .a = a };
+    for i: in 0..want.len { want[i] = work_hash(work&, i) }
+    wrong: [4]usize = [0, 0, 0, 0];
+    threads: [4]std.thread.Thread = undefined;
+    for i: in 0..4 {
+        threads[i] = std.thread.Thread.spawn(a, work_through, (work&, i * 7, wrong mut&[i])).ok orelse return false;
+    }
+    for i: in 0..4 { threads[i].join() }
+    all := wrong[0] + wrong[1] + wrong[2] + wrong[3];
+    println(f"on 4 threads at once: {all} of {want.len * 48} pictures and files wrong");
+    for f: in files { a.free(f) }
+    return all == 0;
+};
+
 main := proc() -> i32 {
     a := std.heap.allocator;
     names := ["photo"&, "alpha"&, "small"&];
@@ -448,6 +521,7 @@ main := proc() -> i32 {
     if !hdr_round(a) { failed += 1 }
     if !cut_checks(a) { failed += 1 }
     if !jpeg_writing(a) { failed += 1 }
+    if !thread_checks(a) { failed += 1 }
     // PNG in each colour layout
     big := image.Image.new(a, 320, 200).ok orelse return 1;
     defer big mut&.drop(a);

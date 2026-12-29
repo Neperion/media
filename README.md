@@ -892,6 +892,9 @@ small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .de
 photo := try image.jpeg.encode_with(a, pic&, .{ .quality = 75, .chroma = .full });  // jpeg.encode: 90 and .half
 ```
 
+Pictures can be read and written on any number of threads at once, each
+call with an allocator its thread may use.
+
 - PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
   and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
   the fixed codes or with its own, whichever is smallest), in the smallest
@@ -1236,8 +1239,8 @@ headless Chrome and keeps a picture of it.
   loops, HDR within 3 levels of the floats read in Python), JPEGs cut
   short against djpeg's pictures and at every byte, what the
   encoders write read back (PNG in each colour layout, JPEG at each size
-  around a unit, TGA, ICO and CUR hot spots, HDR within RGBE's precision)
-  (`tests/make_images.py` makes
+  around a unit, TGA, ICO and CUR hot spots, HDR within RGBE's precision),
+  and all of it on four threads at once (`tests/make_images.py` makes
   them; `--check` has Pillow read back what the test wrote).
 - `tests/xi2_test.nox`: XInput 2's device list and device events, as bytes made in the test
   (a pen, its eraser, a mouse; a pen's motion with valuators, a touch).
