@@ -1257,6 +1257,8 @@ headless Chrome and keeps a picture of it.
 - `tests/decoders_fuzz.nox`: damaged files for every decoder of media.image and
   media.sound: those one failed on before (`tests/testdata/fuzz/`), and with
   `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+- `tests/sizes_test.nox`: files whose sizes are made huge numbers, also where
+  a `usize` has 32 bits (`nox run --target wasm32-wasi`, with wasmtime).
 - `tests/text_test.nox`: the Go fonts and Inter's Latin letters (`tests/fonts/`, their
   licences beside them) against what fontTools reads (`tests/make_text_refs.py`):
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,

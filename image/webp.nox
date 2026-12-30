@@ -153,7 +153,7 @@ decode_frames := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Animatio
 
 decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageError, Animation) {
     if !looks_like(bytes) { return .unknown_format }
-    end := std.math.min(bytes.len, usize.from(le32(bytes, 4)) + 8);
+    end := usize.from(std.math.min(u64.from(bytes.len), u64.from(le32(bytes, 4)) + 8));
     file := bytes[0..end];
     at: usize = 12;
     first := chunk_at(file, at mut&)? orelse return .truncated;
