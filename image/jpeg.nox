@@ -15,6 +15,7 @@ export {
     encode_with,
     Options,
     Chroma,
+    exif_orientation,
 }
 
 Image := types.Image;

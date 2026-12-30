@@ -12,6 +12,7 @@ export {
     decode_float,
     encode_float,
     looks_like,
+    header,
 }
 
 Image := types.Image;
@@ -61,7 +62,11 @@ Rgbe := struct {
     bytes: *mut []u8,
 };
 
-read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
+// What the text before the pixels says: the size, which way the rows and
+// columns go, and where the pixels start.
+Header := struct { width: u32, height: u32, flip_y: bool, flip_x: bool, at: usize };
+
+header := proc(bytes: *[]u8) -> Result(ImageError, Header) {
     if !looks_like(bytes) {
         return .unknown_format;
     }
@@ -83,6 +88,7 @@ read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
     // the size: "-Y height +X width" (or + and - the other way)
     if at >= bytes.len { return .truncated }
     e := line_end(bytes, at);
+    if e == bytes.len { return .truncated }
     size_line := bytes[at..e];
     at = e + 1;
     parts: [4]*[]u8 = undefined;
@@ -105,8 +111,11 @@ read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
     width := number(parts[3])? orelse return .{ .corrupt = "an HDR size that isn't a number"& };
     if width == 0 or height == 0 { return .{ .corrupt = "an HDR picture with no pixels"& } }
     if u64.from(width) * u64.from(height) > 1 << 28 { return .too_large }
-    flip_y := parts[0].eq("+Y"&);
-    flip_x := parts[2].eq("-X"&);
+    return Header{ .width = width, .height = height, .flip_y = parts[0].eq("+Y"&), .flip_x = parts[2].eq("-X"&), .at = at };
+};
+
+read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
+    (width:, height:, flip_y:, flip_x:, at:) = try header(bytes);
     w := usize.from(width);
     h := usize.from(height);
     out := a.alloc(u8, w * h * 4).ok orelse return .out_of_memory;
