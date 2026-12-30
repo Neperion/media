@@ -23,10 +23,8 @@ Bits := struct {
     count: u32 = 0,             // bits in `cache`, at its top
 };
 
-Bits.read := proc(this: *mut Self, n: u32) -> Result(SoundError, u32) {
-    if n == 0 {
-        return 0;
-    }
+// At least `n` bits (up to 33) in `cache`.
+Bits.fill := proc(this: *mut Self, n: u32) -> Result(SoundError) {
     while this*.count < n {
         if this*.at >= this*.bytes.len {
             return .truncated;
@@ -35,19 +33,32 @@ Bits.read := proc(this: *mut Self, n: u32) -> Result(SoundError, u32) {
         this*.at += 1;
         this*.count += 8;
     }
+    return .ok;
+};
+
+// The next `n` bits (up to 32).
+Bits.read := proc(this: *mut Self, n: u32) -> Result(SoundError, u32) {
+    if n == 0 {
+        return 0;
+    }
+    try this.fill(n);
     v := u32.truncate(this*.cache >> u64.from(64 - n));
     this*.cache <<= u64.from(n);
     this*.count -= n;
     return v;
 };
 
-Bits.signed := proc(this: *mut Self, n: u32) -> Result(SoundError, i32) {
+// The next `n` bits as a signed number: up to 33, what a sample of the
+// side channel has in a 32-bit stream.
+Bits.signed := proc(this: *mut Self, n: u32) -> Result(SoundError, i64) {
     if n == 0 {
         return 0;
     }
-    v := try this.read(n);
-    shift := 32 - n;
-    return i32.bitcast(v << shift) >> i32.from(shift);
+    try this.fill(n);
+    v := i64.bitcast(this*.cache) >> i64.from(64 - n);
+    this*.cache <<= u64.from(n);
+    this*.count -= n;
+    return v;
 };
 
 // Zeros up to a 1, counted.
@@ -309,6 +320,15 @@ frame := proc(b: *mut Bits, info: Info, work: *mut []i64) -> Result(SoundError, 
 
 FIXED: [5][4]i64 = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]];
 
+TOO_LARGE := "a FLAC sample of more bits than its stream has"&;
+
+// Whether `v` is a signed number of `bits` bits. (Samples that do keep the
+// sums of a predictor far inside an i64.)
+fits := proc.inline(v: i64, bits: u32) -> bool {
+    top := v >> i64.from(bits - 1);
+    return top == 0 or top == -1;
+};
+
 subframe := proc(b: *mut Bits, bits: u32, out: *mut []i64) -> Result(SoundError) {
     _ = try b.read(1);
     kind := try b.read(6);
@@ -316,39 +336,44 @@ subframe := proc(b: *mut Bits, bits: u32, out: *mut []i64) -> Result(SoundError)
     if (try b.read(1)) == 1 {
         wasted = (try b.unary()) + 1;
     }
+    if wasted >= bits {
+        return .{ .corrupt = "a FLAC subframe with no bits left in its samples"& };
+    }
     width := bits - wasted;
     n := out.len;
     if kind == 0 {
-        v := i64.from(try b.signed(width));
+        v := try b.signed(width);
         for s: in out { s* = v }
     } else if kind == 1 {
-        for s: in out { s* = i64.from(try b.signed(width)) }
+        for s: in out { s* = try b.signed(width) }
     } else if kind >= 8 and kind <= 12 {
         order := usize.from(kind - 8);
         if order > n { return .{ .corrupt = "a FLAC predictor longer than its block"& } }
-        for k: in 0..order { out[k]* = i64.from(try b.signed(width)) }
+        for k: in 0..order { out[k]* = try b.signed(width) }
         try residual(b, order, out);
         c := FIXED[order];
         for k: in order..n {
             sum: i64 = 0;
             for j: in 0..order { sum += c[j] * out[k - 1 - j]* }
             out[k]* += sum;
+            if !fits(out[k]*, width) { return .{ .corrupt = TOO_LARGE } }
         }
     } else if kind >= 32 {
         order := usize.from(kind - 31);
         if order > n { return .{ .corrupt = "a FLAC predictor longer than its block"& } }
-        for k: in 0..order { out[k]* = i64.from(try b.signed(width)) }
+        for k: in 0..order { out[k]* = try b.signed(width) }
         precision := (try b.read(4)) + 1;
         if precision == 16 { return .{ .corrupt = "a FLAC predictor of invalid precision"& } }
         shift := try b.signed(5);
         if shift < 0 { return .{ .unsupported = "a FLAC predictor with a negative shift"& } }
         coefs: [32]i64 = [0].repeat(32);
-        for j: in 0..order { coefs[j] = i64.from(try b.signed(precision)) }
+        for j: in 0..order { coefs[j] = try b.signed(precision) }
         try residual(b, order, out);
         for k: in order..n {
             sum: i64 = 0;
             for j: in 0..order { sum += coefs[j] * out[k - 1 - j]* }
-            out[k]* += sum >> i64.from(shift);
+            out[k]* += sum >> shift;
+            if !fits(out[k]*, width) { return .{ .corrupt = TOO_LARGE } }
         }
     } else {
         return .{ .corrupt = "a FLAC subframe of a reserved kind"& };
@@ -380,12 +405,14 @@ residual := proc(b: *mut Bits, order: usize, out: *mut []i64) -> Result(SoundErr
         if param == escape {
             raw := try b.read(5);
             for _ in 0..count {
-                out[k]* = i64.from(try b.signed(raw));
+                out[k]* = try b.signed(raw);
                 k += 1;
             }
         } else {
+            most := u32.max >> param;           // (a residual fits in 32 bits)
             for _ in 0..count {
                 q := try b.unary();
+                if q > most { return .{ .corrupt = "a FLAC residual of more than 32 bits"& } }
                 r := try b.read(param);
                 v := u64.from(q) << u64.from(param) | u64.from(r);
                 out[k]* = i64.bitcast(v >> 1) ^ -i64.bitcast(v & 1);

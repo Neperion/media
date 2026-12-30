@@ -182,12 +182,13 @@ read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -
     lengths: [2328]u8 = undefined;          // 256 + 24 + 2048 at most
     for l: in lengths mut&[0..std.math.max(size, 256)] { l* = 0 }
     if bits.read(1) == 1 {
-        // simple: one or two symbols
+        // simple: one or two symbols (one past the alphabet counts for
+        // nothing, as in libwebp)
         two := bits.read(1) == 1;
         first := bits.read(1 + 7 * bits.read(1));
         lengths[usize.from(first)] = 1;
         if two { lengths[usize.from(bits.read(8))] = 1 }
-        return code.build(a, lengths&[0..std.math.max(size, 256)]);
+        return code.build(a, lengths&[0..size]);
     }
     // the lengths, Huffman coded
     cl_lengths: [19]u8 = [0].repeat(19);
