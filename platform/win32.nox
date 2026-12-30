@@ -228,6 +228,8 @@ extern "gdi32" DeleteObject: proc.callconv(.winapi)(object: Handle) -> i32;
 extern "gdi32" DeleteDC: proc.callconv(.winapi)(dc: Handle) -> i32;
 extern "user32" UpdateLayeredWindow: proc.callconv(.winapi)(hwnd: Handle, dst_dc: ?Handle, dst: ?*Point, size: *Point, src_dc: Handle, src: *Point, key: u32, blend: *Blend, flags: u32) -> i32;
 Blend := struct.ordered { op: u8, flags: u8, alpha: u8, format: u8 };
+extern "gdi32" StretchDIBits: proc.callconv(.winapi)(dc: Handle, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: [*]u8, info: *BitmapInfoHeader, usage: u32, rop: u32) -> i32;
+extern "gdi32" SetStretchBltMode: proc.callconv(.winapi)(dc: Handle, mode: i32) -> i32;
 extern "gdi32" SetDIBitsToDevice: proc.callconv(.winapi)(dc: Handle, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: [*]u8, info: *BitmapInfoHeader, usage: u32) -> i32;
 
 WM_SIZE: u32 = 0x0005;
@@ -1267,6 +1269,11 @@ Window.handle := proc(this: *Self) -> WindowHandle {
     return .{ .win32 = .{ .hinstance = this*.state*.instance, .hwnd = this*.state*.hwnd } };
 };
 
+// Shows a picture made on the processor: `pixels` holds `width` x
+// `height` colours, rows from the top, each 0xRRGGBB (the top byte is
+// ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
+// premultiplied). It fills the window: a picture of another size is
+// stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     hwnd := this*.state*.hwnd;
@@ -1288,13 +1295,22 @@ Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32)
         .clr_used = 0,
         .clr_important = 0,
     };
-    _ = SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, ([*]u8).from(pixels.ptr), info&, 0);
+    bits := ([*]u8).from(pixels.ptr);
+    area := this*.state*.area;
+    if area[0] == width and area[1] == height {
+        _ = SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, bits, info&, 0);
+    } else {
+        _ = SetStretchBltMode(dc, 3);           // COLORONCOLOR: the nearest pixel
+        _ = StretchDIBits(dc, 0, 0, i32.from(area[0]), i32.from(area[1]), 0, 0, i32.from(width), i32.from(height), bits, info&, 0, 0x00CC0020);     // SRCCOPY
+    }
     _ = ReleaseDC(hwnd, dc);
 };
 
 // A transparent window's picture: copied into a DIB section, which
 // UpdateLayeredWindow shows with its alpha (premultiplied, as given).
-present_layered := proc(s: *mut State, pixels: *[]u32, width: u32, height: u32) {
+present_layered := proc(s: *mut State, pixels: *[]u32, from_width: u32, from_height: u32) {
+    if from_width == 0 or from_height == 0 { return }
+    (width:, height:) = (s*.area[0], s*.area[1]);           // (the size given is the window's from then on)
     if width == 0 or height == 0 { return }
     if s*.layer_size[0] != width or s*.layer_size[1] != height or s*.layer_dc == null {
         drop_layer(s);
@@ -1326,7 +1342,11 @@ present_layered := proc(s: *mut State, pixels: *[]u32, width: u32, height: u32) 
     }
     to := s*.layer_bits? orelse return;
     count := usize.from(width) * usize.from(height);
-    std.mem.copy(to[0..count], pixels[0..count]);
+    if width == from_width and height == from_height {
+        std.mem.copy(to[0..count], pixels[0..count]);
+    } else {
+        types.stretch(pixels, from_width, from_height, to[0..count], width, height);
+    }
     size := Point{ .x = i32.from(width), .y = i32.from(height) };
     origin := Point{ .x = 0, .y = 0 };
     blend := Blend{ .op = 0, .flags = 0, .alpha = s*.alpha, .format = 1 };       // AC_SRC_OVER, AC_SRC_ALPHA

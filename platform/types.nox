@@ -5,6 +5,7 @@ std := import("std.nox");
 using std.prelude;
 
 export {
+    stretch,
     joined,
     Key,
     Button,
@@ -867,6 +868,17 @@ Event := union {
     fd_ready: i32,          // a file `Window.watch_fd` watches can be read (Linux)
     finger: FingerEvent,    // a finger on a touch screen came down, moved or lifted
     pen: PenEvent,          // a pen came near, touched, moved, pressed a button, or left
+};
+
+// `pixels` (`width` x `height`) stretched over `to` (`w` x `h`): the nearest
+// pixel for each.
+// Internal.
+stretch := proc(pixels: *[]u32, width: u32, height: u32, to: *mut []u32, w: u32, h: u32) {
+    for y: in 0..usize.from(h) {
+        from := y * usize.from(height) / usize.from(h) * usize.from(width);
+        row := to[y * usize.from(w)..(y + 1) * usize.from(w)];
+        for p: in row, x: in 0.. { p* = pixels[from + x * usize.from(width) / usize.from(w)]* }
+    }
 };
 
 // Whether `e` went into an event that a program hasn't looked at yet, when

@@ -2160,7 +2160,8 @@ Window.handle := proc(this: *Self) -> WindowHandle {
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
 // ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
-// premultiplied). It goes at the window's top left corner.
+// premultiplied). It fills the window: a picture of another size is
+// stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     conn := this*.conn;
@@ -2170,10 +2171,17 @@ Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32)
     }
     // a request is at most this many bytes: send bands of rows
     limit := usize.from(xcb_get_maximum_request_length(conn)) * 4 - 64;
-    row_bytes := usize.from(width) * 4;
-    if row_bytes == 0 or height == 0 {
+    if width == 0 or height == 0 { return }
+    (w:, h:) = (this*.area[0], this*.area[1]);
+    if (width != w or height != h) and w > 0 and h > 0 {
+        a := std.heap.allocator;
+        room := a.alloc(u32, usize.from(w) * usize.from(h)).ok orelse return;
+        defer a.free(room);
+        types.stretch(pixels, width, height, room, w, h);
+        this.present(room, w, h);
         return;
     }
+    row_bytes := usize.from(width) * 4;
     rows_per := std.math.max(limit / row_bytes, 1);
     y: usize = 0;
     while y < usize.from(height) {

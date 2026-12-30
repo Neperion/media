@@ -1,11 +1,100 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 jobs:
+  # What is the same everywhere, and a real window
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Put gcc on the PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "${{ runner.temp }}\msys64\ucrt64\bin" >> $env:GITHUB_PATH
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: cd nox && sh bootstrap/build.sh
+      - name: Build Nox (macOS)
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        run: cd nox && sh bootstrap/build.sh --from seed
+      - name: Build Nox (Windows)
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: cmd
+        run: cd nox && call bootstrap\build.cmd --from seed
+      - name: Put Nox on the PATH
+        if: runner.os != 'Windows'
+        run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Put Nox on the PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "$env:GITHUB_WORKSPACE\nox\bin" >> $env:GITHUB_PATH
+      - name: Packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libwayland-dev libasound2-dev xvfb
+      - name: Tests
+        working-directory: media
+        run: |
+          failed=
+          run() { echo "== $*"; "$@" || failed="$failed
+          $*"; }
+          # (none of these opens a window)
+          for t in names text shape vary pads hid cursor mixer files keymap mackeys; do
+            run nox run tests/${t}_test.nox
+          done
+          run nox run tests/mapping_test.nox -- mappings/gamecontrollerdb.txt
+          run nox test tests/events_test.nox
+          fuzz=
+          if [ "$RUNNER_OS" = Linux ]; then fuzz=--fuzz=5s; fi
+          run nox test -O safe tests/endless_test.nox
+          run nox test -O safe tests/readers_fuzz.nox $fuzz
+          run nox test -O safe tests/fonts_fuzz.nox ${fuzz:+--fuzz=30s}
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+      - name: A real window
+        working-directory: media
+        run: |
+          failed=
+          run() { echo "== $*"; "$@" || failed="$failed
+          $*"; }
+          if [ "$RUNNER_OS" = Linux ]; then x="xvfb-run -a"; else x=; fi
+          run $x nox run tests/live_test.nox
+          run $x nox run tests/stretch_test.nox
+          run $x nox test -O fast tests/speed_test.nox --bench
+          run $x nox run tests/readme.nox
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+
+  # What only Linux has, pages, and builds for the other systems
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +114,7 @@ jobs:
         id: nox-cache
         with:
           path: nox/bin
-          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
       - name: Build Nox
         if: steps.nox-cache.outputs.cache-hit != 'true'
         run: cd nox && sh bootstrap/build.sh
@@ -33,34 +122,26 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libasound2-dev libwayland-dev weston gcc-mingw-w64-x86-64 clang lld
+          sudo apt-get install -y libxcb1-dev libasound2-dev libwayland-dev weston dbus-x11 gcc-mingw-w64-x86-64 clang lld
           # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
           v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
           sudo apt-get install -y libclang-rt-$v-dev-wasm32
+      - name: Quality bar (docs/reference/libraries.md in Nox)
+        working-directory: media
+        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-macos --target wasm32-freestanding
       - name: Tests
         working-directory: media
         run: |
-          nox run tests/names_test.nox
-          nox run tests/text_test.nox
-          nox run tests/shape_test.nox
-          nox run tests/vary_test.nox
-          nox run tests/pads_test.nox
-          nox run tests/hid_test.nox
-          nox run tests/cursor_test.nox
           nox run tests/ime_test.nox
-          nox run tests/mixer_test.nox
           nox run tests/pulse_test.nox
-          nox run tests/files_test.nox
-          nox run tests/mapping_test.nox -- mappings/gamecontrollerdb.txt
-          nox run tests/keymap_test.nox
           nox run tests/system_test.nox
           nox run tests/shell_test.nox
           if command -v dbus-run-session >/dev/null; then dbus-run-session -- nox run tests/dbus_fd_test.nox; else nox run tests/dbus_fd_test.nox; fi
           nox run tests/camera_test.nox
           nox run tests/wake_test.nox
           nox run tests/kms_test.nox
-          nox run tests/mackeys_test.nox
           nox run tests/xi2_test.nox
+          nox test -O safe tests/messages_fuzz.nox --fuzz=10s
       - name: Cameras (a pretend /dev/video0)
         working-directory: media
         run: |
@@ -72,6 +153,7 @@ jobs:
           cc -shared -fPIC -O2 tests/fake_drm.c -o /tmp/fake_drm.so -ldl
           FAKE_DRM_DUMP=/tmp/drm.txt MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- live
           FAKE_DRM_TOUCH=1 MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/kms_test.nox -- touch
+          MEDIA_VIDEO=kms LD_PRELOAD=/tmp/fake_drm.so nox run tests/live_test.nox
       - name: Wayland (a headless Weston)
         working-directory: media
         run: |
@@ -79,8 +161,18 @@ jobs:
           chmod 700 "$XDG_RUNTIME_DIR"
           weston --backend=headless --socket=wayland-1 --idle-time=0 &
           for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.1; done
-          WAYLAND_DISPLAY=wayland-1 nox run tests/wayland_test.nox
+          export WAYLAND_DISPLAY=wayland-1
+          nox run tests/wayland_test.nox
+          nox run tests/live_test.nox
+          nox run tests/readme.nox
           kill %1
+      - name: A page (Chrome)
+        working-directory: media
+        run: |
+          (cd /tmp && npm install --no-save --silent playwright-core)
+          nox build --target wasm32-freestanding -O fast tests/page/window.nox -o /tmp/window.wasm
+          PLAYWRIGHT=/tmp/node_modules/playwright-core/index.mjs CHROME=$(command -v google-chrome) \
+            node tests/page/window.mjs ../nox/lib/js/nox.js /tmp/window.wasm
       - name: Point ui at this media
         # ui's build.nox fetches media at a pinned commit: the testers use ui
         # with the media under test instead (one copy of it)

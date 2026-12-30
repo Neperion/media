@@ -401,6 +401,11 @@ Window.handle := proc(this: *Self) -> WindowHandle {
     return .{ .canvas = this*.id };
 };
 
+// Shows a picture made on the processor: `pixels` holds `width` x
+// `height` colours, rows from the top, each 0xRRGGBB (the top byte is
+// ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
+// premultiplied). It fills the window: a picture of another size is
+// stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     media_window_present(this*.id, pixels.ptr, width, height);

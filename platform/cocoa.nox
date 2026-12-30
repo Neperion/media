@@ -1714,8 +1714,8 @@ Window.handle := proc(this: *Self) -> WindowHandle {
     return .{ .metal_layer = layer? orelse ([*mut]u8).from(s) };
 };
 
-// Shows `pixels` (0xAARRGGBB, rows from the top) in the window, stretched
-// to its drawable area.
+// Shows `pixels` (0xAARRGGBB, rows from the top) in the window. They fill
+// it: a picture of another size is stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     s := this*.s;

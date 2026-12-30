@@ -2795,8 +2795,9 @@ faded := proc(to: *mut []u32, from: *[]u32, fade: f32, transparent: bool) {
 
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
-// ignored; with WindowOptions.transparent, 0xAARRGGBB premultiplied). It covers the window (a picture of another size is scaled to
-// it where the compositor can).
+// ignored; with WindowOptions.transparent, 0xAARRGGBB premultiplied). It
+// fills the window: a picture of another size is stretched to it, where the
+// compositor can.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     s := this*.s;

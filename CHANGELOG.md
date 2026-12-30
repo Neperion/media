@@ -1,0 +1,31 @@
+# Changelog
+
+media has no numbered versions yet: they start with Nox's first release.
+Until then a program names a commit (`nox fetch --save media URL`), any of
+which may break code. What does is marked **breaking** here.
+
+## Unreleased
+
+- A program that stalls loses no presses or releases: moves of the mouse,
+  a finger or a stick that wait to be looked at are added up. A key let go
+  while a game was loading stayed down on Windows, macOS and Wayland.
+- `Window.present` fills the window on every system: a picture of another
+  size is stretched to it. X11, Windows and pages drew it at the top left,
+  as large as it was (**breaking** for a program that relied on that), and
+  a see-through window on Windows took the picture's size.
+- Damaged fonts are refused: an emoji font stopped the program, and two
+  made for harm kept it busy for ever or took all its memory.
+- A keymap with more than four layouts on a key, a cursor file that names
+  one picture many times, values nested deep in a D-Bus message or a sound
+  server's reply, and a camera picture without rows no longer stop the
+  program.
+- `Outline.drop` frees an outline of any size.
+- media.image and media.sound come from
+  [codec](https://github.com/Neperion/codec), which Nox fetches: programs
+  that import media by its path run `nox fetch` in its folder first
+  (**breaking**). media.sound reads a file a piece at a time.
+- The README starts with a whole program, which the tests build and run,
+  and says how long things take and what media's limits are.
+- The tests run on macOS, Windows and ARM Linux for each change too, open
+  a real window there, and read damaged fonts, keymaps, cursors, reports
+  and messages.

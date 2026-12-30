@@ -1,6 +1,8 @@
 // media's one package: codec, which reads and writes pictures and sound
 // files. To work on it beside media, point it at a folder:
 // `.codec = .{ .path = "../codec" }`.
+nox_version := "0.1.0-dev.1";
+
 deps := .{
     .codec = .{
         .url = "https://github.com/Neperion/codec/archive/eebf44e9d2c5ffca085dc8da3ed01c836bcfd0a4.tar.gz",

@@ -42,7 +42,7 @@ test_width := proc() -> Result(std.Error) {
     }, .{ });
 };
 
-// Forty joined Arabic letters by the font's rules.
+// A line of 42 Arabic characters, joined by the font's rules.
 test_arabic := proc() -> Result(std.Error) {
     font := text.Font.parse(ARABIC).ok orelse panic("Arabic");
     a := std.heap.allocator;

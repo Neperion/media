@@ -357,7 +357,8 @@ Window.position := proc(this: *Self) -> [2]i32 {
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
 // ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
-// premultiplied). It goes at the window's top left corner.
+// premultiplied). It fills the window: a picture of another size is
+// stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     switch this*.b {
         .x11 mut& => w: do {
