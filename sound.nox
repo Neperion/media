@@ -7,6 +7,8 @@
 //     clip := try sound.decode(a, bytes);      // the format from its first bytes
 //     defer clip mut&.drop(a);
 //     clip.samples: interleaved f32 from -1 to 1, clip.channels a frame
+//     song := try sound.open(a, bytes);        // or a piece at a time, from any place
+//     n := try song mut&.read(out);            // n frames
 codec := import("codec/sound.nox");
 mixer := import("sound/mixer.nox");
 
@@ -15,6 +17,8 @@ export {
     SoundError,
     Format,
     decode,
+    open,
+    Reader,
     format_of,
     wav,
     flac,
@@ -30,6 +34,8 @@ Sound := codec.Sound;
 SoundError := codec.SoundError;
 Format := codec.Format;
 decode := codec.decode;
+open := codec.open;
+Reader := codec.Reader;
 format_of := codec.format_of;
 wav := codec.wav;
 flac := codec.flac;

@@ -901,10 +901,15 @@ codec as media does has one `Image`.
 
 ```nox
 sound := import("media/sound.nox");
-clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));    // WAV, FLAC, Ogg Vorbis, Opus or MP3, from its first bytes
+bytes := try std.fs.read_file(s, a, "step.ogg"&);
+clip := try sound.decode(a, bytes);         // WAV, FLAC, Ogg Vorbis, Opus or MP3, from its first bytes
 defer clip mut&.drop(a);
 // clip.rate, clip.channels, clip.samples: *mut []f32 (interleaved, -1 to 1)
 file := try sound.wav.encode(a, clip&, .pcm16);                        // or .float32
+song := try sound.open(a, bytes);                                       // or a piece at a time: a long one's memory stays small
+defer song mut&.drop();
+try song mut&.seek(30 * u64.from(song.rate));                          // half a minute in, exactly
+n := try song mut&.read(out mut&[0..]);                                // out: [1024]f32. n frames; fewer than fit: the end
 ```
 
 Vorbis, Opus and MP3 come out as libvorbis, libopus and minimp3 give them:

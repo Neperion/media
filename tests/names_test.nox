@@ -33,6 +33,11 @@ main := proc() -> i32 {
     clip: codec_sound.Sound = media.sound.decode(a, wav).ok;
     defer clip mut&.drop(a);
     check(clip.samples.len == 64 and clip.samples[7]* == 0.5, "one Sound"&);
+    song: codec_sound.Reader = media.sound.open(a, wav).ok;
+    defer song mut&.drop();
+    some: [16]f32 = undefined;
+    _ = song mut&.seek(60).ok;
+    check(song mut&.read(some mut&[0..]).ok == 4 and some[3] == 0.5, "one Reader"&);
     mixer := sound.Mixer.new(48000, 1);
     _ = mixer mut&.play(clip&, .{ });
     block: [32]f32 = [0.0].repeat(32);
