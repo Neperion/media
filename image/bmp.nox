@@ -22,8 +22,13 @@ le32 := proc(b: *[]u8, at: usize) -> u32 {
     return le16(b, at) | le16(b, at + 2) << 16;
 };
 
-// Where a mask's bits are, to scale them to 0..255.
+// Where a mask's bits are, to scale them to 0..255. The bits of a mask
+// are side by side, or it's no mask (`whole`).
 Channel := struct { mask: u32, shift: u32, bits: u32 };
+
+Channel.whole := proc(self: Self) -> bool {
+    return u64.from(self.mask) >> u64.from(self.shift) == (u64.from(1) << u64.from(self.bits)) - 1;
+};
 
 Channel.of := proc(mask: u32) -> Self {
     if mask == 0 {
@@ -68,6 +73,9 @@ decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: 
     if header < 40 {
         return .{ .unsupported = "OS/2 bitmaps"& };
     }
+    if usize.from(header) > bytes.len - h {
+        return .truncated;
+    }
     width_raw := i32.bitcast(le32(bytes, h + 4));
     height_raw := i32.bitcast(le32(bytes, h + 8));
     bpp := le16(bytes, h + 14);
@@ -106,6 +114,9 @@ decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: 
     } else {
         return .{ .unsupported = "compressed bitmaps (RLE, JPEG, PNG inside)"& };
     }
+    if !red.whole() or !green.whole() or !blue.whole() or !alpha.whole() {
+        return .{ .corrupt = "a bitmap colour mask with a gap in it"& };
+    }
     if bpp != 1 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32 {
         return .{ .unsupported = "this many bits a pixel"& };
     }
@@ -125,10 +136,12 @@ decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: 
     if data_at == 0 {
         data_at = h + usize.from(header) + count * 4 + (12 if compression == 3 and header == 40 else 0);
     }
-    stride := ((usize.from(width) * usize.from(bpp) + 31) / 32) * 4;
-    if data_at > bytes.len or (bytes.len - data_at) / stride < usize.from(height) {
+    // (in 64 bits: a damaged width can be too large for a 32-bit usize)
+    row_bytes := (u64.from(width) * u64.from(bpp) + 31) / 32 * 4;
+    if data_at > bytes.len or u64.from(bytes.len - data_at) / row_bytes < u64.from(height) {
         return .truncated;
     }
+    stride := usize.from(row_bytes);
     image := try Image.new(a, width, height);
     // 32-bit files often keep 0 in the alpha byte when they mean opaque:
     // read it only if some pixel has a nonzero alpha

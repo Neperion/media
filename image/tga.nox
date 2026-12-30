@@ -24,7 +24,7 @@ le16 := proc(b: *[]u8, at: usize) -> u32 {
 FOOTER := "TRUEVISION-XFILE.\x00";
 
 // Whether the bytes could be a TGA file (it has no magic number: a TGA 2
-// footer, or a header whose fields all make sense).
+// footer, or a header this reads).
 looks_like := proc(bytes: *[]u8) -> bool {
     if bytes.len < 18 {
         return false;
@@ -32,6 +32,12 @@ looks_like := proc(bytes: *[]u8) -> bool {
     if bytes.len >= 26 and bytes[bytes.len - 18..].eq(FOOTER&) {
         return true;
     }
+    return readable(bytes);
+};
+
+// Whether the header's fields all make sense: a kind of picture, and as
+// many bits a pixel and a palette entry as that kind has.
+readable := proc(bytes: *[]u8) -> bool {
     map := bytes[1]*;
     kind := bytes[2]*;
     bits := bytes[16]*;
@@ -83,6 +89,10 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     }
     if !looks_like(bytes) {
         return .unknown_format;
+    }
+    // (a footer after a header that isn't one)
+    if !readable(bytes) {
+        return .{ .unsupported = "a TGA picture of this kind or this many bits a pixel"& };
     }
     id_length := usize.from(bytes[0]*);
     mapped := bytes[1]* == 1;

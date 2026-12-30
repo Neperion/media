@@ -1,5 +1,6 @@
 // media.sound: WAV and FLAC files made by ffmpeg (tests/sounds/), against
-// the samples Python's wave module reads from the WAVs (the .f32 files);
+// the samples Python's wave module reads from the WAVs (the .f32 files),
+// and 32-bit FLAC files (tests/make_flac.py) against what they were made of;
 // Ogg Vorbis files against what libvorbis decodes from them, MP3 and MP2
 // files (tests/make_mpeg_audio.py) against what ffmpeg decodes from them,
 // Ogg Opus files (tests/make_opus.py) against what libopus decodes from
@@ -69,6 +70,13 @@ main := proc() -> i32 {
     if !check(a, "tests/sounds/stereo8.wav"&, s16, 1.0 / 128.0) { failed += 1 }
     if !check(a, "tests/sounds/mono24.wav"&, m24, 0.0) { failed += 1 }
     if !check(a, "tests/sounds/mono24.flac"&, m24, 0.0) { failed += 1 }
+    // 32 bits a sample, and 33 for the difference of the channels
+    // (tests/make_flac.py)
+    for name: in ["tests/sounds/stereo32_left"&, "tests/sounds/stereo32_right"&, "tests/sounds/stereo32_mid"&, "tests/sounds/stereo32_wasted"&] {
+        flac := f"{name*}.flac".allocate(a).ok orelse return 1;
+        f32s := f"{name*}.f32".allocate(a).ok orelse return 1;
+        if !check(a, flac, floats(a, f32s), 0.0) { failed += 1 }
+    }
     // Ogg Vorbis against libvorbis (libvorbis q4 stereo, q0 mono, q2 in 5.1,
     // and ffmpeg's own encoder): within the 16-bit rounding of the references
     for name: in ["tests/sounds/vorbis_q4"&, "tests/sounds/vorbis_mono_q0"&, "tests/sounds/vorbis_six"&, "tests/sounds/vorbis_ffmpeg"&] {

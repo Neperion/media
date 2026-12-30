@@ -594,8 +594,10 @@ inverse_wht := proc(input: *[16]i16, out: *mut [384]i16) {
     }
 };
 
-mul1 := proc(a: i32) -> i32 { return ((a * 20091) >> 16) + a };
-mul2 := proc(a: i32) -> i32 { return (a * 35468) >> 16 };
+// (The coefficients of a damaged file can be too large for this: they wrap,
+// as in libwebp.)
+mul1 := proc(a: i32) -> i32 { return (i32.wrapping.mul(a, 20091) >> 16) + a };
+mul2 := proc(a: i32) -> i32 { return i32.wrapping.mul(a, 35468) >> 16 };
 
 // The inverse DCT of `input`, added to the 4x4 pixels at `at`.
 add_transform := proc(input: *[]i16, plane: *mut []u8, at: usize, stride: usize) {

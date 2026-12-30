@@ -1261,7 +1261,8 @@ headless Chrome and keeps a picture of it.
 - `tests/xi2_test.nox`: XInput 2's device list and device events, as bytes made in the test
   (a pen, its eraser, a mouse; a pen's motion with valuators, a touch).
 - `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
-  against the samples Python's `wave` module reads (the `.f32` files), Ogg
+  against the samples Python's `wave` module reads (the `.f32` files), 32-bit
+  FLACs whose channels' difference has 33 bits (`tests/make_flac.py`), Ogg
   Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)
   against libvorbis's output, MP3s from LAME (MPEG-1, 2, 2.5; joint, plain,
   mono, VBR, no tag) and MP2s against ffmpeg's (the `.s16` files;
@@ -1269,6 +1270,11 @@ headless Chrome and keeps a picture of it.
   mode, 2.5 to 60 ms frames, mono, stereo, 5.1, lost packets, an output
   gain, modes switching) against libopus 1.5.2's output (`tests/make_opus.py`
   with `tests/opus_ref.c`), an MP3 between ID3 tags, and a WAV round trip.
+- `tests/decoders_fuzz.nox`: damaged files for every decoder of media.image and
+  media.sound: those one failed on before (`tests/testdata/fuzz/`), and with
+  `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+- `tests/sizes_test.nox`: files whose sizes are made huge numbers, also where
+  a `usize` has 32 bits (`nox run --target wasm32-wasi`, with wasmtime).
 - `tests/text_test.nox`: the Go fonts and Inter's Latin letters (`tests/fonts/`, their
   licences beside them) against what fontTools reads (`tests/make_text_refs.py`):
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,
@@ -1356,7 +1362,7 @@ headless Chrome and keeps a picture of it.
 
 Tests: `nox run tests/image_test.nox`, `nox run tests/sound_test.nox`,
 `nox run tests/text_test.nox`, `nox run tests/shape_test.nox`, `nox run tests/vary_test.nox`,
-`nox run tests/pads_test.nox` (from the
+`nox run tests/pads_test.nox`, `nox test tests/decoders_fuzz.nox` (from the
 repository's root).
 
 Linux: `Xvfb :7 &`, `DISPLAY=:7 nox run examples/hello.nox -- 100`, input
