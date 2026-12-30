@@ -8,7 +8,8 @@
 // fonts) and CFF (Inter's Latin letters, a subset). Also: kerning from
 // kern and GPOS, composite glyphs (with DejaVu Sans and the whole of Inter
 // when this system has them), the atlas, line breaking.
-// It writes the test fonts drawn through the atlas to /tmp/text-test.png.
+// It writes the test fonts drawn through the atlas to text-test.png, in the
+// system's directory for temporary files.
 std := import("std.nox");
 using std.prelude;
 text := import("../text.nox");
@@ -324,7 +325,9 @@ main := proc() -> Result(Error) {
     check(atlas.glyphs.count > 40 and atlas.changed, f"atlas holds {atlas.glyphs.count} glyphs");
     png := image.png.encode(a, pic&).ok orelse panic("png");
     defer a.free(png);
-    try std.fs.write_file(s, "/tmp/text-test.png"&, png);
+    picture := try f"{std.fs.temp_dir()#s}/text-test.png".allocate(a);
+    defer a.free(picture);
+    try std.fs.write_file(s, picture, png);
 
     // a faux italic: points leaned right by the slant times their height
     {
@@ -370,6 +373,6 @@ main := proc() -> Result(Error) {
         println(f"{failed} of {checks} checks failed");
         return .{ .os = .input_output };
     }
-    println(f"all {checks} checks passed (picture: /tmp/text-test.png)");
+    println(f"all {checks} checks passed (picture: text-test.png, {std.fs.temp_dir()#s})");
     return .ok;
 };

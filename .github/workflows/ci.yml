@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Only the newest commit is tested: a push to a pull request stops the run
+# of the push before it, and on main it takes the place of those waiting.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # What is the same everywhere, and a real window
   test:
@@ -81,6 +87,7 @@ jobs:
           run nox test -O safe tests/fonts_fuzz.nox ${fuzz:+--fuzz=30s}
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
       - name: A real window
+        if: ${{ !cancelled() }}
         working-directory: media
         run: |
           failed=
