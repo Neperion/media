@@ -5,7 +5,7 @@
 // RGB32, rows from the top or the bottom).
 std := import("std.nox");
 using std.prelude;
-jpeg := import("codec/image/jpeg.nox");
+jpeg := import("codec/image.nox").jpeg;
 
 export {
     yuyv,

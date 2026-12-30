@@ -447,10 +447,6 @@ destroyed := proc(hwnd: Handle) -> MediaError {
     return .out_of_memory;
 };
 
-style_of := proc(resizable: bool) -> u32 {
-    return style_for(resizable, false);
-};
-
 style_for := proc(resizable: bool, borderless: bool) -> u32 {
     if borderless {
         return WS_POPUP | (WS_THICKFRAME if resizable else 0) | 0x00020000;     // WS_MINIMIZEBOX: the taskbar can still minimize it
@@ -776,6 +772,9 @@ Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> boo
     return true;
 };
 
+// Fullscreen in the mode the desktop has, for `fullscreen_mode` when no
+// other was asked.
+// Internal.
 Window.fullscreen_at_desktop := proc(this: *mut Self) -> bool {
     restore_mode(this*.state);
     this.fullscreen(true);

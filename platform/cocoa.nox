@@ -11,7 +11,6 @@
 // main screen: points times its scale, from its top left.
 std := import("std.nox");
 using std.prelude;
-builtin := import("builtin");
 types := import("types.nox");
 pads := import("pads.nox");
 objc := import("objc.nox");
@@ -1659,6 +1658,8 @@ Window.fullscreen_mode := proc(this: *mut Self, mode: ?types.DisplayMode) -> boo
     return true;
 };
 
+// Gives the screen back the mode it had before `fullscreen_mode`.
+// Internal.
 Window.restore_mode := proc(this: *Self) {
     s := this*.s;
     if s*.old_mode == 0 { return }
@@ -1740,6 +1741,9 @@ Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
     return this.gather(events, true);
 };
 
+// What `poll` and `wait` do: the events that came, waiting for one with
+// `wait`.
+// Internal.
 Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
     s := this*.s;
     while true {
