@@ -212,7 +212,10 @@ Reader := struct {
     bytes: *[]u8,
     at: usize = 0,
     ok: bool = true,
+    depth: u32 = 0,                         // the values `skip` is inside of
 };
+
+DEEPEST: u32 = 64;                          // how deep D-Bus lets values nest
 
 Reader.align := proc(this: *mut Self, n: usize) {
     while this*.at % n != 0 { this*.at += 1 }
@@ -323,7 +326,13 @@ Reader.skip := proc(this: *mut Self, kind: *[]u8) {
         'g' do { _ = this.signature() }
         'v' do {
             inner := this.signature();
+            if this*.depth == DEEPEST {
+                this*.ok = false;
+                return;
+            }
+            this*.depth += 1;
             this.skip(inner);
+            this*.depth -= 1;
         }
         'a' do {
             n := usize.from(this.u32());

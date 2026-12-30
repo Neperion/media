@@ -1,0 +1,154 @@
+// What a Linux desktop's services answer, of any bytes: D-Bus messages,
+// the portal's and the input method's, and the sound server's lists. Read
+// or refused, never a panic.
+//
+//     nox test -O safe tests/messages_fuzz.nox              the messages below
+//     nox test -O safe tests/messages_fuzz.nox --fuzz=1m    looks for more
+//
+// A message that fails is kept in tests/testdata/fuzz/, and read from then on.
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+dbus := import("../platform/dbus.nox");
+ibus := import("../platform/ibus.nox");
+portal := import("../platform/portal.nox");
+pulse := import("../platform/pulse.nox");
+testing := std.testing;
+
+// ---- D-Bus
+
+read_message := proc(bytes: *[]u8) -> Result(Error) {
+    sized := dbus.whole_length(bytes)? orelse return .ok;
+    try testing.expect(sized == 0 or sized >= 16);
+    if sized == 0 or sized > bytes.len { return .ok }
+    whole := try std.heap.allocator.alloc(u8, sized);
+    std.mem.copy(whole, bytes[0..sized]);
+    m: dbus.Message = undefined;
+    good := dbus.parse(whole, m mut&);
+    defer m mut&.free();
+    if !good { return .ok }
+    // its body by the signature it gives, one value after another
+    r := m&.reader();
+    for from: in 0..m.signature.len {
+        r mut&.skip(m.signature[from..]);
+    }
+    return testing.expect(r.at <= m.body.len);
+};
+
+test_messages := proc() -> Result(Error) {
+    body := dbus.Writer{ };
+    defer body mut&.drop();
+    body mut&.text("a text"&);
+    list := dbus.begin_array(body mut&, 8);
+    dbus.entry(body mut&, "key"&, "(ddd)"&);
+    body mut&.align(8);
+    for v: in [f64.from(1), 0.5, 0.0] { body mut&.f64(v) }
+    dbus.end_array(body mut&, list);
+    body mut&.signature("v"&);
+    body mut&.signature("u"&);
+    body mut&.u32(7);
+    call := dbus.Writer{ };
+    defer call mut&.drop();
+    dbus.encode_call(call mut&, 9, "org.freedesktop.portal.Desktop"&, "/org/freedesktop"&, "org.freedesktop.Test"&, "Call"&, "sa{sv}v"&, body.bytes.elems);
+    return testing.fuzz(read_message, .{ .name = "dbus"&, .seeds = [call.bytes.elems]&, .max_len = 4096 });
+};
+
+// Values inside of values inside of values, as many as a message holds:
+// refused before the stack runs out.
+test_nested := proc() -> Result(Error) {
+    a := testing.allocator;
+    deep := try a.alloc(u8, 3_000_000);
+    defer a.free(deep);
+    for i: in 0..1_000_000 { std.mem.copy(deep[i * 3..i * 3 + 3], "\x01v\0"&) }
+    r := dbus.Reader{ .bytes = deep };
+    r mut&.skip("v"&);
+    try testing.expect(!r.ok);
+    // the sound server's: a format whose encoding is a format, and so on
+    for b: in deep { b* = 'f' }
+    p := pulse.Reader{ .bytes = deep };
+    p mut&.skip();
+    return testing.expect(!p.ok);
+};
+
+// ---- the portal: a file dialog's answer, the desktop's look
+
+read_portal := proc(body: *[]u8) -> Result(Error) {
+    a := std.heap.allocator;
+    files := types.FileList{ };
+    defer files mut&.drop(a);
+    if portal.read_response(body, files mut&) {
+        try testing.expect(files mut&.files(a).paths.len > 0);
+    }
+    look := portal.read_appearance(body);
+    return testing.expect((look.accent? orelse 0) <= 0xffffff);
+};
+
+test_portal := proc() -> Result(Error) {
+    answer := dbus.Writer{ };
+    defer answer mut&.drop();
+    answer mut&.u32(0);
+    list := dbus.begin_array(answer mut&, 8);
+    dbus.entry(answer mut&, "uris"&, "as"&);
+    uris := dbus.begin_array(answer mut&, 4);
+    answer mut&.text("file:///home/a%20b.txt"&);
+    dbus.end_array(answer mut&, uris);
+    dbus.end_array(answer mut&, list);
+    look := dbus.Writer{ };
+    defer look mut&.drop();
+    outer := dbus.begin_array(look mut&, 8);
+    look mut&.align(8);
+    look mut&.text("org.freedesktop.appearance"&);
+    inner := dbus.begin_array(look mut&, 8);
+    dbus.entry(look mut&, "color-scheme"&, "u"&);
+    look mut&.u32(1);
+    dbus.entry(look mut&, "accent-color"&, "(ddd)"&);
+    look mut&.align(8);
+    for v: in [f64.from(1), 0.5, 0.0] { look mut&.f64(v) }
+    dbus.end_array(look mut&, inner);
+    dbus.end_array(look mut&, outer);
+    return testing.fuzz(read_portal, .{ .name = "portal"&, .seeds = [answer.bytes.elems, look.bytes.elems]&, .max_len = 2048 });
+};
+
+// ---- the input method: text, and where its bus is
+
+read_input := proc(bytes: *[]u8) -> Result(Error) {
+    r := dbus.Reader{ .bytes = bytes };
+    testing.keep(ibus.read_text(r mut&));
+    a := testing.allocator;
+    if ibus.read_address(a, bytes)? => address: {
+        try testing.expect(address.len > 0);
+        a.free(address);
+    }
+    return .ok;
+};
+
+test_input := proc() -> Result(Error) {
+    text := dbus.Writer{ };
+    defer text mut&.drop();
+    text mut&.signature("(sa{sv}sv)"&);
+    text mut&.align(8);
+    text mut&.text("IBusText"&);
+    dbus.end_array(text mut&, dbus.begin_array(text mut&, 8));
+    text mut&.text("한글"&);
+    text mut&.signature("s"&);
+    text mut&.text(""&);
+    return testing.fuzz(read_input, .{ .name = "input"&, .seeds = [text.bytes.elems, "# IBus\nIBUS_ADDRESS=unix:path=/tmp/ibus \nIBUS_DAEMON_PID=1\n"&]&, .max_len = 2048 });
+};
+
+// ---- the sound server
+
+read_sound := proc(body: *[]u8) -> Result(Error) {
+    list: [4]pulse.Device = undefined;
+    n := pulse.parse_devices(body, list mut&[..]);
+    for d: in list&[0..n] {
+        try testing.expect(d.name_text().len <= 128 and d.description_text().len <= 128);
+    }
+    testing.keep(pulse.parse_defaults(body));
+    return .ok;
+};
+
+test_sound := proc() -> Result(Error) {
+    sink: *[]u8 = "L\0\0\0\0tusb\0tDualSense\0a\x03\x04\0\0\xac\x44m\x02\x01\x01L\0\0\0\x07v\x02\0\x01\0\0\0\x01\0\0\x30L\xff\xff\xff\xffNU\0\0\0\0\0\0\0\0tcard.c\0L\0\0\0\x23Pta\0L\0\0\0\x02x\0\0\0\x02u\0NU\0\0\0\0\0\0\0\0"&;
+    server: *[]u8 = "tpulse\0t16\0tuser\0thost\0a\x03\x02\0\0\xac\x44tusb\0tmic\0"&;
+    return testing.fuzz(read_sound, .{ .name = "sound"&, .seeds = [sink, server]&, .max_len = 2048 });
+};

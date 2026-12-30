@@ -139,6 +139,14 @@ Lexer.skip_statement := proc(this: *mut Self) {
     }
 };
 
+// Skips to after the next `p`, or to the text's end.
+Lexer.skip_to := proc(this: *mut Self, p: u8) {
+    while true {
+        t := this.next();
+        if t == .end or is_punct(t, p) { return }
+    }
+};
+
 is_punct := proc(t: Token, p: u8) -> bool {
     switch t {
         .punct => q: do { return q == p }
@@ -183,12 +191,14 @@ char_of := proc(name: *[]u8) -> u32 {
             text[1] = 'x';
             n := std.math.min(hex.len, 14);
             std.mem.copy(text mut&[2..2 + n], hex[0..n]);
-            return number(text&[0..2 + n])? orelse 0;
+            code := number(text&[0..2 + n])? orelse 0;
+            // (past Unicode's end, or half of a UTF-16 pair: no character)
+            return code if code < 0xd800 or (code > 0xdfff and code <= 0x10ffff) else 0;
         }
     }
     if name.starts_with("0x"&) {
         sym := number(name)? orelse return 0;
-        if sym >= 0x01000100 and sym <= 0x0110ffff { return sym - 0x01000000 }
+        if sym >= 0x01000100 and sym <= 0x0110ffff and (sym < 0x0100d800 or sym > 0x0100dfff) { return sym - 0x01000000 }
         if (sym >= 0x20 and sym <= 0x7e) or (sym >= 0xa0 and sym <= 0xff) { return sym }
         return 0;
     }
@@ -326,14 +336,20 @@ Keymap.read_mods := proc(this: *mut Self, lx: *mut Lexer, stop: u8) -> [2]u32 {
 };
 
 Keymap.keycode := proc(this: *Self, name: *[]u8) -> ?usize {
+    if this.key_named(name)? => k: { return k }
+    // (an alias stands for a key, never for another alias)
+    for i: in 0..this*.alias_count {
+        if this*.aliases[i][0]&[0..usize.from(this*.alias_lens[i][0])].eq(name) {
+            return this.key_named(this*.aliases[i][1]&[0..usize.from(this*.alias_lens[i][1])]);
+        }
+    }
+    return null;
+};
+
+Keymap.key_named := proc(this: *Self, name: *[]u8) -> ?usize {
     for k: in 0..MAX_KEYS {
         n := usize.from(this*.name_lens[k]);
         if n > 0 and this*.names[k]&[0..n].eq(name) { return k }
-    }
-    for i: in 0..this*.alias_count {
-        if this*.aliases[i][0]&[0..usize.from(this*.alias_lens[i][0])].eq(name) {
-            return this.keycode(this*.aliases[i][1]&[0..usize.from(this*.alias_lens[i][1])]);
-        }
     }
     return null;
 };
@@ -572,7 +588,7 @@ Keymap.read_levels := proc(this: *mut Self, lx: *mut Lexer, key: usize, group: u
             .punct => p: do {
                 if p == ']' { break }
                 if p == '{' { // several keysyms on one level: only the first types
-                    while !is_punct(lx.next(), '}') { }
+                    lx.skip_to('}');
                 }
             }
             .word => w: do {
@@ -655,9 +671,8 @@ Keymap.read_key_body := proc(this: *mut Self, lx: *mut Lexer) {
             .end do { return }
             .punct => p: do {
                 if p == '[' {
-                    if key < MAX_KEYS { this.read_levels(lx, key, group_next) } else {
-                        while !is_punct(lx.next(), ']') { }
-                    }
+                    // (a keymap may name more groups than are kept)
+                    if key < MAX_KEYS and group_next < GROUPS { this.read_levels(lx, key, group_next) } else { lx.skip_to(']') }
                     group_next += 1;
                 }
                 if p == '{' { depth += 1 }
@@ -683,9 +698,7 @@ Keymap.read_key_body := proc(this: *mut Self, lx: *mut Lexer) {
                     _ = lx.next();          // ]
                     _ = lx.next();          // =
                     _ = lx.next();          // [
-                    if key < MAX_KEYS and g < GROUPS { this.read_levels(lx, key, g) } else {
-                        while !is_punct(lx.next(), ']') { }
-                    }
+                    if key < MAX_KEYS { this.read_levels(lx, key, g) } else { lx.skip_to(']') }
                 } else if w.eq("actions"&) {
                     // [ SetMods(...), ... ]: not read
                     _ = lx.next();

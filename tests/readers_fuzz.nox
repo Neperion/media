@@ -1,0 +1,251 @@
+// What comes from outside, of any bytes: a compositor's keymap, a theme's
+// cursor file, controller mappings, controllers' reports, a camera's
+// pictures and the files of a drop. Refused or read, never a panic, and
+// what is read makes sense.
+//
+//     nox test -O safe tests/readers_fuzz.nox              the inputs below
+//     nox test -O safe tests/readers_fuzz.nox --fuzz=1m    looks for more
+//
+// An input that fails is kept in tests/testdata/fuzz/, and read from then on.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+types := import("../platform/types.nox");
+xkb := import("../platform/xkb.nox");
+xcursor := import("../platform/xcursor.nox");
+mapping := import("../platform/mapping.nox");
+frames := import("../platform/frames.nox");
+device := import("../platform/hid/device.nox");
+sony := import("../platform/hid/sony.nox");
+nintendo := import("../platform/hid/nintendo.nox");
+xbox := import("../platform/hid/xbox.nox");
+stadia := import("../platform/hid/stadia.nox");
+testing := std.testing;
+
+// ---- a keymap
+
+static map: xkb.Keymap = undefined;
+
+// (the whole ones are in keymap_test.nox: too long to change much of)
+KEYMAPS: [2]*[]u8 = [
+    "xkb_keymap { xkb_keycodes \"k\" { minimum = 8; maximum = 255; <ESC> = 9; <AE01> = 10; <AC01> = 38; <LVL3> = 92; <KP1> = 87; alias <AAA> = <AC01>; indicator 1 = \"Caps Lock\"; }; xkb_types \"t\" { virtual_modifiers NumLock,LevelThree; type \"FOUR_LEVEL\" { modifiers= Shift+LevelThree; map[Shift]= 2; map[LevelThree]= Level3; map[Shift+LevelThree]= Level4; level_name[1]= \"Base\"; }; type \"TWO_LEVEL\" { modifiers= Shift; map[Shift]= 2; }; type \"KEYPAD\" { modifiers= Shift+NumLock; map[NumLock]= 2; }; }; xkb_compatibility \"c\" { virtual_modifiers NumLock,LevelThree; interpret.useModMapMods= AnyLevel; interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier= LevelThree; useModMapMods=level1; action= SetMods(modifiers=LevelThree,clearLocks); }; }; xkb_symbols \"s\" { name[group1]=\"English\"; key <AE01> { [ 1, exclam, onesuperior, U20ac ] }; key <AC01> { type= \"FOUR_LEVEL\", symbols[Group1]= [ a, A, {ae, a}, AE ], actions[Group1]= [ NoAction(), NoAction() ] }; key <LVL3> { [ ISO_Level3_Shift ] }; key <KP1> { [ KP_End, KP_1 ], [ KP_End, 0x1000431 ] }; modifier_map Mod5 { <LVL3> }; }; };"&,
+    // more groups than are kept, characters that aren't any, an alias of
+    // itself, and an end too early
+    "xkb_keymap{xkb_keycodes{<A>=1;alias<B>=<B>;alias<C>=<B>;};xkb_symbols{key<A>{[Ud800,a],[U110000,b],[c],[d],[e]};key<C>{[a"&,
+];
+
+read_keymap := proc(text: *[]u8) -> Result(Error) {
+    _ = map mut&.read(text);
+    for code: u32 in 0..300 {
+        for (mods:, group:) in [([u32.from(0), 0]), ([u32.from(1), 0]), ([u32.from(0xffffffff), 1]), ([u32.from(0x102), 0xffffffff])] {
+            c := map&.char(code, mods, group);
+            // (0: it types nothing)
+            try testing.expect(c <= 0x10ffff and (c < 0xd800 or c > 0xdfff));
+        }
+    }
+    return .ok;
+};
+
+test_keymaps := proc() -> Result(Error) {
+    return testing.fuzz(read_keymap, .{ .name = "keymaps"&, .seeds = KEYMAPS&, .max_len = 4096 });
+};
+
+// ---- a theme's cursor file
+
+// Two frames of 2 x 2 at size 24 and one of 1 x 1 at 32, after the size asked for.
+CURSOR := "\x18Xcur\x10\0\0\0\0\0\x01\0\x03\0\0\0\x02\0\xfd\xff\x18\0\0\0\x34\0\0\0\x02\0\xfd\xff\x18\0\0\0\x68\0\0\0\x02\0\xfd\xff\x20\0\0\0\x68\0\0\0\x24\0\0\0\x02\0\xfd\xff\x18\0\0\0\x01\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x28\0\0\0\xff\xff\xff\xff\0\0\0\0\xff\0\0\xff\0\xff\0\xff\x24\0\0\0\x02\0\xfd\xff\x18\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x28\0\0\0\xff\xff\xff\xff"&;
+
+read_cursor := proc(bytes: *[]u8) -> Result(Error) {
+    if bytes.len == 0 { return .ok }
+    a := testing.allocator;
+    shape := xcursor.parse(a, bytes[1..], u32.from(bytes[0]*))? orelse return .ok;
+    defer shape mut&.free(a);
+    try testing.expect(shape.frames.len > 0);
+    held: usize = 0;
+    for f: in shape.frames {
+        try testing.expect(f*.pixels.len == usize.from(f*.width) * usize.from(f*.height));
+        try testing.expect(f*.hot[0] < f*.width and f*.hot[1] < f*.height);
+        held += f*.pixels.len * 4;
+    }
+    // no more than the file holds, however often it names a picture
+    return testing.expect(held <= bytes.len);
+};
+
+test_cursors := proc() -> Result(Error) {
+    return testing.fuzz(read_cursor, .{ .name = "cursors"&, .seeds = [CURSOR]&, .max_len = 4096 });
+};
+
+test_resources := proc() -> Result(Error) {
+    return testing.fuzz(proc(text: *[]u8) -> Result(Error) {
+        testing.keep(xcursor.resource(text, "Xcursor.theme"&));
+        return .ok;
+    }, .{ .name = "resources"&, .seeds = ["Xft.dpi:\t144\nXcursor.theme:\tBreeze_Snow\nXcursor.size: 32\n"&]& });
+};
+
+// ---- controller mappings
+
+MAPPINGS: [2]*[]u8 = [
+    "030000006d0400001dc2000014400000,Logitech F310,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,lefttrigger:a2,leftx:a0,lefty:a1,platform:Linux,\r\n"&,
+    "03000000790000000600000010010000,DragonRise pad,a:b2,-leftx:h0.8,+leftx:h0.2,lefttrigger:-a2,righttrigger:+a2,rightx:a3~,crc:1234,\n# none\n"&,
+];
+
+read_mappings := proc(text: *[]u8) -> Result(Error) {
+    s := mapping.Store{ };
+    defer s mut&.drop();
+    taken := s mut&.add(text, "Linux"&);
+    try testing.expect(s&.count() <= taken);
+    for e: in s.entries.elems {
+        line := s&.find(e*.guid)? orelse continue;
+        l := mapping.parse_line(line)? orelse return testing.expect(false);
+        m := mapping.Mapping.parse(l.fields);
+        // a joystick with everything moved: what the gamepad gets is one of its own
+        out: [4]mapping.Output = undefined;
+        for i: in 0..types.JOY_AXES {
+            for v: in [f32.from(-1), -0.5, 0.0, 1.0] {
+                try outputs(out&[0..m mut&.axis(i, v, out mut&)]);
+            }
+        }
+        for i: in 0..256 {
+            try outputs(out&[0..m mut&.button(i, i % 2 == 0, out mut&)]);
+        }
+        for i: in 0..types.JOY_HATS {
+            for v: u8 in 0..16 {
+                try outputs(out&[0..m mut&.hat(i, v, out mut&)]);
+            }
+        }
+    }
+    return .ok;
+};
+
+outputs := proc(list: *[]mapping.Output) -> Result(Error) {
+    for o: in list {
+        if o*.button {
+            try testing.expect(usize.from(o*.index) < device.PAD_BUTTONS);
+        } else {
+            try testing.expect(usize.from(o*.index) < device.PAD_AXES and o*.value >= -1.0 and o*.value <= 1.0);
+        }
+    }
+    return .ok;
+};
+
+test_mappings := proc() -> Result(Error) {
+    return testing.fuzz(read_mappings, .{ .name = "mappings"&, .seeds = MAPPINGS&, .max_len = 2048 });
+};
+
+// ---- a controller's reports
+
+// The first byte says which controller, the next how long a report is; the
+// first report is its calibration.
+read_reports := proc(bytes: *[]u8) -> Result(Error) {
+    if bytes.len < 3 { return .ok }
+    // (the last is a Stadia controller)
+    kinds: [8]types.PadKind = [.ps5, .ps4, .switch_pro, .joycon_left, .joycon_right, .joycon_pair, .xbox, .other];
+    which := usize.from(bytes[0]* & 0x7f) % kinds.len;
+    d := device.Device{ .kind = kinds[which], .bluetooth = bytes[0]* & 0x80 != 0, .product = u16.from(bytes[1]*) << 8 | u16.from(bytes[2]*) };
+    size := usize.from(bytes[1]*) % 80 + 1;
+    out := device.Out{ };
+    rest := bytes[2..];
+    now: f64 = 0.0;
+    first := true;
+    while rest.len > 0 {
+        report := rest[0..std.math.min(size, rest.len)];
+        rest = rest[report.len..];
+        now += 0.01;
+        r := device.Reading{ };
+        switch which {
+            0, 1 do {
+                if first { sony.feature(d mut&, report) }
+                _ = sony.input(d mut&, report, now, r mut&);
+            }
+            2, 3, 4, 5 do {
+                if first { _ = nintendo.start(d mut&, now, out mut&) }
+                _ = nintendo.input(d mut&, report, now, r mut&);
+            }
+            6 do { _ = xbox.input(d mut&, report, now, r mut&) }
+            else { _ = stadia.input(d mut&, report, now, r mut&) }
+        }
+        first = false;
+        for v: in r.axes& {
+            try testing.expect(v* >= -1.0 and v* <= 1.0);
+        }
+        try testing.expect(!r.has_battery or (r.battery >= 0.0 and r.battery <= 1.0));
+        if r.motion? => m: {
+            for i: in 0..3 {
+                try testing.expect(m.gyro[i] - m.gyro[i] == 0.0 and m.accel[i] - m.accel[i] == 0.0);
+            }
+        }
+        if r.touches? => t: {
+            for f: in t& {
+                try testing.expect(f*.x >= 0.0 and f*.x <= 1.0 and f*.y >= 0.0 and f*.y <= 1.0);
+            }
+        }
+    }
+    return .ok;
+};
+
+test_reports := proc() -> Result(Error) {
+    usb: [2 + 64 * 2]u8 = [0].repeat(2 + 64 * 2);
+    usb[1] = 63;
+    usb[2 + 64] = 0x01;
+    pro: [2 + 49 * 2]u8 = [0].repeat(2 + 49 * 2);
+    pro[0] = 2;
+    pro[1] = 48;
+    pro[2] = 0x21;
+    pro[2 + 49] = 0x30;
+    one: [2 + 17]u8 = [0].repeat(2 + 17);
+    one[0] = 6;
+    one[1] = 16;
+    one[2] = 0x01;
+    return testing.fuzz(read_reports, .{ .name = "reports"&, .seeds = [usb&[..], pro&[..], one&[..]]&, .max_len = 512 });
+};
+
+// ---- a camera's pictures
+
+read_pictures := proc(bytes: *[]u8) -> Result(Error) {
+    if bytes.len < 4 { return .ok }
+    width := u32.from(bytes[1]* % 65);
+    height := u32.from(bytes[2]* % 65);
+    stride := i64.from(i8.bitcast(bytes[3]*)) * 4;
+    out: [64 * 64]u32 = undefined;
+    src := bytes[4..];
+    switch bytes[0]* % 3 {
+        0 do { testing.keep(frames.yuyv(src, width, height, usize.from(std.math.abs(stride)), out mut&[..])) }
+        1 do { testing.keep(frames.bgrx(src, width, height, stride, out mut&[..])) }
+        else { testing.keep(frames.mjpeg(testing.allocator, src, width, height, out mut&[..])) }
+    }
+    return .ok;
+};
+
+test_pictures := proc() -> Result(Error) {
+    jpg: *[]u8 = builtin.read_file("images/photo_mjpeg.jpg")&;
+    photo := try testing.allocator.alloc(u8, jpg.len + 4);
+    defer testing.allocator.free(photo);
+    std.mem.copy(photo[0..4], [u8.from(2), 61, 37, 0]&);
+    std.mem.copy(photo[4..], jpg);
+    small: [4 + 32]u8 = [0x80].repeat(4 + 32);
+    small[0] = 0;
+    small[1] = 4;
+    small[2] = 2;
+    small[3] = 4;
+    turned := small;
+    turned[0] = 1;
+    turned[3] = 0xfc;
+    return testing.fuzz(read_pictures, .{ .name = "pictures"&, .seeds = [photo, small&[..], turned&[..]]&, .max_len = 8192 });
+};
+
+// ---- the files of a drop
+
+read_files := proc(list: *[]u8) -> Result(Error) {
+    a := testing.allocator;
+    files := types.FileList{ };
+    defer files mut&.drop(a);
+    _ = files mut&.add_uri_list(a, list);
+    for path: in files mut&.files(a).paths {
+        try testing.expect(path*.len > 0);
+    }
+    return .ok;
+};
+
+test_files := proc() -> Result(Error) {
+    return testing.fuzz(read_files, .{ .name = "files"&, .seeds = ["file:///home/a%20b\r\n# not this\r\nfile://localhost/c%\r\nhttps://nox.example/\r\n"&]& });
+};
