@@ -31,7 +31,7 @@ Siblings, each a library of its own, in Nox and usable without the rest:
 
 | Library | What | State |
 |---|---|---|
-| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), JPEG (baseline, any quality), QOI, BMP, TGA, ICO/CUR, HDR: write | works |
+| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), JPEG (baseline, any quality), QOI, BMP, TGA, ICO/CUR, HDR: write; pictures resized; a file's size and orientation without decoding it | works |
 | `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), Ogg Opus (SILK, CELT and hybrid, up to 255 channels, as libopus decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType, CFF or CFF2 outlines, collections, variable fonts): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
 
@@ -890,11 +890,27 @@ icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixe
 sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
 small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .default, .best
 photo := try image.jpeg.encode_with(a, pic&, .{ .quality = 75, .chroma = .full });  // jpeg.encode: 90 and .half
+thumb := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
+about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
 ```
 
 Pictures can be read and written on any number of threads at once, each
 call with an allocator its thread may use.
 
+- `image.resize` makes a picture of the size given, stretched if the
+  shapes differ. Both sizes cover the same area: smaller, a pixel is the
+  average of the area it covers, with parts of pixels at its edges;
+  larger, it is between the nearest pixels' middles (bilinear). Each
+  direction goes by its own rule. Averages are of the sRGB values, weighted
+  by opacity, and exact until they are rounded once, so one colour stays
+  that colour. A 12-megapixel photo to half its size: about 0.07 s
+  (-O fast).
+- `image.info` gives the size `decode` would, and the EXIF orientation it
+  turns a JPEG by (5 to 8: the sides change places; `width` and `height`
+  are those of the upright picture). The first 128 KB of a file are nearly
+  always enough; `.truncated` asks for more. To plan memory: `decode` takes
+  at most 12 bytes a pixel for a JPEG while it works, and the picture it
+  gives is 4.
 - PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
   and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
   the fixed codes or with its own, whichever is smallest), in the smallest
@@ -1223,7 +1239,7 @@ headless Chrome and keeps a picture of it.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page; `js/media-pretend.js`: its pretend hardware.
-- `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`).
+- `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `variations.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,

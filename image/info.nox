@@ -1,0 +1,180 @@
+// What a picture's file says about it before its pixels: its size and
+// which way up it is, read without decoding.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+jpeg := import("jpeg.nox");
+hdr := import("hdr.nox");
+
+export {
+    Info,
+    read,
+}
+
+ImageError := types.ImageError;
+Format := types.Format;
+
+Info := struct {
+    format: Format,
+    width: u32,             // as `decode` gives the picture: upright
+    height: u32,
+    orientation: u8 = 1,    // the EXIF orientation, 1 to 8, that `decode` turns it by (5 to 8: its sides change places)
+};
+
+le16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
+};
+
+le24 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | u32.from(b[at + 2]*) << 16;
+};
+
+le32 := proc(b: *[]u8, at: usize) -> u32 {
+    return le16(b, at) | le16(b, at + 2) << 16;
+};
+
+be16 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) << 8 | u32.from(b[at + 1]*);
+};
+
+be32 := proc(b: *[]u8, at: usize) -> u32 {
+    return be16(b, at) << 16 | be16(b, at + 2);
+};
+
+// The Info of a file in `format`, from its first bytes (image.nox `info`).
+read := proc(format: Format, bytes: *[]u8) -> Result(ImageError, Info) {
+    switch format {
+        .png do { return png(format, bytes) }
+        .jpeg do { return of_jpeg(bytes) }
+        .webp do { return webp(bytes) }
+        .ico do { return ico(bytes) }
+        .bmp do { return bitmap(format, bytes, 14, false) }
+        .qoi do {
+            if bytes.len < 12 { return .truncated }
+            return sized(format, be32(bytes, 4), be32(bytes, 8));
+        }
+        .gif do {
+            if bytes.len < 10 { return .truncated }
+            return sized(format, le16(bytes, 6), le16(bytes, 8));
+        }
+        .tga do {
+            if bytes.len < 16 { return .truncated }
+            return sized(format, le16(bytes, 12), le16(bytes, 14));
+        }
+        .hdr do {
+            h := try hdr.header(bytes);
+            return sized(format, h.width, h.height);
+        }
+    }
+};
+
+sized := proc(format: Format, width: u32, height: u32) -> Result(ImageError, Info) {
+    if width == 0 or height == 0 {
+        return .{ .corrupt = "a picture with no pixels"& };
+    }
+    if u64.from(width) * u64.from(height) > types.MAX_PIXELS {
+        return .too_large;
+    }
+    return Info{ .format = format, .width = width, .height = height };
+};
+
+// IHDR is always the first chunk.
+png := proc(format: Format, bytes: *[]u8) -> Result(ImageError, Info) {
+    if bytes.len < 24 { return .truncated }
+    if !bytes[12..16].eq("IHDR"&) {
+        return .{ .corrupt = "a PNG file that starts with something else"& };
+    }
+    return sized(format, be32(bytes, 16), be32(bytes, 20));
+};
+
+// A BITMAPINFOHEADER at `h` (in an icon it gives twice the height).
+bitmap := proc(format: Format, bytes: *[]u8, h: usize, icon: bool) -> Result(ImageError, Info) {
+    if bytes.len < h + 12 { return .truncated }
+    if le32(bytes, h) < 40 {
+        return .{ .unsupported = "OS/2 bitmaps"& };
+    }
+    width := i64.from(i32.bitcast(le32(bytes, h + 4)));
+    height := std.math.abs(i64.from(i32.bitcast(le32(bytes, h + 8))));      // (below 0: rows from the top)
+    if width < 0 {
+        return .{ .corrupt = "a bitmap with no pixels"& };
+    }
+    return sized(format, u32.from(width), u32.from(height / 2 if icon else height));
+};
+
+// The picture that `ico.decode` takes: the widest, of the most colours.
+ico := proc(bytes: *[]u8) -> Result(ImageError, Info) {
+    if bytes.len < 6 { return .truncated }
+    count := usize.from(le16(bytes, 4));
+    if bytes.len < 6 + count * 16 { return .truncated }
+    pointer := le16(bytes, 2) == 2;
+    at: usize = 0;
+    best_width: u32 = 0;
+    best_bits: u32 = 0;
+    for i: in 0..std.math.min(count, 256) {
+        e := 6 + i * 16;
+        width: u32 = 256 if bytes[e]* == 0 else u32.from(bytes[e]*);
+        bits := 0 if pointer else le16(bytes, e + 6);
+        if width > best_width or width == best_width and bits > best_bits {
+            best_width = width;
+            best_bits = bits;
+            at = usize.from(le32(bytes, e + 12));
+        }
+    }
+    if at >= bytes.len { return .truncated }
+    inside := bytes[at..];
+    if inside.starts_with("\x89PNG\r\n\x1a\n"&) {
+        return png(.ico, inside);
+    }
+    return bitmap(.ico, inside, 0, true);
+};
+
+webp := proc(bytes: *[]u8) -> Result(ImageError, Info) {
+    if bytes.len < 30 { return .truncated }
+    kind := bytes[12..16];
+    if kind.eq("VP8X"&) {
+        return sized(.webp, le24(bytes, 24) + 1, le24(bytes, 27) + 1);
+    }
+    if kind.eq("VP8L"&) {
+        v := le32(bytes, 21);
+        return sized(.webp, (v & 0x3fff) + 1, (v >> 14 & 0x3fff) + 1);
+    }
+    if kind.eq("VP8 "&) {
+        return sized(.webp, le16(bytes, 26) & 0x3fff, le16(bytes, 28) & 0x3fff);
+    }
+    return .{ .corrupt = "a WebP file that starts with something else"& };
+};
+
+// The segments up to the first scan: the frame's has the size, and the EXIF
+// one, which may come after it, how the picture is turned.
+of_jpeg := proc(bytes: *[]u8) -> Result(ImageError, Info) {
+    found: ?Info = null;
+    orientation: u8 = 1;
+    at: usize = 2;
+    while true {
+        while at + 1 < bytes.len and bytes[at]* == 0xff and bytes[at + 1]* == 0xff { at += 1 }
+        if at + 4 > bytes.len { return .truncated }
+        if bytes[at]* != 0xff { return .{ .corrupt = "a JPEG marker was expected"& } }
+        marker := bytes[at + 1]*;
+        at += 2;
+        if marker >= 0xd0 and marker <= 0xd7 { continue }
+        if marker == 0xd9 { return .truncated }
+        if marker == 0xda {
+            info := found? orelse return .{ .corrupt = "a JPEG scan before its frame"& };
+            info.orientation = orientation;
+            if orientation >= 5 { (info.width, info.height) = (info.height, info.width) }
+            return info;
+        }
+        length := usize.from(be16(bytes, at));
+        if length < 2 { return .{ .corrupt = "a JPEG segment shorter than its length"& } }
+        if at + length > bytes.len { return .truncated }
+        body := bytes[at + 2..at + length];
+        at += length;
+        if marker >= 0xc0 and marker <= 0xcf and marker != 0xc4 and marker != 0xc8 and marker != 0xcc {
+            if body.len < 5 { return .truncated }
+            if be16(body, 1) == 0 { return .{ .unsupported = "a JPEG whose height comes later (DNL)"& } }
+            found = try sized(.jpeg, be16(body, 3), be16(body, 1));
+        } else if marker == 0xe1 and body.starts_with("Exif\x00\x00"&) {
+            orientation = jpeg.exif_orientation(body[6..]);
+        }
+    }
+};
