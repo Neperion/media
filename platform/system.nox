@@ -97,9 +97,11 @@ power_at := proc(root: *[]u8) -> types.Power {
                 now = read_number(a, root, e.name, "charge_now"&);
                 rate = read_number(a, root, e.name, "current_now"&);
             }
-            if now? => n: { if rate? => r: {
-                if r > 0 { out.seconds = u32.from(std.math.min(n * 3600 / r, u64.from(u32.max))) }
-            } }
+            if now? => n: {
+                if rate? => r: {
+                    if r > 0 { out.seconds = u32.from(std.math.min(n * 3600 / r, u64.from(u32.max))) }
+                }
+            }
         }
     }
     said := status&[0..status_len];

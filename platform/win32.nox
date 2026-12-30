@@ -64,11 +64,22 @@ WndClassEx := struct.ordered {
 Point := struct.ordered { x: i32, y: i32 };
 // POINTER_INFO, POINTER_TOUCH_INFO, POINTER_PEN_INFO (Windows 8)
 PointerInfo := struct.ordered {
-    kind: u32, id: u32, frame: u32, flags: u32,
-    device: ?Handle, target: ?Handle,
-    pixel: Point, himetric: Point, pixel_raw: Point, himetric_raw: Point,
-    time: u32, history: u32, data: i32, keys: u32,
-    counter: u64, change: u32,
+    kind: u32,
+    id: u32,
+    frame: u32,
+    flags: u32,
+    device: ?Handle,
+    target: ?Handle,
+    pixel: Point,
+    himetric: Point,
+    pixel_raw: Point,
+    himetric_raw: Point,
+    time: u32,
+    history: u32,
+    data: i32,
+    keys: u32,
+    counter: u64,
+    change: u32,
 };
 PointerTouchInfo := struct.ordered { info: PointerInfo, flags: u32, mask: u32, contact: [4]i32, contact_raw: [4]i32, orientation: u32, pressure: u32 };
 PointerPenInfo := struct.ordered { info: PointerInfo, flags: u32, mask: u32, pressure: u32, rotation: u32, tilt_x: i32, tilt_y: i32 };
@@ -392,7 +403,9 @@ State.push := proc(this: *mut Self, e: Event) {
 };
 
 State.mods := proc(this: *Self) -> Mods {
-    down := proc(vk: i32) -> bool { return GetKeyState(vk) < 0; };
+    down := proc(vk: i32) -> bool {
+        return GetKeyState(vk) < 0;
+    };
     return Mods{
         .shift = down(0x10),
         .ctrl = down(0x11),
@@ -707,7 +720,9 @@ Window.display_modes := proc(this: *mut Self, out: *mut []types.DisplayMode) -> 
         if mode_word(mode&, 168) != 32 { continue }
         m := types.DisplayMode{ .size = [mode_word(mode&, 172), mode_word(mode&, 176)], .refresh = f32.from(mode_word(mode&, 184)) };
         seen := false;
-        for d: in out[0..n] { if d*.size[0] == m.size[0] and d*.size[1] == m.size[1] and d*.refresh == m.refresh { seen = true } }
+        for d: in out[0..n] {
+            if d*.size[0] == m.size[0] and d*.size[1] == m.size[1] and d*.refresh == m.refresh { seen = true }
+        }
         if !seen {
             out[n]* = m;
             n += 1;
@@ -1242,7 +1257,9 @@ Window.wake := proc(this: *Self) {
 // The program's own files can't join a wait on Windows (wake from a
 // thread that waits on them instead): false.
 Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
-    _ = this; _ = fd; _ = on;
+    _ = this;
+    _ = fd;
+    _ = on;
     return false;
 };
 
@@ -1547,7 +1564,7 @@ pointer_event := proc(s: *mut State, msg: u32, wparam: usize) {
     flags := u32.truncate(wparam >> 16 & 0xffff);
     kind: u32 = 0;
     if GetPointerType(id, kind mut&) == 0 { return }
-    if kind == 2 {                                      // PT_TOUCH
+    if kind == 2 { // PT_TOUCH
         info: PointerTouchInfo = undefined;
         if GetPointerTouchInfo(id, info mut&) == 0 { return }
         p := info.info.pixel;
@@ -1568,8 +1585,7 @@ pointer_event := proc(s: *mut State, msg: u32, wparam: usize) {
     p := info.info.pixel;
     _ = ScreenToClient(s*.hwnd, p mut&);
     buttons: u8 = 1 if info.flags & 1 != 0 else 0;      // PEN_FLAG_BARREL
-    pen := types.PenEvent{ .phase = .moved, .x = f32.from(p.x), .y = f32.from(p.y), .id = id, .buttons = buttons,
-        .eraser = info.flags & 6 != 0 };                // PEN_FLAG_INVERTED, PEN_FLAG_ERASER
+    pen := types.PenEvent{ .phase = .moved, .x = f32.from(p.x), .y = f32.from(p.y), .id = id, .buttons = buttons, .eraser = info.flags & 6 != 0 }; // PEN_FLAG_INVERTED, PEN_FLAG_ERASER
     if info.mask & 1 != 0 { pen.pressure = f32.from(info.pressure) / 1024.0 }
     if info.mask & 2 != 0 { pen.twist = f32.from(info.rotation) }
     if info.mask & 4 != 0 { pen.tilt[0] = f32.from(info.tilt_x) }
@@ -1738,7 +1754,7 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
         }
         WM_ERASEBKGND do { return 1 }
         WM_SETCURSOR do {
-            if low(lparam) == 1 {                           // HTCLIENT: ours (the frame's are Windows')
+            if low(lparam) == 1 { // HTCLIENT: ours (the frame's are Windows')
                 _ = SetCursor(null if s*.captured else s*.cursor);
                 return 1;
             }
@@ -1867,12 +1883,30 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             pointer_event(s, msg, wparam);
             return DefWindowProcW(hwnd, msg, wparam, lparam);     // (the mouse's messages, made of it)
         }
-        WM_LBUTTONDOWN do { button_event(s, 1, true, lparam); return 0 }
-        WM_LBUTTONUP do { button_event(s, 1, false, lparam); return 0 }
-        WM_MBUTTONDOWN do { button_event(s, 2, true, lparam); return 0 }
-        WM_MBUTTONUP do { button_event(s, 2, false, lparam); return 0 }
-        WM_RBUTTONDOWN do { button_event(s, 3, true, lparam); return 0 }
-        WM_RBUTTONUP do { button_event(s, 3, false, lparam); return 0 }
+        WM_LBUTTONDOWN do {
+            button_event(s, 1, true, lparam);
+            return 0;
+        }
+        WM_LBUTTONUP do {
+            button_event(s, 1, false, lparam);
+            return 0;
+        }
+        WM_MBUTTONDOWN do {
+            button_event(s, 2, true, lparam);
+            return 0;
+        }
+        WM_MBUTTONUP do {
+            button_event(s, 2, false, lparam);
+            return 0;
+        }
+        WM_RBUTTONDOWN do {
+            button_event(s, 3, true, lparam);
+            return 0;
+        }
+        WM_RBUTTONUP do {
+            button_event(s, 3, false, lparam);
+            return 0;
+        }
         WM_XBUTTONDOWN, WM_XBUTTONUP do {
             which := u8.from((wparam >> 16) & 0xffff == 1);
             button_event(s, 5 - which, msg == WM_XBUTTONDOWN, lparam);
@@ -2069,7 +2103,9 @@ Window.set_clipboard_items := proc(this: *mut Self, items: *[]types.ClipItem) ->
         switch way_of(item*.kind) {
             .text do { memory = text_memory((*str).from_unchecked(item*.bytes)) }
             .html do { memory = html_memory(item*.bytes) }
-            .bmp do { if item*.bytes.len > 14 { memory = bytes_memory(item*.bytes[14..]) } }
+            .bmp do {
+                if item*.bytes.len > 14 { memory = bytes_memory(item*.bytes[14..]) }
+            }
             .files do { memory = drop_memory(item*.bytes) }
             .raw do { memory = bytes_memory(item*.bytes) }
         }

@@ -354,7 +354,9 @@ choose := proc(owner: Handle, dialog: types.FileDialog, files: *mut FileList) ->
     }
     defer {
         for w: in [names&[..], specs&[..]] {
-            for x: in w { if x*? => y: { a.free(y) } }
+            for x: in w {
+                if x*? => y: { a.free(y) }
+            }
         }
     }
     if n > 0 {
@@ -447,7 +449,7 @@ static box_labels: [3]?[*]u16 = [null, null, null];
 static box_ids: [3]i32 = [0, 0, 0];
 
 box_activated := proc.callconv(.winapi)(code: i32, wparam: usize, lparam: isize) -> isize {
-    if code == 5 {                                      // HCBT_ACTIVATE: the box, about to show
+    if code == 5 { // HCBT_ACTIVATE: the box, about to show
         dialog := ([*mut]u8).from(wparam);
         for label: in box_labels&, id: in box_ids& {
             if label*? => text: { _ = SetDlgItemTextW(dialog, id*, text) }
@@ -477,7 +479,11 @@ message_box := proc(owner: ?Handle, box: types.MessageBox) -> ?usize {
     title := to_wide(a, box.title)? orelse return null;
     defer a.free(title);
     labels: [3]?*mut []u16 = [null, null, null];
-    defer { for l: in labels& { if l*? => w: { a.free(w) } } }
+    defer {
+        for l: in labels& {
+            if l*? => w: { a.free(w) }
+        }
+    }
     for i: in 0..3 {
         box_labels[i] = null;
         if i < n {

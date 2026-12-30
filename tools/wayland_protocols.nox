@@ -45,7 +45,9 @@ attr := proc(tag: *[]u8, name: *str) -> *[]u8 {
 };
 
 known := proc(all: *List(Interface), name: *[]u8) -> bool {
-    for x: in all*.elems { if x*.name.eq(name) { return true } }
+    for x: in all*.elems {
+        if x*.name.eq(name) { return true }
+    }
     return false;
 };
 
@@ -61,7 +63,10 @@ read := proc(a: Allocator, text: *[]u8, out: *mut List(Interface)) {
     i: usize = 0;
     in_request := false;
     while i < text.len {
-        if text[i]* != '<' { i += 1; continue }
+        if text[i]* != '<' {
+            i += 1;
+            continue;
+        }
         if text[i..].starts_with("<!--"&) {
             while i + 3 <= text.len and !text[i..i + 3].eq("-->"&) { i += 1 }
             continue;

@@ -2093,9 +2093,7 @@ tilt_of := proc(e: xi2.DeviceEvent, r: xi2.Range, fallback: f32) -> f32 {
 // A pen's event. X has no proximity events in XInput 2: the pen is near
 // from its first event to the pointer leaving the window.
 Window.pen_event := proc(this: *mut Self, pen: *xi2.Pen, e: xi2.DeviceEvent, got: *mut [4]Event) -> usize {
-    base := types.PenEvent{ .phase = .moved, .x = e.x, .y = e.y, .eraser = pen*.eraser, .buttons = this*.pen_buttons, .id = u32.from(pen*.id),
-        .pressure = share_of(e, pen*.pressure, 0.0),
-        .tilt = [tilt_of(e, pen*.tilt_x, 0.0), tilt_of(e, pen*.tilt_y, 0.0)] };
+    base := types.PenEvent{ .phase = .moved, .x = e.x, .y = e.y, .eraser = pen*.eraser, .buttons = this*.pen_buttons, .id = u32.from(pen*.id), .pressure = share_of(e, pen*.pressure, 0.0), .tilt = [tilt_of(e, pen*.tilt_x, 0.0), tilt_of(e, pen*.tilt_y, 0.0)] };
     n: usize = 0;
     if !this*.pen_near {
         this*.pen_near = true;
@@ -2111,12 +2109,12 @@ Window.pen_event := proc(this: *mut Self, pen: *xi2.Pen, e: xi2.DeviceEvent, got
     }
     down := e.kind == xi2.BUTTON_PRESS;
     switch e.detail {
-        1 do {                              // the tip
+        1 do { // the tip
             this*.pen_touching = down;
             base.phase = .down if down else .up;
             if !down { base.pressure = 0.0 }
         }
-        2, 3 do {                           // the barrel buttons
+        2, 3 do { // the barrel buttons
             bit: u8 = 1 if e.detail == 2 else 2;
             if down { this*.pen_buttons |= bit } else { this*.pen_buttons &= ~bit }
             base.buttons = this*.pen_buttons;

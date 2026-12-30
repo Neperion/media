@@ -96,8 +96,7 @@ display := proc(a: Allocator, line: *[]u8, runs: *[]text.BidiRun, out: *mut List
 main := proc() -> Result(Error) {
     a := std.heap.allocator;
     s := std.Stream.blocking();
-    sets := ["arabic"&, "hebrew"&, "latin"&, "emoji"&, "devanagari"&, "bengali"&, "gurmukhi"&, "gujarati"&, "oriya"&,
-        "tamil"&, "telugu"&, "kannada"&, "malayalam"&, "devanagari-old"&, "indic-none"&];
+    sets := ["arabic"&, "hebrew"&, "latin"&, "emoji"&, "devanagari"&, "bengali"&, "gurmukhi"&, "gujarati"&, "oriya"&, "tamil"&, "telugu"&, "kannada"&, "malayalam"&, "devanagari-old"&, "indic-none"&];
     for name: in sets { try shape_set(a, s, name) }
 
     refs := try std.fs.read_file(s, a, "tests/shapes/bidi.ref"&);

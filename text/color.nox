@@ -46,9 +46,7 @@ ColorBitmap.drop := proc(this: *mut Self, a: Allocator) {
 has_color := proc(font: *Font) -> bool {
     b := font*.data;
     d := font*.dir;
-    return find_table(b, d, "CBLC"&) != null and find_table(b, d, "CBDT"&) != null
-        or find_table(b, d, "sbix"&) != null
-        or find_table(b, d, "COLR"&) != null and find_table(b, d, "CPAL"&) != null;
+    return find_table(b, d, "CBLC"&) != null and find_table(b, d, "CBDT"&) != null or find_table(b, d, "sbix"&) != null or find_table(b, d, "COLR"&) != null and find_table(b, d, "CPAL"&) != null;
 };
 
 // Glyph `glyph` in colour at `px` pixels to the em; null when the font has
@@ -99,9 +97,7 @@ cbdt_png := proc(b: *[]u8, cblc: (usize, usize), cbdt: (usize, usize), glyph: u3
         last := u16_at(b, rec + 42);
         if glyph < first or glyph > last { continue }
         ppem := u32.from(b[rec + 45]*);
-        better := best == sizes
-            or f32.from(ppem) >= px and (f32.from(best_ppem) < px or ppem < best_ppem)
-            or f32.from(best_ppem) < px and ppem > best_ppem;
+        better := best == sizes or f32.from(ppem) >= px and (f32.from(best_ppem) < px or ppem < best_ppem) or f32.from(best_ppem) < px and ppem > best_ppem;
         if better {
             best = i;
             best_ppem = ppem;
@@ -208,9 +204,7 @@ sbix_png := proc(font: *Font, sbix: (usize, usize), glyph: u32, px: f32) -> ?Fou
     for i: in 0..strikes {
         s := at + usize.from(u32_at(b, at + 8 + i * 4));
         ppem := u16_at(b, s);
-        better := best == strikes
-            or f32.from(ppem) >= px and (f32.from(best_ppem) < px or ppem < best_ppem)
-            or f32.from(best_ppem) < px and ppem > best_ppem;
+        better := best == strikes or f32.from(ppem) >= px and (f32.from(best_ppem) < px or ppem < best_ppem) or f32.from(best_ppem) < px and ppem > best_ppem;
         if better {
             best = i;
             best_ppem = ppem;
@@ -219,12 +213,12 @@ sbix_png := proc(font: *Font, sbix: (usize, usize), glyph: u32, px: f32) -> ?Fou
     if best == strikes { return null }
     s := at + usize.from(u32_at(b, at + 8 + best * 4));
     g := glyph;
-    for _ in 0..4 {                 // a 'dupe' names another glyph's picture
+    for _ in 0..4 { // a 'dupe' names another glyph's picture
         start := s + usize.from(u32_at(b, s + 4 + usize.from(g) * 4));
         end := s + usize.from(u32_at(b, s + 8 + usize.from(g) * 4));
         if end <= start + 8 or end > at + len { return null }
         kind := u32_at(b, start + 4);
-        if kind == 0x64757065 {     // 'dupe'
+        if kind == 0x64757065 { // 'dupe'
             g = u16_at(b, start + 8);
             continue;
         }

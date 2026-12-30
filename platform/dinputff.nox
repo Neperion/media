@@ -232,10 +232,22 @@ Device.effect := proc(this: *mut Self, which: usize, params: [*]u8, size: u32, o
     axes: [1]u32 = [0];                     // DIJOFS_X
     directions: [1]i32 = [0];
     effect := Effect{
-        .size = 80, .flags = DIEFF_CARTESIAN_OFFSETS, .duration = INFINITE, .sample_period = 0,
-        .gain = 10000, .trigger_button = DIEB_NOTRIGGER, .trigger_repeat = 0, .axis_count = 1,
-        .axes = axes&, .directions = directions&, .envelope = null, .params_size = size, ._pad = 0,
-        .params = params, .start_delay = 0, ._pad2 = 0,
+        .size = 80,
+        .flags = DIEFF_CARTESIAN_OFFSETS,
+        .duration = INFINITE,
+        .sample_period = 0,
+        .gain = 10000,
+        .trigger_button = DIEB_NOTRIGGER,
+        .trigger_repeat = 0,
+        .axis_count = 1,
+        .axes = axes&,
+        .directions = directions&,
+        .envelope = null,
+        .params_size = size,
+        ._pad = 0,
+        .params = params,
+        .start_delay = 0,
+        ._pad2 = 0,
     };
     if this*.effects[which]? => e: {
         set := (*proc.callconv(.C)(this: Object, effect: *Effect, flags: u32) -> i32).from(method(e, SET_PARAMETERS));

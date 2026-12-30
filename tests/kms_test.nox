@@ -106,14 +106,26 @@ live := proc() {
         }
         if n < 8 {
             switch e* {
-                .key => k: do { kinds[n] = 'K' if k.down else 'k'; check(k.key == .a, f"the key: {k.key}") }
-                .text => ch: do { kinds[n] = 'T'; check(ch == 'a', f"typed {ch}") }
+                .key => k: do {
+                    kinds[n] = 'K' if k.down else 'k';
+                    check(k.key == .a, f"the key: {k.key}");
+                }
+                .text => ch: do {
+                    kinds[n] = 'T';
+                    check(ch == 'a', f"typed {ch}");
+                }
                 .motion => m: do {
                     kinds[n] = 'M';
                     check(m.dx == 10.0 and m.dy == 5.0 and m.x == 330.0 and m.y == 245.0, f"moved: {m.x} {m.y} {m.dx} {m.dy}");
                 }
-                .button => b: do { kinds[n] = 'B' if b.down else 'b'; check(b.button == .left and b.x == 330.0, f"the button: {b.button} {b.x}") }
-                .wheel => w: do { kinds[n] = 'W'; check(w.dy == -1.0, f"the wheel: {w.dy}") }
+                .button => b: do {
+                    kinds[n] = 'B' if b.down else 'b';
+                    check(b.button == .left and b.x == 330.0, f"the button: {b.button} {b.x}");
+                }
+                .wheel => w: do {
+                    kinds[n] = 'W';
+                    check(w.dy == -1.0, f"the wheel: {w.dy}");
+                }
                 else { kinds[n] = '?' }
             }
         }
@@ -224,7 +236,10 @@ touch := proc() {
             }
             .button => b: do {
                 switch b.source {
-                    .finger do { finger_mouse += 1; check(b.button == .left, "a finger is the left button") }
+                    .finger do {
+                        finger_mouse += 1;
+                        check(b.button == .left, "a finger is the left button");
+                    }
                     .pen do { pen_mouse += 1 }
                     .mouse do { check(false, "a mouse button from the touch screen") }
                 }

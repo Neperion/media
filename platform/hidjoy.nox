@@ -75,9 +75,14 @@ read_caps := proc(b: *[]u8, value: bool) -> Caps {
         return i32.bitcast(u32.from(b[at]*) | (u32.from(b[at + 1]*) << 8) | (u32.from(b[at + 2]*) << 16) | (u32.from(b[at + 3]*) << 24));
     };
     c := Caps{
-        .page = u16_at(b, 0), .report = b[2]*, .range = b[12]* != 0,
-        .first = u16_at(b, 56), .last = u16_at(b, 58 if b[12]* != 0 else 56),
-        .bits = 0, .low = 0, .high = 0,
+        .page = u16_at(b, 0),
+        .report = b[2]*,
+        .range = b[12]* != 0,
+        .first = u16_at(b, 56),
+        .last = u16_at(b, 58 if b[12]* != 0 else 56),
+        .bits = 0,
+        .low = 0,
+        .high = 0,
     };
     if value {
         c.bits = u16_at(b, 18);
@@ -118,11 +123,20 @@ add_value := proc(l: *mut Layout, page: u16, usage: u16, report: u8, bits: u16, 
         slot = 96 + (usage - 0x36);                 // sliders, dials, wheels
     } else if page == 2 {
         switch usage {
-            0xc8 do { slot = 1; l*.wheel = true }   // steering: by X
+            0xc8 do {
+                slot = 1;
+                l*.wheel = true;
+            } // steering: by X
             0xc4 do { slot = 17 }                   // accelerator: by Y
             0xc5 do { slot = 81 }                   // brake: by Rz
-            0xbb do { slot = 99; l*.throttle = true }     // throttle: a slider
-            0xba do { slot = 82; l*.throttle = true }     // rudder: by Rz
+            0xbb do {
+                slot = 99;
+                l*.throttle = true;
+            } // throttle: a slider
+            0xba do {
+                slot = 82;
+                l*.throttle = true;
+            } // rudder: by Rz
             else { return }
         }
     } else {
@@ -178,8 +192,7 @@ hat_bits := proc(v: *Value, raw: u32) -> u8 {
     x := i64.from(raw) - i64.from(v*.low);
     count := i64.from(v*.high) - i64.from(v*.low) + 1;
     if x < 0 or x >= count { return 0 }
-    eight := [types.HAT_UP, types.HAT_UP | types.HAT_RIGHT, types.HAT_RIGHT, types.HAT_RIGHT | types.HAT_DOWN,
-        types.HAT_DOWN, types.HAT_DOWN | types.HAT_LEFT, types.HAT_LEFT, types.HAT_LEFT | types.HAT_UP];
+    eight := [types.HAT_UP, types.HAT_UP | types.HAT_RIGHT, types.HAT_RIGHT, types.HAT_RIGHT | types.HAT_DOWN, types.HAT_DOWN, types.HAT_DOWN | types.HAT_LEFT, types.HAT_LEFT, types.HAT_LEFT | types.HAT_UP];
     if count == 4 { return eight[usize.from(x) * 2] }
     if count != 8 { return 0 }
     return eight[usize.from(x)];

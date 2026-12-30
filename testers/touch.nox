@@ -51,7 +51,9 @@ App := struct {
 
 App.now_down := proc(this: *Self) -> u32 {
     n: u32 = 0;
-    for f: in this*.fingers& { if f*.down { n += 1 } }
+    for f: in this*.fingers& {
+        if f*.down { n += 1 }
+    }
     return n;
 };
 
@@ -139,7 +141,9 @@ App.step := proc(this: *mut Self) -> bool {
         }
     }
     moving := this.now_down() > 0 or this*.pen != null;
-    for f: in this*.fingers& { if s*.now - f*.gone_at < 0.6 { moving = true } }
+    for f: in this*.fingers& {
+        if s*.now - f*.gone_at < 0.6 { moving = true }
+    }
     s*.animate = moving;
     if s.wants_frame() {
         u := s.begin_ui();

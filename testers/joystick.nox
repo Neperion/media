@@ -217,7 +217,9 @@ draw_stick := proc(this: *mut App, v: *Canvas, j: *media.Joystick, vw: f32, vh: 
     guid: [32]u8 = undefined;
     tag := kind_name(j*.kind);
     known := false;
-    for g: in j*.guid& { if g* != 0 { known = true } }
+    for g: in j*.guid& {
+        if g* != 0 { known = true }
+    }
     if known {
         v.label(0.0, 44.0, 12.5, .regular, L.dim, .left, f"{tag#s} · {j*.vendor#04x}:{j*.product#04x} · GUID {j.guid_text(guid mut&)#s}");
     } else {

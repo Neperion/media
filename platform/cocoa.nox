@@ -423,18 +423,25 @@ make_classes := proc() {
 // ---- the methods media adds (AppKit calls them while events are handled)
 
 yes := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd; _ = arg;
+    _ = this;
+    _ = cmd;
+    _ = arg;
     return 1;
 };
 
 yes2 := proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize {
-    _ = this; _ = cmd; _ = a; _ = b;
+    _ = this;
+    _ = cmd;
+    _ = a;
+    _ = b;
     return 1;
 };
 
 // (keys come from the queue: the view only keeps AppKit from beeping)
 nothing := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd; _ = arg;
+    _ = this;
+    _ = cmd;
+    _ = arg;
     return 0;
 };
 
@@ -451,7 +458,8 @@ plain_text := proc(text: Obj) -> Obj {
 };
 
 insert_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len: usize) {
-    _ = cmd; _ = len;
+    _ = cmd;
+    _ = len;
     s := shared_of_view(this)? orelse return;
     // An accent chosen in the menu of a held letter replaces that letter:
     // a Backspace first, as the letter before the caret (`selected_range`).
@@ -464,7 +472,8 @@ insert_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len:
 };
 
 set_marked_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, len: usize) {
-    _ = cmd; _ = len;
+    _ = cmd;
+    _ = len;
     s := shared_of_view(this)? orelse return;
     plain := plain_text(text);
     // the caret in UTF-16 units: in bytes, the length of what is before it
@@ -474,29 +483,38 @@ set_marked_text := proc.callconv(.C)(this: Obj, cmd: Sel, text: Obj, at: usize, 
 };
 
 unmark_text := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = cmd; _ = arg;
+    _ = cmd;
+    _ = arg;
     if shared_of_view(this)? => s: { s.compose(""&, 0) }
     return 0;
 };
 
 has_marked_text := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = cmd; _ = arg;
+    _ = cmd;
+    _ = arg;
     s := shared_of_view(this)? orelse return 0;
     return 1 if s*.composing_len > 0 else 0;
 };
 
 no_attributes := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd; _ = arg;
+    _ = this;
+    _ = cmd;
+    _ = arg;
     return usize.from(send(class("NSArray\x00"&), "array\x00"&));
 };
 
 no_substring := proc.callconv(.C)(this: Obj, cmd: Sel, at: usize, len: usize, actual: usize) -> Obj {
-    _ = this; _ = cmd; _ = at; _ = len; _ = actual;
+    _ = this;
+    _ = cmd;
+    _ = at;
+    _ = len;
+    _ = actual;
     return null;
 };
 
 selected_range := proc.callconv(.C)(this: Obj, cmd: Sel) -> Range {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     return .{ .location = 0, .length = 0 };
 };
 
@@ -513,7 +531,10 @@ marked_range := proc.callconv(.C)(this: Obj, cmd: Sel) -> Range {
 
 // Where the list of choices goes: by the caret, on the screen.
 first_rect := proc.callconv(.C)(this: Obj, cmd: Sel, at: usize, len: usize, actual: usize) -> Rect {
-    _ = cmd; _ = at; _ = len; _ = actual;
+    _ = cmd;
+    _ = at;
+    _ = len;
+    _ = actual;
     s := shared_of_view(this)? orelse return .{ };
     k := f64.from(s*.scale);
     content := content_rect(s*.window, objc.get_rect(s*.window, "frame\x00"&));
@@ -526,12 +547,16 @@ first_rect := proc.callconv(.C)(this: Obj, cmd: Sel, at: usize, len: usize, actu
 };
 
 index_at := proc.callconv(.C)(this: Obj, cmd: Sel, x: f64, y: f64) -> usize {
-    _ = this; _ = cmd; _ = x; _ = y;
+    _ = this;
+    _ = cmd;
+    _ = x;
+    _ = y;
     return NOT_FOUND;
 };
 
 mouse_entered := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = cmd; _ = arg;
+    _ = cmd;
+    _ = arg;
     if shared_of_view(this)? => s: {
         s*.inside = true;
         s.push(.{ .pointer_inside = true });
@@ -541,7 +566,8 @@ mouse_entered := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 mouse_exited := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = cmd; _ = arg;
+    _ = cmd;
+    _ = arg;
     if shared_of_view(this)? => s: {
         s*.inside = false;
         s.push(.{ .pointer_inside = false });
@@ -554,7 +580,8 @@ mouse_exited := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 cursor_update := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = cmd; _ = arg;
+    _ = cmd;
+    _ = arg;
     if shared_of_view(this)? => s: { show_cursor(s) }
     return 0;
 };
@@ -572,7 +599,8 @@ drag_entered := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 drag_exited := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = cmd; _ = arg;
+    _ = cmd;
+    _ = arg;
     if shared_of_view(this)? => s: { s.push(.drag_left) }
     return 0;
 };
@@ -599,13 +627,15 @@ drag_dropped := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 should_close := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of(arg)? => s: { s.push(.quit) }
     return 0;                                   // the program closes it
 };
 
 did_resize := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: {
         old := s*.area;
         measure(s);
@@ -621,13 +651,15 @@ did_resize := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 did_move := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: { place(s) }
     return 0;
 };
 
 became_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: {
         s*.focused = true;
         s.push(.{ .focus = true });
@@ -637,7 +669,8 @@ became_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 resigned_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: {
         s*.focused = false;
         stop_composing(s);
@@ -651,19 +684,22 @@ resigned_key := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 minimized := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: { s.push(.minimized) }
     return 0;
 };
 
 deminimized := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: { s.push(.restored) }
     return 0;
 };
 
 scale_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: {
         old := s*.scale;
         old_area := s*.area;
@@ -679,7 +715,8 @@ scale_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 screen_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: {
         // (AppKit also says so when the window comes back from the Dock or
         // from fullscreen, on the screen it was on)
@@ -700,7 +737,8 @@ screen_number := proc(window: Obj) -> usize {
 };
 
 occlusion_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if shared_of_note(arg)? => s: {
         hidden := get_u(s*.window, "occlusionState\x00"&) & 2 == 0;      // NSWindowOcclusionStateVisible
         if hidden != s*.occluded {
@@ -712,13 +750,17 @@ occlusion_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 };
 
 should_terminate := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd; _ = arg;
+    _ = this;
+    _ = cmd;
+    _ = arg;
     every_window(.quit);
     return 0;                                   // NSTerminateCancel: the program ends itself
 };
 
 screens_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd; _ = arg;
+    _ = this;
+    _ = cmd;
+    _ = arg;
     every_window(.screens_changed);
     return 0;
 };
@@ -726,19 +768,24 @@ screens_changed := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
 static tray_owner: ?*mut Shared = null;
 
 tray_clicked := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd; _ = arg;
+    _ = this;
+    _ = cmd;
+    _ = arg;
     if tray_owner? => s: { s.push(.tray_clicked) }
     return 0;
 };
 
 tray_item := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
-    _ = this; _ = cmd;
+    _ = this;
+    _ = cmd;
     if tray_owner? => s: { s.push(.{ .tray_menu = u32.truncate(get_u(arg, "tag\x00"&)) }) }
     return 0;
 };
 
 note_clicked := proc.callconv(.C)(this: Obj, cmd: Sel, a: Obj, b: Obj) -> usize {
-    _ = this; _ = cmd; _ = a;
+    _ = this;
+    _ = cmd;
+    _ = a;
     // (one from an earlier run opens the program and is no event)
     id := objc.string_of(send(b, "identifier\x00"&))? orelse return 0;
     n: u32 = 0;
@@ -1119,7 +1166,9 @@ Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
     defer objc.pool_pop(pool);
     if input? => field: {
         moved := !s*.typing;
-        for v: in field.area&, was: in s*.text_area& { if v* != was* { moved = true } }
+        for v: in field.area&, was: in s*.text_area& {
+            if v* != was* { moved = true }
+        }
         s*.typing = true;
         s*.text_area = field.area;
         if moved { _ = send(send(s*.view, "inputContext\x00"&), "invalidateCharacterCoordinates\x00"&) }
@@ -1330,7 +1379,9 @@ menu_of := proc(items: *[]types.MenuItem, parent: u32) -> Obj {
         }
         has_children := false;
         if item*.id != 0 {
-            for other: in items { if other*.parent == item*.id { has_children = true } }
+            for other: in items {
+                if other*.parent == item*.id { has_children = true }
+            }
         }
         // (an item that opens a menu does nothing itself)
         action := sel("trayItem:\x00"&) if !has_children else null;
@@ -1423,7 +1474,10 @@ Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
             _ = send(tile, "display\x00"&);
             return;
         }
-        .busy do { from = 0.3; to = 0.7 }
+        .busy do {
+            from = 0.3;
+            to = 0.7;
+        }
         .value => v: do { to = f64.from(std.math.clamp(v, 0.0, 1.0)) }
         .paused => v: do {
             to = f64.from(std.math.clamp(v, 0.0, 1.0));
@@ -1762,7 +1816,9 @@ Window.wake := proc(this: *Self) {
 // The program's own files can't join AppKit's wait here (wake from a
 // thread that waits on them instead): false.
 Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
-    _ = this; _ = fd; _ = on;
+    _ = this;
+    _ = fd;
+    _ = on;
     return false;
 };
 
@@ -2049,7 +2105,10 @@ motion := proc(s: *mut Shared, e: Obj) {
     s*.last = at;
     pen := false;
     switch objc.get_i(e, "subtype\x00"&) & 0xffff {
-        SUBTYPE_TABLET_POINT do { pen = true; pen_moved(s, e) }
+        SUBTYPE_TABLET_POINT do {
+            pen = true;
+            pen_moved(s, e);
+        }
         SUBTYPE_TABLET_PROXIMITY do { proximity(s, e) }
         else { }
     }
@@ -2121,11 +2180,21 @@ static pad_count: usize = 0;
 
 // The extended gamepad profile's elements, by PadButton's numbers.
 PAD_ELEMENTS: [15]*str = [
-    "buttonA\x00"&, "buttonB\x00"&, "buttonX\x00"&, "buttonY\x00"&,
-    "buttonOptions\x00"&, "buttonHome\x00"&, "buttonMenu\x00"&,
-    "leftThumbstickButton\x00"&, "rightThumbstickButton\x00"&,
-    "leftShoulder\x00"&, "rightShoulder\x00"&,
-    ""&, ""&, ""&, ""&,                 // the D-pad: below
+    "buttonA\x00"&,
+    "buttonB\x00"&,
+    "buttonX\x00"&,
+    "buttonY\x00"&,
+    "buttonOptions\x00"&,
+    "buttonHome\x00"&,
+    "buttonMenu\x00"&,
+    "leftThumbstickButton\x00"&,
+    "rightThumbstickButton\x00"&,
+    "leftShoulder\x00"&,
+    "rightShoulder\x00"&,
+    ""&,
+    ""&,
+    ""&,
+    ""&, // the D-pad: below
 ];
 
 read_pad := proc(s: *mut Shared, id: types.PadId, pad: Obj) {
@@ -2167,35 +2236,53 @@ Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
 };
 
 Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
-    _ = this; _ = joystick; _ = force;
+    _ = this;
+    _ = joystick;
+    _ = force;
     return false;
 };
 
 Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
-    _ = this; _ = joystick; _ = strength; _ = gain;
+    _ = this;
+    _ = joystick;
+    _ = strength;
+    _ = gain;
     return false;
 };
 
 // GameController names the buttons itself: mapping lines aren't used.
 Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
-    _ = this; _ = text;
+    _ = this;
+    _ = text;
     return 0;
 };
 
 // Rumble goes through Core Haptics on macOS: not yet.
 Window.rumble := proc(this: *mut Self, pad: types.PadId, low: f32, high: f32, duration: f32) -> bool {
-    _ = this; _ = pad; _ = low; _ = high; _ = duration;
+    _ = this;
+    _ = pad;
+    _ = low;
+    _ = high;
+    _ = duration;
     return false;
 };
 
 Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
-    _ = this; _ = pad; _ = side; _ = bands; _ = duration;
+    _ = this;
+    _ = pad;
+    _ = side;
+    _ = bands;
+    _ = duration;
     return false;
 };
 
 // Trigger motors aren't driven on macOS yet: false.
 Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, right: f32, duration: f32) -> bool {
-    _ = this; _ = pad; _ = left; _ = right; _ = duration;
+    _ = this;
+    _ = pad;
+    _ = left;
+    _ = right;
+    _ = duration;
     return false;
 };
 
@@ -2223,7 +2310,10 @@ Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
 };
 
 Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
-    _ = this; _ = pad; _ = which; _ = effect;
+    _ = this;
+    _ = pad;
+    _ = which;
+    _ = effect;
     return false;
 };
 

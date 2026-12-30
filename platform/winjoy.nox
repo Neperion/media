@@ -140,16 +140,28 @@ WinJoy.open := proc(this: *mut Self, p: *mut pads.Pads, f: *hidwin.Found) -> boo
     both: [257]u8 = undefined;
     at: usize = 0;
     if lengths[0] > 0 and lengths[1] > 0 {
-        for b: in maker&[0..lengths[0]] { both[at] = b*; at += 1 }
+        for b: in maker&[0..lengths[0]] {
+            both[at] = b*;
+            at += 1;
+        }
         both[at] = ' ';
         at += 1;
     }
-    for b: in name { both[at] = b*; at += 1 }
+    for b: in name {
+        both[at] = b*;
+        at += 1;
+    }
     bus: u16 = 5 if f*.vendor == 0 or f*.bluetooth else 3;
     info2 := pads.StickInfo{
-        .name = name, .vendor = f*.vendor, .product = f*.product, .version = f*.version, .bus = bus,
+        .name = name,
+        .vendor = f*.vendor,
+        .product = f*.product,
+        .version = f*.version,
+        .bus = bus,
         .guid = mapping.make_guid(bus, f*.vendor, f*.product, f*.version, both&[0..at], 0, 0),
-        .buttons = s.layout.button_count, .axes = s.layout.axis_count, .hats = s.layout.hat_count,
+        .buttons = s.layout.button_count,
+        .axes = s.layout.axis_count,
+        .hats = s.layout.hat_count,
         .kind = types.joystick_kind(name, s.layout.wheel, s.layout.throttle),
     };
     if p.add_joystick(info2)? => id: {

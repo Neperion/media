@@ -50,7 +50,10 @@ Player.render := proc(this: *mut Self, out: *mut []f32) {
         for i: in 0..out.len / 2 {
             t := f64.from(at) * step;
             f := usize.from(t);
-            if f + 1 >= frames { at = 0; continue }      // round again
+            if f + 1 >= frames {
+                at = 0;
+                continue;
+            } // round again
             k := f32.from(t - f64.from(f));
             for side: in 0..2 {
                 c := side if ch > 1 else 0;
@@ -124,7 +127,9 @@ App.step := proc(this: *mut Self) -> bool {
     s := this*.shell mut&;
     for e: in s.poll() {
         switch e* {
-            .key => k: do { if k.down and !k.repeat and k.key == .space { this.toggle() } }
+            .key => k: do {
+                if k.down and !k.repeat and k.key == .space { this.toggle() }
+            }
             .button => b: do {
                 r := s.rect_of(this*.wave_box);
                 if b.button == .left and b.down and r.contains(b.x, b.y) {
@@ -132,7 +137,9 @@ App.step := proc(this: *mut Self) -> bool {
                 }
             }
             .drop do { this.take() }
-            .chosen => got: do { if got { this.take() } }
+            .chosen => got: do {
+                if got { this.take() }
+            }
             else { }
         }
     }
@@ -237,8 +244,7 @@ main := proc() -> i32 {
     app = .{
         .shell = kit.Shell.open("Sound files"&, [1080, 720])? orelse return 1,
         .files = [plain, FLAC&, MP3&, VORBIS&, OPUS&, FLAC&],
-        .rows = [list.Row{ .name = "WAV"& }, list.Row{ .name = "FLAC"& }, list.Row{ .name = "MP3, 96 kbit/s"& }, list.Row{ .name = "Ogg Vorbis, quality 2"& },
-            list.Row{ .name = "Opus, 48 kbit/s"& }, list.Row{ .name = "Yours"& }],
+        .rows = [list.Row{ .name = "WAV"& }, list.Row{ .name = "FLAC"& }, list.Row{ .name = "MP3, 96 kbit/s"& }, list.Row{ .name = "Ogg Vorbis, quality 2"& }, list.Row{ .name = "Opus, 48 kbit/s"& }, list.Row{ .name = "Yours"& }],
     };
     for r: in app.rows mut&, f: in app.files& { r*.bytes = f*.len }
     app.player.clips[1] = whole;

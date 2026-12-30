@@ -17,19 +17,19 @@ static pixels: [WIDTH * HEIGHT]u32 = undefined;
 
 Game := struct {
     win: media.Window,
-//# state
+    //# state
     now: f64 = 0.0,             // when the last frame was drawn, in seconds
     basket: f32 = 320.0,        // its middle
     left: bool = false,         // these keys are held
     right: bool = false,
-//#
+    //#
 };
 //#
 
 //# step
 // One frame of the game. False ends it.
 Game.step := proc(this: *mut Self) -> bool {
-//# events
+    //# events
     events: [64]media.Event = undefined;
     for e: in this*.win mut&.poll(events mut&[..]) {
         switch e* {
@@ -37,29 +37,29 @@ Game.step := proc(this: *mut Self) -> bool {
                 this*.win mut&.close();
                 return false;
             }
-//# keys
+            //# keys
             .key => k: do {
                 if k.key == .left { this*.left = k.down }
                 if k.key == .right { this*.right = k.down }
             }
-//#
+            //#
             else { }
         }
     }
-//#
+    //#
 
-//# time
+    //# time
     now := media.seconds();
     passed := f32.from(std.math.min(now - this*.now, 0.1));
     this*.now = now;
-//#
-//# move
+    //#
+    //# move
     if this*.left { this*.basket -= SPEED * passed }
     if this*.right { this*.basket += SPEED * passed }
     this*.basket = std.math.clamp(this*.basket, BASKET_WIDTH / 2.0, f32.from(WIDTH) - BASKET_WIDTH / 2.0);
-//#
+    //#
 
-//# draw
+    //# draw
     // the sky, darker at the top
     for y: in 0..HEIGHT {
         shade := u32.from(y * 60 / HEIGHT);
@@ -67,11 +67,11 @@ Game.step := proc(this: *mut Self) -> bool {
             pixel* = (8 + shade / 3) << 16 | (12 + shade / 2) << 8 | (32 + shade);
         }
     }
-//# box
+    //# box
     box(this*.basket - BASKET_WIDTH / 2.0, BASKET_TOP, BASKET_WIDTH, 26.0, 0xe8743b);
-//#
+    //#
     this*.win mut&.present(pixels&[..], u32.from(WIDTH), u32.from(HEIGHT));
-//#
+    //#
     return true;
 };
 //#

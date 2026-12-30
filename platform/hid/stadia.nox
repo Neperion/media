@@ -18,17 +18,22 @@ Out := device.Out;
 Ask := device.Ask;
 
 start := proc(d: *mut Device, now: f64, out: *mut Out) -> Ask {
-    _ = now; _ = out;
+    _ = now;
+    _ = out;
     d*.ready = true;
     return .nothing;
 };
 
 // The hat: 0 up, then clockwise to 7 up-left; 8 none. [up, right, down, left]
 HAT: [9][4]bool = [
-    [true, false, false, false], [true, true, false, false],
-    [false, true, false, false], [false, true, true, false],
-    [false, false, true, false], [false, false, true, true],
-    [false, false, false, true], [true, false, false, true],
+    [true, false, false, false],
+    [true, true, false, false],
+    [false, true, false, false],
+    [false, true, true, false],
+    [false, false, true, false],
+    [false, false, true, true],
+    [false, false, false, true],
+    [true, false, false, true],
     [false, false, false, false],
 ];
 
@@ -38,7 +43,8 @@ stick := proc(v: u8) -> f32 {
 };
 
 input := proc(d: *mut Device, r: *[]u8, now: f64, into: *mut Reading) -> bool {
-    _ = d; _ = now;
+    _ = d;
+    _ = now;
     if r.len < 10 or r[0]* != 0x03 { return false }
     hat := HAT[usize.from(std.math.min(r[1]*, 8))];
     into.button(.dpad_up, hat[0]);

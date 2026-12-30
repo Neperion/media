@@ -90,8 +90,16 @@ ICANON: u32 = 2;
 // drm_mode_modeinfo
 ModeInfo := struct.ordered {
     clock: u32 = 0,
-    hdisplay: u16 = 0, hsync_start: u16 = 0, hsync_end: u16 = 0, htotal: u16 = 0, hskew: u16 = 0,
-    vdisplay: u16 = 0, vsync_start: u16 = 0, vsync_end: u16 = 0, vtotal: u16 = 0, vscan: u16 = 0,
+    hdisplay: u16 = 0,
+    hsync_start: u16 = 0,
+    hsync_end: u16 = 0,
+    htotal: u16 = 0,
+    hskew: u16 = 0,
+    vdisplay: u16 = 0,
+    vsync_start: u16 = 0,
+    vsync_end: u16 = 0,
+    vtotal: u16 = 0,
+    vscan: u16 = 0,
     vrefresh: u32 = 0,
     flags: u32 = 0,
     kind: u32 = 0,
@@ -100,17 +108,37 @@ ModeInfo := struct.ordered {
 
 // drm_mode_card_res
 CardRes := struct.ordered {
-    fbs: u64 = 0, crtcs: u64 = 0, connectors: u64 = 0, encoders: u64 = 0,
-    count_fbs: u32 = 0, count_crtcs: u32 = 0, count_connectors: u32 = 0, count_encoders: u32 = 0,
-    min_width: u32 = 0, max_width: u32 = 0, min_height: u32 = 0, max_height: u32 = 0,
+    fbs: u64 = 0,
+    crtcs: u64 = 0,
+    connectors: u64 = 0,
+    encoders: u64 = 0,
+    count_fbs: u32 = 0,
+    count_crtcs: u32 = 0,
+    count_connectors: u32 = 0,
+    count_encoders: u32 = 0,
+    min_width: u32 = 0,
+    max_width: u32 = 0,
+    min_height: u32 = 0,
+    max_height: u32 = 0,
 };
 
 // drm_mode_get_connector
 GetConnector := struct.ordered {
-    encoders: u64 = 0, modes: u64 = 0, props: u64 = 0, prop_values: u64 = 0,
-    count_modes: u32 = 0, count_props: u32 = 0, count_encoders: u32 = 0,
-    encoder_id: u32 = 0, connector_id: u32 = 0, connector_type: u32 = 0, connector_type_id: u32 = 0,
-    connection: u32 = 0, mm_width: u32 = 0, mm_height: u32 = 0, subpixel: u32 = 0,
+    encoders: u64 = 0,
+    modes: u64 = 0,
+    props: u64 = 0,
+    prop_values: u64 = 0,
+    count_modes: u32 = 0,
+    count_props: u32 = 0,
+    count_encoders: u32 = 0,
+    encoder_id: u32 = 0,
+    connector_id: u32 = 0,
+    connector_type: u32 = 0,
+    connector_type_id: u32 = 0,
+    connection: u32 = 0,
+    mm_width: u32 = 0,
+    mm_height: u32 = 0,
+    subpixel: u32 = 0,
     pad: u32 = 0,
 };
 
@@ -251,7 +279,6 @@ State.pop := proc(this: *mut Self) -> ?Event {
     this*.count -= 1;
     return e;
 };
-
 
 // "/dev/dri/card<n>" with its 0.
 card_path := proc(n: u32, out: *mut [24]u8) -> [*]u8 {
@@ -509,7 +536,8 @@ Window.close := proc(this: *mut Self) {
 
 // The screen has one window: this.
 Window.open_window := proc(this: *mut Self, options: WindowOptions) -> Result(MediaError, Self) {
-    _ = this; _ = options;
+    _ = this;
+    _ = options;
     return .{ .window = "the screen without a desktop has one window"& };
 };
 
@@ -579,11 +607,25 @@ copy_scaled := proc(pixels: *[]u32, width: u32, height: u32, map: usize, pitch: 
 BLACK: u32 = 0xff000000;
 WHITE: u32 = 0xffffffff;
 ARROW: [19]*str = [
-    "X..........."&, "XX.........."&, "XOX........."&, "XOOX........"&,
-    "XOOOX......."&, "XOOOOX......"&, "XOOOOOX....."&, "XOOOOOOX...."&,
-    "XOOOOOOOX..."&, "XOOOOOOOOX.."&, "XOOOOOOOOOX."&, "XOOOOOOXXXXX"&,
-    "XOOOXOOX...."&, "XOOXXOOX...."&, "XOX..XOOX..."&, "XX...XOOX..."&,
-    "X.....XOOX.."&, "......XOOX.."&, ".......XX..."&,
+    "X..........."&,
+    "XX.........."&,
+    "XOX........."&,
+    "XOOX........"&,
+    "XOOOX......."&,
+    "XOOOOX......"&,
+    "XOOOOOX....."&,
+    "XOOOOOOX...."&,
+    "XOOOOOOOX..."&,
+    "XOOOOOOOOX.."&,
+    "XOOOOOOOOOX."&,
+    "XOOOOOOXXXXX"&,
+    "XOOOXOOX...."&,
+    "XOOXXOOX...."&,
+    "XOX..XOOX..."&,
+    "XX...XOOX..."&,
+    "X.....XOOX.."&,
+    "......XOOX.."&,
+    ".......XX..."&,
 ];
 
 State.draw_pointer := proc(this: *mut Self, map: usize, pitch: u32) {
@@ -728,7 +770,9 @@ State.input := proc(this: *mut Self, index: usize, e: InputEvent) {
         switch e.kind {
             0 do { this.report_touch(index) }
             1 do { pen_button(d, usize.from(e.code), e.value != 0) }
-            3 do { if d*.touch { touch_axis(d, usize.from(e.code), e.value) } else { pen_axis(d, usize.from(e.code), e.value) } }
+            3 do {
+                if d*.touch { touch_axis(d, usize.from(e.code), e.value) } else { pen_axis(d, usize.from(e.code), e.value) }
+            }
             else { }
         }
         if !d*.keyboard { return }
@@ -757,8 +801,14 @@ touch_axis := proc(d: *mut Input, axis: usize, value: i32) {
     f := d*.fingers mut&[d*.slot];
     switch axis {
         ABS_MT_TRACKING_ID do { f*.id = value }
-        ABS_MT_POSITION_X do { f*.at[0] = value; f*.moved = true }
-        ABS_MT_POSITION_Y do { f*.at[1] = value; f*.moved = true }
+        ABS_MT_POSITION_X do {
+            f*.at[0] = value;
+            f*.moved = true;
+        }
+        ABS_MT_POSITION_Y do {
+            f*.at[1] = value;
+            f*.moved = true;
+        }
         ABS_MT_PRESSURE do { f*.level = value }
         else { }
     }
@@ -766,19 +816,40 @@ touch_axis := proc(d: *mut Input, axis: usize, value: i32) {
 
 pen_axis := proc(d: *mut Input, axis: usize, value: i32) {
     switch axis {
-        ABS_X do { d*.at[0] = value; d*.pen_moved = true }
-        ABS_Y do { d*.at[1] = value; d*.pen_moved = true }
-        ABS_PRESSURE do { d*.level = value; d*.pen_moved = true }
-        ABS_TILT_X do { d*.tilt[0] = value; d*.pen_moved = true }
-        ABS_TILT_Y do { d*.tilt[1] = value; d*.pen_moved = true }
+        ABS_X do {
+            d*.at[0] = value;
+            d*.pen_moved = true;
+        }
+        ABS_Y do {
+            d*.at[1] = value;
+            d*.pen_moved = true;
+        }
+        ABS_PRESSURE do {
+            d*.level = value;
+            d*.pen_moved = true;
+        }
+        ABS_TILT_X do {
+            d*.tilt[0] = value;
+            d*.pen_moved = true;
+        }
+        ABS_TILT_Y do {
+            d*.tilt[1] = value;
+            d*.pen_moved = true;
+        }
         else { }
     }
 };
 
 pen_button := proc(d: *mut Input, code: usize, down: bool) {
     switch code {
-        BTN_TOOL_PEN do { d*.near = down; if down { d*.eraser = false } }
-        BTN_TOOL_RUBBER do { d*.near = down; if down { d*.eraser = true } }
+        BTN_TOOL_PEN do {
+            d*.near = down;
+            if down { d*.eraser = false }
+        }
+        BTN_TOOL_RUBBER do {
+            d*.near = down;
+            if down { d*.eraser = true }
+        }
         BTN_TOUCH do { d*.tip = down }
         BTN_STYLUS do { d*.buttons = (d*.buttons | 1) if down else (d*.buttons & ~u8.from(1)) }
         BTN_STYLUS2 do { d*.buttons = (d*.buttons | 2) if down else (d*.buttons & ~u8.from(2)) }
@@ -929,7 +1000,9 @@ State.key_or_button := proc(this: *mut Self, code: u16, value: i32) {
         100 do { this*.alt[1] = down }
         125 do { this*.meta[0] = down }
         126 do { this*.meta[1] = down }
-        58 do { if value == 1 { this*.caps = !this*.caps } }
+        58 do {
+            if value == 1 { this*.caps = !this*.caps }
+        }
         else { }
     }
     key := keymap.from_evdev(u32.from(code));
@@ -991,7 +1064,9 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         if s*.signals? => sigs: {
             reader := sigs;
             switch reader mut&.next(std.Stream.blocking(), 0) {
-                .ok => got: do { if got != null { s.push(.quit) } }
+                .ok => got: do {
+                    if got != null { s.push(.quit) }
+                }
                 .err do { }
             }
         }
@@ -1065,25 +1140,76 @@ Window.scale := proc(this: *Self) -> f32 {
     return 1.0;
 };
 
-Window.set_title := proc(this: *Self, title: *str) { _ = this; _ = title };
-Window.position := proc(this: *Self) -> [2]i32 { _ = this; return [0, 0] };
-Window.move_to := proc(this: *mut Self, x: i32, y: i32) { _ = this; _ = x; _ = y };
-Window.resize := proc(this: *mut Self, width: u32, height: u32) { _ = this; _ = width; _ = height };
-Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) { _ = this; _ = min; _ = max };
+Window.set_title := proc(this: *Self, title: *str) {
+    _ = this;
+    _ = title;
+};
+Window.position := proc(this: *Self) -> [2]i32 {
+    _ = this;
+    return [0, 0];
+};
+Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
+    _ = this;
+    _ = x;
+    _ = y;
+};
+Window.resize := proc(this: *mut Self, width: u32, height: u32) {
+    _ = this;
+    _ = width;
+    _ = height;
+};
+Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
+    _ = this;
+    _ = min;
+    _ = max;
+};
 Window.minimize := proc(this: *mut Self) { _ = this };
 Window.maximize := proc(this: *mut Self) { _ = this };
 Window.restore := proc(this: *mut Self) { _ = this };
-Window.set_borderless := proc(this: *mut Self, on: bool) { _ = this; _ = on };
-Window.set_on_top := proc(this: *mut Self, on: bool) { _ = this; _ = on };
+Window.set_borderless := proc(this: *mut Self, on: bool) {
+    _ = this;
+    _ = on;
+};
+Window.set_on_top := proc(this: *mut Self, on: bool) {
+    _ = this;
+    _ = on;
+};
 Window.flash := proc(this: *mut Self) { _ = this };
-Window.fullscreen := proc(this: *Self, on: bool) { _ = this; _ = on };        // (always)
-Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) { _ = this; _ = areas };
-Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) { _ = this; _ = width; _ = height };
-Window.set_opacity := proc(this: *mut Self, opacity: f32) { _ = this; _ = opacity };
-Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) { _ = this; _ = pixels; _ = width; _ = height };
-Window.set_progress := proc(this: *mut Self, progress: types.Progress) { _ = this; _ = progress };
-Window.keep_awake := proc(this: *mut Self, on: bool) { _ = this; _ = on };     // (a console in graphics mode doesn't blank)
-Window.text_input := proc(this: *mut Self, input: ?types.TextInput) { _ = this; _ = input };
+Window.fullscreen := proc(this: *Self, on: bool) {
+    _ = this;
+    _ = on;
+}; // (always)
+Window.set_drag_areas := proc(this: *mut Self, areas: *[]types.DragArea) {
+    _ = this;
+    _ = areas;
+};
+Window.set_aspect := proc(this: *mut Self, width: u32, height: u32) {
+    _ = this;
+    _ = width;
+    _ = height;
+};
+Window.set_opacity := proc(this: *mut Self, opacity: f32) {
+    _ = this;
+    _ = opacity;
+};
+Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
+    _ = this;
+    _ = pixels;
+    _ = width;
+    _ = height;
+};
+Window.set_progress := proc(this: *mut Self, progress: types.Progress) {
+    _ = this;
+    _ = progress;
+};
+Window.keep_awake := proc(this: *mut Self, on: bool) {
+    _ = this;
+    _ = on;
+}; // (a console in graphics mode doesn't blank)
+Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
+    _ = this;
+    _ = input;
+};
 
 Window.composition := proc(this: *Self) -> types.Composition {
     return .{ .text = (*str).from_unchecked(this*.s*.composing&[0..0]), .caret = 0 };
@@ -1203,7 +1329,8 @@ Window.handle := proc(this: *Self) -> WindowHandle {
 // ---- what a desktop would give: little here
 
 Window.message_box := proc(this: *mut Self, box: types.MessageBox) -> ?usize {
-    _ = this; _ = box;
+    _ = this;
+    _ = box;
     return null;
 };
 
@@ -1213,11 +1340,15 @@ Window.set_tray := proc(this: *mut Self, tray: ?types.Tray) -> bool {
 };
 
 Window.notify := proc(this: *mut Self, n: types.Notification) -> ?u32 {
-    _ = this; _ = n;
+    _ = this;
+    _ = n;
     return null;
 };
 
-Window.withdraw := proc(this: *mut Self, id: u32) { _ = this; _ = id };
+Window.withdraw := proc(this: *mut Self, id: u32) {
+    _ = this;
+    _ = id;
+};
 
 Window.appearance := proc(this: *mut Self) -> types.Appearance {
     _ = this;
@@ -1225,12 +1356,14 @@ Window.appearance := proc(this: *mut Self) -> types.Appearance {
 };
 
 Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {
-    _ = this; _ = url;
+    _ = this;
+    _ = url;
     return .{ .window = "no desktop to open links"& };
 };
 
 Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
-    _ = this; _ = dialog;
+    _ = this;
+    _ = dialog;
     return .{ .file = "no desktop for a file dialog"& };
 };
 
@@ -1239,7 +1372,9 @@ Window.files := proc(this: *mut Self) -> types.Files {
 };
 
 Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Result(MediaError, *mut []u8) {
-    _ = this; _ = i; _ = a;
+    _ = this;
+    _ = i;
+    _ = a;
     return .{ .file = "no such file"& };
 };
 

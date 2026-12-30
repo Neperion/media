@@ -47,8 +47,7 @@ fill := proc(px: *mut []u32, w: u32, x0: u32, y0: u32, bw: u32, bh: u32, colour:
 App.open_menu := proc(this: *mut Self, at: [2]f32) {
     this.close(this*.menu mut&);
     size := [180, ITEM_H * MENU_ITEMS];
-    options := media.WindowOptions{ .title = "Menu"&, .size = size, .kind = .popup_menu,
-        .position = [i32.from(at[0]), i32.from(at[1])] };
+    options := media.WindowOptions{ .title = "Menu"&, .size = size, .kind = .popup_menu, .position = [i32.from(at[0]), i32.from(at[1])] };
     switch this*.main mut&.open_window(options) {
         .ok => w: do { this*.menu = .{ .win = w, .open = true } }
         .err => why: do { println(f"no menu: {why.describe()}") }
@@ -88,10 +87,19 @@ App.events_of := proc(this: *mut Self, pane: *mut Pane, name: *str) {
         println(f"{name}: {e*}");
         this*.changed = true;
         switch e* {
-            .quit do { this.close(pane); return }
-            .dismissed do { this.close(pane); return }
+            .quit do {
+                this.close(pane);
+                return;
+            }
+            .dismissed do {
+                this.close(pane);
+                return;
+            }
             .key => k: do {
-                if k.down and (k.key == .escape or k.key == .enter) { this.close(pane); return }
+                if k.down and (k.key == .escape or k.key == .enter) {
+                    this.close(pane);
+                    return;
+                }
             }
             .motion => m: do {
                 if pane == this*.menu mut& { pane*.lit = u32.from(math.max(m.y, 0.0)) / ITEM_H }
@@ -103,7 +111,10 @@ App.events_of := proc(this: *mut Self, pane: *mut Pane, name: *str) {
                     this.close(pane);
                     return;
                 }
-                if b.down and pane == this*.dialog mut& { this.close(pane); return }
+                if b.down and pane == this*.dialog mut& {
+                    this.close(pane);
+                    return;
+                }
             }
             else { }
         }
@@ -159,8 +170,7 @@ App.step := proc(this: *mut Self) -> bool {
     this.events_of(this*.menu mut&, "menu"&);
     this.events_of(this*.tip mut&, "tooltip"&);
     if this*.on_box and !this*.tip.open and media.seconds() - this*.rest_since > 0.6 {
-        options := media.WindowOptions{ .title = "Tip"&, .size = [140, 28], .kind = .tooltip,
-            .position = [i32.from(this*.pointer[0]) + 12, i32.from(this*.pointer[1]) + 16] };
+        options := media.WindowOptions{ .title = "Tip"&, .size = [140, 28], .kind = .tooltip, .position = [i32.from(this*.pointer[0]) + 12, i32.from(this*.pointer[1]) + 16] };
         switch this*.main mut&.open_window(options) {
             .ok => w: do {
                 this*.tip = .{ .win = w, .open = true };

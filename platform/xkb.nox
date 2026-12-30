@@ -84,7 +84,10 @@ Lexer.next := proc(this: *mut Self) -> Token {
     t := this*.text;
     while this*.at < t.len {
         b := t[this*.at]*;
-        if b == ' ' or b == '\t' or b == '\n' or b == '\r' { this*.at += 1; continue }
+        if b == ' ' or b == '\t' or b == '\n' or b == '\r' {
+            this*.at += 1;
+            continue;
+        }
         if b == '/' and this*.at + 1 < t.len and t[this*.at + 1]* == '/' or b == '#' {
             while this*.at < t.len and t[this*.at]* != '\n' { this*.at += 1 }
             continue;
@@ -171,7 +174,9 @@ char_of := proc(name: *[]u8) -> u32 {
     if name.len >= 2 and name[0]* == 'U' {
         hex := name[1..];
         ok := true;
-        for b: in hex { if !((b* >= '0' and b* <= '9') or (b* >= 'a' and b* <= 'f') or (b* >= 'A' and b* <= 'F')) { ok = false } }
+        for b: in hex {
+            if !((b* >= '0' and b* <= '9') or (b* >= 'a' and b* <= 'f') or (b* >= 'A' and b* <= 'F')) { ok = false }
+        }
         if ok {
             text: [16]u8 = undefined;
             text[0] = '0';
@@ -260,7 +265,10 @@ Keymap.clear := proc(this: *mut Self) {
         this*.key_vmods[k] = 0;
         this*.name_lens[k] = 0;
     }
-    for v: in 0..MAX_VMODS { this*.vmod_real[v] = 0; this*.vmod_lens[v] = 0 }
+    for v: in 0..MAX_VMODS {
+        this*.vmod_real[v] = 0;
+        this*.vmod_lens[v] = 0;
+    }
     this*.type_count = 0;
     this*.vmod_count = 0;
     this*.alias_count = 0;
@@ -335,7 +343,12 @@ Keymap.read_keycodes := proc(this: *mut Self, lx: *mut Lexer) {
         t := lx.next();
         switch t {
             .end do { return }
-            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .punct => p: do {
+                if p == '}' {
+                    _ = lx.next();
+                    return;
+                }
+            }
             .key => name: do {
                 _ = lx.next();          // =
                 n := lx.next();
@@ -355,15 +368,17 @@ Keymap.read_keycodes := proc(this: *mut Self, lx: *mut Lexer) {
                     _ = lx.next();
                     b := lx.next();
                     _ = lx.next();
-                    if a.key => x: { if b.key => y: {
-                        if this*.alias_count < 64 and x.len <= 8 and y.len <= 8 {
-                            i := this*.alias_count;
-                            std.mem.copy(this*.aliases[i][0] mut&[0..x.len], x);
-                            std.mem.copy(this*.aliases[i][1] mut&[0..y.len], y);
-                            this*.alias_lens[i] = [u8.from(x.len), u8.from(y.len)];
-                            this*.alias_count += 1;
+                    if a.key => x: {
+                        if b.key => y: {
+                            if this*.alias_count < 64 and x.len <= 8 and y.len <= 8 {
+                                i := this*.alias_count;
+                                std.mem.copy(this*.aliases[i][0] mut&[0..x.len], x);
+                                std.mem.copy(this*.aliases[i][1] mut&[0..y.len], y);
+                                this*.alias_lens[i] = [u8.from(x.len), u8.from(y.len)];
+                                this*.alias_count += 1;
+                            }
                         }
-                    } }
+                    }
                 } else {
                     lx.skip_statement();
                 }
@@ -378,7 +393,9 @@ Keymap.read_virtual := proc(this: *mut Self, lx: *mut Lexer) {
         t := lx.next();
         switch t {
             .word => w: do { _ = this.vmod_index(w, true) }
-            .punct => p: do { if p == ';' { return } }
+            .punct => p: do {
+                if p == ';' { return }
+            }
             .end do { return }
             else { }
         }
@@ -399,7 +416,12 @@ Keymap.read_types := proc(this: *mut Self, lx: *mut Lexer) {
         t := lx.next();
         switch t {
             .end do { return }
-            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .punct => p: do {
+                if p == '}' {
+                    _ = lx.next();
+                    return;
+                }
+            }
             .word => w: do {
                 if w.eq("virtual_modifiers"&) {
                     this.read_virtual(lx);
@@ -414,7 +436,10 @@ Keymap.read_types := proc(this: *mut Self, lx: *mut Lexer) {
                     }
                     while true {
                         f := lx.next();
-                        if is_punct(f, '}') { _ = lx.next(); break }
+                        if is_punct(f, '}') {
+                            _ = lx.next();
+                            break;
+                        }
                         if f == .end { return }
                         if f.word => fw: {
                             if fw.eq("modifiers"&) {
@@ -461,7 +486,12 @@ Keymap.read_compat := proc(this: *mut Self, lx: *mut Lexer) {
         t := lx.next();
         switch t {
             .end do { return }
-            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .punct => p: do {
+                if p == '}' {
+                    _ = lx.next();
+                    return;
+                }
+            }
             .word => w: do {
                 if w.eq("virtual_modifiers"&) {
                     this.read_virtual(lx);
@@ -541,7 +571,7 @@ Keymap.read_levels := proc(this: *mut Self, lx: *mut Lexer, key: usize, group: u
             .end do { return }
             .punct => p: do {
                 if p == ']' { break }
-                if p == '{' {           // several keysyms on one level: only the first types
+                if p == '{' { // several keysyms on one level: only the first types
                     while !is_punct(lx.next(), '}') { }
                 }
             }
@@ -574,7 +604,12 @@ Keymap.read_symbols := proc(this: *mut Self, lx: *mut Lexer) {
         t := lx.next();
         switch t {
             .end do { return }
-            .punct => p: do { if p == '}' { _ = lx.next(); return } }
+            .punct => p: do {
+                if p == '}' {
+                    _ = lx.next();
+                    return;
+                }
+            }
             .word => w: do {
                 if w.eq("key"&) {
                     this.read_key_body(lx);
@@ -620,7 +655,9 @@ Keymap.read_key_body := proc(this: *mut Self, lx: *mut Lexer) {
             .end do { return }
             .punct => p: do {
                 if p == '[' {
-                    if key < MAX_KEYS { this.read_levels(lx, key, group_next) } else { while !is_punct(lx.next(), ']') { } }
+                    if key < MAX_KEYS { this.read_levels(lx, key, group_next) } else {
+                        while !is_punct(lx.next(), ']') { }
+                    }
                     group_next += 1;
                 }
                 if p == '{' { depth += 1 }
@@ -646,7 +683,9 @@ Keymap.read_key_body := proc(this: *mut Self, lx: *mut Lexer) {
                     _ = lx.next();          // ]
                     _ = lx.next();          // =
                     _ = lx.next();          // [
-                    if key < MAX_KEYS and g < GROUPS { this.read_levels(lx, key, g) } else { while !is_punct(lx.next(), ']') { } }
+                    if key < MAX_KEYS and g < GROUPS { this.read_levels(lx, key, g) } else {
+                        while !is_punct(lx.next(), ']') { }
+                    }
                 } else if w.eq("actions"&) {
                     // [ SetMods(...), ... ]: not read
                     _ = lx.next();
@@ -727,7 +766,9 @@ Keymap.read := proc(this: *mut Self, text: *[]u8) -> bool {
         if t == .end { break }
         if t.word => w: {
             if w.eq("xkb_keymap"&) {
-                while !is_punct(lx mut&.next(), '{') { if lx.at >= text.len { break } }
+                while !is_punct(lx mut&.next(), '{') {
+                    if lx.at >= text.len { break }
+                }
                 continue;
             }
             section := 0 if w.eq("xkb_keycodes"&) else 1 if w.eq("xkb_types"&) else 2 if w.eq("xkb_compatibility"&) or w.eq("xkb_compat"&) or w.eq("xkb_compatibility_map"&) else 3 if w.eq("xkb_symbols"&) else 4;

@@ -101,7 +101,9 @@ Writer.text := proc(this: *mut Self, v: *[]u8) {
         at: usize = 0;
         while at < v.len {
             len: usize = 0;
-            if v[at]* != 0 { if std.unicode.utf8_decode(v[at..]).ok => d: { len = d.len } }
+            if v[at]* != 0 {
+                if std.unicode.utf8_decode(v[at..]).ok => d: { len = d.len }
+            }
             _ = this*.bytes mut&.extend(std.heap.allocator, v[at..at + len] if len > 0 else "\u{fffd}"&);
             at += std.math.max(len, 1);
         }

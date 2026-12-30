@@ -286,7 +286,7 @@ Font.parse_index := proc(bytes: *[]u8, index: u32) -> Result(TextError, Self) {
                 for i: in 0..count {
                     rec := features + 2 + i * 6;
                     if rec + 6 > at + len { break }
-                    if u32_at(b, rec) == 0x6b65726e {       // 'kern'
+                    if u32_at(b, rec) == 0x6b65726e { // 'kern'
                         font.gpos_kern = features + usize.from(u16_at(b, rec + 4));
                         font.gpos_lookups = lookups;
                         break;
@@ -741,10 +741,25 @@ Font.outline := proc(this: *Self, a: Allocator, glyph: u32) -> Result(TextError,
         pts: [3][2]f32 = undefined;
         n: usize = 0;
         switch c* {
-            .move => p: do { pts[0] = p; n = 1 }
-            .line => p: do { pts[0] = p; n = 1 }
-            .quad => q: do { pts[0] = [q[0], q[1]]; pts[1] = [q[2], q[3]]; n = 2 }
-            .cubic => q: do { pts[0] = [q[0], q[1]]; pts[1] = [q[2], q[3]]; pts[2] = [q[4], q[5]]; n = 3 }
+            .move => p: do {
+                pts[0] = p;
+                n = 1;
+            }
+            .line => p: do {
+                pts[0] = p;
+                n = 1;
+            }
+            .quad => q: do {
+                pts[0] = [q[0], q[1]];
+                pts[1] = [q[2], q[3]];
+                n = 2;
+            }
+            .cubic => q: do {
+                pts[0] = [q[0], q[1]];
+                pts[1] = [q[2], q[3]];
+                pts[2] = [q[4], q[5]];
+                n = 3;
+            }
         }
         for p: in pts&[0..n] {
             if first {

@@ -339,9 +339,16 @@ Camera.open := proc(options: CameraOptions) -> Result(MediaError, Self) {
     pixels := a.alloc(u32, usize.from(this.width) * usize.from(this.height)).ok orelse return no_memory(null, reader, source);
     shared := a.create(Shared).ok orelse return no_memory(pixels, reader, source);
     shared* = .{
-        .reader = reader, .source = source, .width = this.width, .height = this.height, .stride = stride,
-        .lock = thread.Mutex.new(), .pixels = pixels, .fresh = false,
-        .running = .{ .raw = true }, .status = .{ .raw = 0 },
+        .reader = reader,
+        .source = source,
+        .width = this.width,
+        .height = this.height,
+        .stride = stride,
+        .lock = thread.Mutex.new(),
+        .pixels = pixels,
+        .fresh = false,
+        .running = .{ .raw = true },
+        .status = .{ .raw = 0 },
     };
     switch thread.Thread.spawn(a, read_pictures, (shared,)) {
         .ok => worker: do { this.worker = worker }

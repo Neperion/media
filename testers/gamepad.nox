@@ -47,7 +47,7 @@ Haptics.render := proc(this: *mut Self, out: *mut []f32) {
         right: f32 = 0.0;
         t := this*.t;
         switch this*.shape {
-            1 do {          // a knock: 30 ms at 170 Hz, dying away
+            1 do { // a knock: 30 ms at 170 Hz, dying away
                 if t < 0.03 {
                     v := sine(this*.phase) * f32.from(std.math.exp(f64.from(-t * 120.0)));
                     left = v;
@@ -55,7 +55,7 @@ Haptics.render := proc(this: *mut Self, out: *mut []f32) {
                 }
                 this*.phase += 170.0 * dt;
             }
-            2 do {          // a hum: 0.4 s at 90 Hz, swelling and fading
+            2 do { // a hum: 0.4 s at 90 Hz, swelling and fading
                 if t < 0.4 {
                     v := sine(this*.phase) * sine(t / 0.8);
                     left = v;
@@ -63,7 +63,7 @@ Haptics.render := proc(this: *mut Self, out: *mut []f32) {
                 }
                 this*.phase += 90.0 * dt;
             }
-            3 do {          // left hand to right hand, rising from 60 to 240 Hz
+            3 do { // left hand to right hand, rising from 60 to 240 Hz
                 if t < 1.2 {
                     x := t / 1.2;
                     v := sine(this*.phase);
@@ -112,16 +112,13 @@ Layout := struct {
 layout_of := proc(style: Style) -> Layout {
     switch style {
         .xbox do {
-            return .{ .left_stick = [206.0, 146.0], .right_stick = [380.0, 232.0], .dpad = [262.0, 232.0], .face = [436.0, 146.0],
-                .guide = [320.0, 112.0], .back = [286.0, 150.0], .start = [354.0, 150.0], .misc = [320.0, 176.0] };
+            return .{ .left_stick = [206.0, 146.0], .right_stick = [380.0, 232.0], .dpad = [262.0, 232.0], .face = [436.0, 146.0], .guide = [320.0, 112.0], .back = [286.0, 150.0], .start = [354.0, 150.0], .misc = [320.0, 176.0] };
         }
         .nintendo do {
-            return .{ .left_stick = [206.0, 146.0], .right_stick = [380.0, 232.0], .dpad = [262.0, 232.0], .face = [436.0, 146.0],
-                .guide = [350.0, 178.0], .back = [282.0, 116.0], .start = [358.0, 116.0], .misc = [290.0, 178.0] };
+            return .{ .left_stick = [206.0, 146.0], .right_stick = [380.0, 232.0], .dpad = [262.0, 232.0], .face = [436.0, 146.0], .guide = [350.0, 178.0], .back = [282.0, 116.0], .start = [358.0, 116.0], .misc = [290.0, 178.0] };
         }
         .playstation do {
-            return .{ .left_stick = [262.0, 232.0], .right_stick = [380.0, 232.0], .dpad = [206.0, 146.0], .face = [436.0, 146.0],
-                .guide = [321.0, 194.0], .back = [246.0, 100.0], .start = [394.0, 100.0], .misc = [320.0, 116.0] };
+            return .{ .left_stick = [262.0, 232.0], .right_stick = [380.0, 232.0], .dpad = [206.0, 146.0], .face = [436.0, 146.0], .guide = [321.0, 194.0], .back = [246.0, 100.0], .start = [394.0, 100.0], .misc = [320.0, 116.0] };
         }
     }
 };
@@ -342,22 +339,16 @@ Want := struct { button: media.PadButton, name: *str = ""& };
 
 // The buttons every whole pad has (the guide button often stays with the
 // system, so it isn't waited for).
-WHOLE := [Want{ .button = .south }, Want{ .button = .east }, Want{ .button = .west }, Want{ .button = .north }, Want{ .button = .back }, Want{ .button = .start },
-    Want{ .button = .left_stick }, Want{ .button = .right_stick }, Want{ .button = .left_shoulder }, Want{ .button = .right_shoulder },
-    Want{ .button = .dpad_up }, Want{ .button = .dpad_down }, Want{ .button = .dpad_left }, Want{ .button = .dpad_right }];
+WHOLE := [Want{ .button = .south }, Want{ .button = .east }, Want{ .button = .west }, Want{ .button = .north }, Want{ .button = .back }, Want{ .button = .start }, Want{ .button = .left_stick }, Want{ .button = .right_stick }, Want{ .button = .left_shoulder }, Want{ .button = .right_shoulder }, Want{ .button = .dpad_up }, Want{ .button = .dpad_down }, Want{ .button = .dpad_left }, Want{ .button = .dpad_right }];
 
 // One Joy-Con alone, held sideways: in the order of `Half`'s buttons
 // (bottom, right, left, top; SL, SR; L or R; minus or plus; the stick;
 // capture or home). A browser turns their names with it; the drivers here
 // keep the names it has upright.
-PAGE_LEFT := [Want{ .button = .south, .name = "Left"& }, Want{ .button = .east, .name = "Down"& }, Want{ .button = .west, .name = "Up"& }, Want{ .button = .north, .name = "Right"& },
-    Want{ .button = .left_shoulder, .name = "SL"& }, Want{ .button = .right_shoulder, .name = "SR"& }, Want{ .button = .back, .name = "L"& }, Want{ .button = .start, .name = "−"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Capture"& }];
-UPRIGHT_LEFT := [Want{ .button = .dpad_left, .name = "Left"& }, Want{ .button = .dpad_down, .name = "Down"& }, Want{ .button = .dpad_up, .name = "Up"& }, Want{ .button = .dpad_right, .name = "Right"& },
-    Want{ .button = .left_paddle2, .name = "SL"& }, Want{ .button = .right_paddle2, .name = "SR"& }, Want{ .button = .left_shoulder, .name = "L"& }, Want{ .button = .back, .name = "−"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .misc, .name = "Capture"& }];
-PAGE_RIGHT := [Want{ .button = .south, .name = "A"& }, Want{ .button = .east, .name = "X"& }, Want{ .button = .west, .name = "B"& }, Want{ .button = .north, .name = "Y"& },
-    Want{ .button = .left_shoulder, .name = "SL"& }, Want{ .button = .right_shoulder, .name = "SR"& }, Want{ .button = .back, .name = "R"& }, Want{ .button = .start, .name = "+"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Home"& }];
-UPRIGHT_RIGHT := [Want{ .button = .east, .name = "A"& }, Want{ .button = .north, .name = "X"& }, Want{ .button = .south, .name = "B"& }, Want{ .button = .west, .name = "Y"& },
-    Want{ .button = .left_paddle, .name = "SL"& }, Want{ .button = .right_paddle, .name = "SR"& }, Want{ .button = .right_shoulder, .name = "R"& }, Want{ .button = .start, .name = "+"& }, Want{ .button = .right_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Home"& }];
+PAGE_LEFT := [Want{ .button = .south, .name = "Left"& }, Want{ .button = .east, .name = "Down"& }, Want{ .button = .west, .name = "Up"& }, Want{ .button = .north, .name = "Right"& }, Want{ .button = .left_shoulder, .name = "SL"& }, Want{ .button = .right_shoulder, .name = "SR"& }, Want{ .button = .back, .name = "L"& }, Want{ .button = .start, .name = "−"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Capture"& }];
+UPRIGHT_LEFT := [Want{ .button = .dpad_left, .name = "Left"& }, Want{ .button = .dpad_down, .name = "Down"& }, Want{ .button = .dpad_up, .name = "Up"& }, Want{ .button = .dpad_right, .name = "Right"& }, Want{ .button = .left_paddle2, .name = "SL"& }, Want{ .button = .right_paddle2, .name = "SR"& }, Want{ .button = .left_shoulder, .name = "L"& }, Want{ .button = .back, .name = "−"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .misc, .name = "Capture"& }];
+PAGE_RIGHT := [Want{ .button = .south, .name = "A"& }, Want{ .button = .east, .name = "X"& }, Want{ .button = .west, .name = "B"& }, Want{ .button = .north, .name = "Y"& }, Want{ .button = .left_shoulder, .name = "SL"& }, Want{ .button = .right_shoulder, .name = "SR"& }, Want{ .button = .back, .name = "R"& }, Want{ .button = .start, .name = "+"& }, Want{ .button = .left_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Home"& }];
+UPRIGHT_RIGHT := [Want{ .button = .east, .name = "A"& }, Want{ .button = .north, .name = "X"& }, Want{ .button = .south, .name = "B"& }, Want{ .button = .west, .name = "Y"& }, Want{ .button = .left_paddle, .name = "SL"& }, Want{ .button = .right_paddle, .name = "SR"& }, Want{ .button = .right_shoulder, .name = "R"& }, Want{ .button = .start, .name = "+"& }, Want{ .button = .right_stick, .name = "Stick"& }, Want{ .button = .guide, .name = "Home"& }];
 
 half_buttons := proc(left: bool) -> *[]Want {
     if left { return PAGE_LEFT&[..] if kit.WEB else UPRIGHT_LEFT&[..] }
@@ -1066,8 +1057,7 @@ stick := proc(c: *Canvas, cx: f32, cy: f32, x: f32, y: f32, pressed: f32, alpha:
     px := cx + x * 16.0;
     py := cy + y * 16.0;
     c.glow(px, py + 6.0, 30.0, 10.0, rgba(0x00000099).fade(alpha));
-    c.shape_fade(px - 31.0, py - 31.0, px + 31.0, py + 31.0, proc(qx: f32, qy: f32) -> f32 { return kit.sd_circle(qx, qy, px, py, 31.0) },
-        rgb(0x3c4352).mix(L.accent, pressed).fade(alpha), rgb(0x272c37).mix(rgb(0x4a77d6), pressed).fade(alpha));
+    c.shape_fade(px - 31.0, py - 31.0, px + 31.0, py + 31.0, proc(qx: f32, qy: f32) -> f32 { return kit.sd_circle(qx, qy, px, py, 31.0) }, rgb(0x3c4352).mix(L.accent, pressed).fade(alpha), rgb(0x272c37).mix(rgb(0x4a77d6), pressed).fade(alpha));
     c.ring(px, py, 31.0, 1.4, L.body_edge.mix(rgb(0xa9c4ff), pressed).fade(alpha));
     c.ring(px, py, 22.0, 2.0, rgba(0x00000040).fade(alpha));
     // where it points

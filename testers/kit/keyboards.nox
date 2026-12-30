@@ -110,7 +110,9 @@ find := proc(known: *[TYPING_LEN]u32, tag: *[]u8) -> ?usize {
     best: ?usize = null;
     best_score: i32 = 0;
     seen: i32 = 0;
-    for k: in known { if k* != 0 { seen += 1 } }
+    for k: in known {
+        if k* != 0 { seen += 1 }
+    }
     for b: in KEYBOARDS&, i: usize in 0.. {
         same: i32 = 0;
         j: usize = 0;

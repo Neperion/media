@@ -308,7 +308,9 @@ with T: type {
     Microphone.open := proc(options: SoundOptions, state: *mut T, capture: proc(*mut T, *[]f32)) -> Result(MediaError, Self) {
         if !found() { return .{ .sound = "no Audio Toolbox"& } }
         heard := proc.callconv(.C)(user: usize, queue: usize, buffer: *mut Buffer, start: usize, packets: u32, descriptions: usize) {
-            _ = start; _ = packets; _ = descriptions;
+            _ = start;
+            _ = packets;
+            _ = descriptions;
             s := (*mut Shared).from(user);
             if !s*.running { return }
             n := usize.from(buffer*.size) / 4;

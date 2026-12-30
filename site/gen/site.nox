@@ -86,11 +86,18 @@ main := proc() -> Result(Error) {
     nox := library.Library.new(a, site.s);
     try nox mut&.read(try f"{site.www}/core/lib".allocate(a), "https://github.com/Neperion/nox"&);
     site.library = library.Library.new(a, site.s, .{
-        .name = "media"&, .title = "Reference"&, .root = "media.nox"&, .folder = "reference"&, .source = ""&,
-        .intro = INTRO&, .listed = "By subject"&, .parts = std.mem.empty(library.Part),
+        .name = "media"&,
+        .title = "Reference"&,
+        .root = "media.nox"&,
+        .folder = "reference"&,
+        .source = ""&,
+        .intro = INTRO&,
+        .listed = "By subject"&,
+        .parts = std.mem.empty(library.Part),
         .called = [("win"&, "Window"&), ("pad"&, "Gamepad"&)]&,
         .others = [library.Other{ .name = "codec"&, .root = site.codec, .repo = "https://github.com/Neperion/codec"& }]&,
-        .std = nox mut&, .std_at = "https://neperion.github.io/noxlang/std/"&,
+        .std = nox mut&,
+        .std_at = "https://neperion.github.io/noxlang/std/"&,
     });
     try site.library mut&.read(site.media, REPO&);
     try site mut&.collect();
@@ -135,7 +142,9 @@ Site.copy := proc(this: *mut Self, from: *str, to: *str) -> Result(Error) {
     while (try walker mut&.next(this*.s))? => entry: {
         if entry.kind != .file { continue }
         path := try a.dupe(entry.path);
-        for c: in path { if c* == '\\' { c* = '/' } }
+        for c: in path {
+            if c* == '\\' { c* = '/' }
+        }
         name := (try (*str).parse(path)).part(from.len + 1, path.len);
         try this.put(try f"{to}{"/"& if to.len > 0 else ""&}{name}".allocate(a), try fs.read_file(this*.s, a, path));
     }
@@ -189,8 +198,7 @@ Site.collect := proc(this: *mut Self) -> Result(Error) {
         source := try f"site/content/{item*.0}.md".allocate(a);
         path := try f"{this*.media}/{source}".allocate(a);
         meta := try blogs.front_matter(a, try this.read(path));
-        page := Page{ .out = try f"{item*.0}.html".allocate(a), .section = item*.1, .source = source,
-            .title = meta.title, .summary = meta.summary, .text = meta.body };
+        page := Page{ .out = try f"{item*.0}.html".allocate(a), .section = item*.1, .source = source, .title = meta.title, .summary = meta.summary, .text = meta.body };
         if item*.0.starts_with(GAME&) {
             program := try f"{this*.media}/site/tutorials/game/{item*.0.part(GAME.len, item*.0.len)}.nox".allocate(a);
             if fs.exists(this*.s, program) { try this.lesson(page mut&, try this.read(program)) }
@@ -205,7 +213,9 @@ Site.collect := proc(this: *mut Self) -> Result(Error) {
         try this.reference_page(n);
         if n == 0 { continue }
         inside := try f"{module*.name}.".allocate(a);
-        for part: in modules, k: in 0.. { if part*.name.starts_with(inside) { try this.reference_page(k) } }
+        for part: in modules, k: in 0.. {
+            if part*.name.starts_with(inside) { try this.reference_page(k) }
+        }
     }
     return .ok;
 };
@@ -215,8 +225,7 @@ Site.reference_page := proc(this: *mut Self, n: usize) -> Result(Error) {
     source := this*.library.files.elems[module.file]*.path;
     repo: *str = REPO&;
     if this*.library&.other(source)? => o: { (repo, source) = (o.repo, source.part(o.name.len + 1, source.len)) }
-    try this*.pages mut&.append(this*.a, .{ .out = module.out, .section = "reference"&, .source = source, .repo = repo,
-        .title = "Reference"& if n == 0 else module.name, .summary = try search.plain(this*.a, module.summary), .text = ""&, .module = n });
+    try this*.pages mut&.append(this*.a, .{ .out = module.out, .section = "reference"&, .source = source, .repo = repo, .title = "Reference"& if n == 0 else module.name, .summary = try search.plain(this*.a, module.summary), .text = ""&, .module = n });
     return .ok;
 };
 
@@ -282,8 +291,7 @@ Site.collect_guide := proc(this: *mut Self) -> Result(Error) {
     list: String = .{ };
     try list mut&.append(a, "# Guide\n\nEverything media does, part by part. The same text is media's\n[README](README.md).\n\n"&);
     first := this*.pages.elems.len;
-    try this*.pages mut&.append(a, .{ .out = "guide/index.html"&, .section = "guide"&, .source = "README.md"&, .title = "Guide"&,
-        .summary = "How to use media from Nox: windows, input, controllers, sound, cameras, pictures and text."&, .text = ""& });
+    try this*.pages mut&.append(a, .{ .out = "guide/index.html"&, .section = "guide"&, .source = "README.md"&, .title = "Guide"&, .summary = "How to use media from Nox: windows, input, controllers, sound, cameras, pictures and text."&, .text = ""& });
     // cut at the headings outside code
     part: String = .{ };
     title: *str = ""&;
@@ -353,7 +361,9 @@ rewrite := proc(ctx: usize, a: Allocator, url: *str) -> Result(AllocError, *str)
     c := (*Context).from(ctx);
     page := c*.page;
     if page*.out.eq("guide/index.html"&) and url.starts_with("#"&) { return try f"{url.part(1, url.len)}.html".allocate(a) }
-    for scheme: in ["http:"&, "https:"&, "mailto:"&, "#"&] { if url.starts_with(scheme) { return url } }
+    for scheme: in ["http:"&, "https:"&, "mailto:"&, "#"&] {
+        if url.starts_with(scheme) { return url }
+    }
     end := url.index_of_scalar('#')? orelse url.len;
     path := url.part(0, end);
     if path.ends_with(".md"&) {
@@ -500,7 +510,9 @@ Site.write_search := proc(this: *mut Self) -> Result(Error) {
     index := search.Index.new(this*.a);
     for page: in this*.pages.elems {
         part: *str = ""&;
-        for s: in SECTIONS& { if page*.section.eq(s*.0) { part = s*.1 } }
+        for s: in SECTIONS& {
+            if page*.section.eq(s*.0) { part = s*.1 }
+        }
         try index mut&.add(page*.out, page*.title if page*.section.len > 0 else "Home"&, part, page*.body, page*.toc);
     }
     return this.put("search-index.js"&, try index mut&.finish());
@@ -526,7 +538,9 @@ Site.write_library := proc(this: *mut Self) -> Result(Error) {
         while (try walker mut&.next(this*.s))? => entry: {
             if entry.kind != .file { continue }
             path := try a.dupe(entry.path);
-            for c: in path { if c* == '\\' { c* = '/' } }
+            for c: in path {
+                if c* == '\\' { c* = '/' }
+            }
             name := try (*str).parse(path);
             if !name.ends_with(".nox"&) { continue }
             to := try f"{folder*.1}{name.part(folder*.0.len + 1, name.len)}".allocate(a);
