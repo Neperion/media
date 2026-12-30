@@ -12,8 +12,6 @@ export {
 }
 
 PadId := types.PadId;
-PadButton := types.PadButton;
-PadAxis := types.PadAxis;
 
 // XINPUT_STATE
 PadState := struct.ordered {
