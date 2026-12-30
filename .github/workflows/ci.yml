@@ -40,10 +40,7 @@ jobs:
       - name: Tests
         working-directory: media
         run: |
-          nox run tests/image_test.nox
-          nox run tests/sound_test.nox
-          nox test tests/decoders_fuzz.nox
-          nox run -O safe tests/sizes_test.nox
+          nox run tests/names_test.nox
           nox run tests/text_test.nox
           nox run tests/shape_test.nox
           nox run tests/vary_test.nox

@@ -27,47 +27,45 @@ The system libraries it calls (libwayland-client, libxcb, libasound) are declare
 (`extern "xcb"`), so building reads no C headers and needs no `--cflag`
 or `-l` (the linker still wants the libraries' plain names, see below).
 
-Siblings, each a library of its own, in Nox and usable without the rest:
+Siblings, each usable without the rest:
 
 | Library | What | State |
 |---|---|---|
-| `image.nox` (media.image) | PNG (every colour type and depth, palettes, tRNS, interlaced), JPEG (baseline and progressive, grey, CMYK, turned by its EXIF), GIF and WebP (lossy, lossless, opacity, animations), QOI, BMP, TGA, ICO/CUR, Radiance HDR: read; PNG (compressed, smallest colour layout), JPEG (baseline, any quality), QOI, BMP, TGA, ICO/CUR, HDR: write; pictures resized; a file's size and orientation without decoding it | works |
-| `sound.nox` (media.sound) | WAV (PCM 8/16/24/32, float), FLAC, Ogg Vorbis (any channels, as libvorbis decodes it), Ogg Opus (SILK, CELT and hybrid, up to 255 channels, as libopus decodes it), MP3 and MP2 (MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless): read; WAV (16-bit or float): write | works |
+| `image.nox` (media.image) | pictures: PNG, JPEG, GIF, WebP, QOI, BMP, TGA, ICO/CUR and Radiance HDR read, all but GIF and WebP written, resized; the image part of [codec](https://github.com/Neperion/codec) | works |
+| `sound.nox` (media.sound) | sound files: WAV, FLAC, Ogg Vorbis, Ogg Opus, MP3 and MP2 read, WAV written; the sound part of codec, and the mixer that plays them | works |
 | `text.nox` (media.text) | TrueType and OpenType fonts (TrueType, CFF or CFF2 outlines, collections, variable fonts): glyphs, advances, kerning (kern table or GPOS), outlines (composite glyphs, subroutines), anti-aliased drawing, a glyph atlas, line widths and breaking; colour glyphs (CBDT, sbix, COLR) and a colour atlas; the system's fallback fonts found by name; shaping (GSUB, GPOS, Indic syllables) and bidi order | works |
 
 `media.nox` gives them too, as `media.image`, `media.sound` and
 `media.text`; a program that wants only one of them imports its file
 alone. Either way a build holds only what the program uses.
 
-PNG uses `std.compress` (inflate, in Nox's standard library).
-
 ## Getting started
 
 You need [Nox](https://github.com/Neperion/nox) (its README says how to
 install it or build it from source with a C compiler) and a C compiler.
-The libraries import each other by path, so clone them side by side in
-one folder:
+media uses [codec](https://github.com/Neperion/codec) for pictures and
+sound files; its `build.nox` names it, at a known commit, and Nox fetches
+it when it first builds media.
 
-```sh
-git clone https://github.com/Neperion/nox      # or install a release
-git clone https://github.com/Neperion/media
-git clone https://github.com/Neperion/ui         # only for the testers
-```
-
-media needs only Nox's standard library. On Linux the linker needs the
-plain library names of libwayland-client, libxcb and libasound (Debian
-and Ubuntu: `sudo apt install libwayland-dev libxcb1-dev libasound2-dev`;
+On Linux the linker needs the plain library names of libwayland-client,
+libxcb and libasound (Debian and Ubuntu:
+`sudo apt install libwayland-dev libxcb1-dev libasound2-dev`;
 Fedora: `libwayland-devel libxcb-devel alsa-lib-devel`); no headers are
-read. The testers draw with
-[ui](https://github.com/Neperion/ui).
+read. The testers draw with [ui](https://github.com/Neperion/ui), cloned
+beside media.
 
 ## Use
 
-Until Nox has a build file, import it by path:
+Name media in your program's `build.nox` (`nox fetch --save media URL` with
+an archive of a commit, or `.media = .{ .path = "../media" }` for a clone
+beside it), then import it by name:
 
 ```nox
-media := import("../media/media.nox");     // media.image, media.sound, media.text too
+media := import("media");                 // media.image, media.sound, media.text too
 ```
+
+A program that imports `../media/media.nox` by its path instead needs
+codec fetched first: `nox fetch`, once, in media's folder.
 
 ### A window and its events
 
@@ -877,7 +875,7 @@ state must outlive `main` (a `static`, or allocated).
 ### Pictures
 
 ```nox
-image := import("../media/image.nox");
+image := import("media/image.nox");
 bytes := try std.fs.read_file(s, a, "sprites.png"&);
 pic := try image.decode(a, bytes);          // PNG, JPEG, GIF, WebP, QOI, BMP, TGA, ICO/CUR or HDR, from its first bytes
 defer pic mut&.drop(a);
@@ -894,113 +892,29 @@ thumb := try image.resize(a, pic&, 160, 90);      // a new picture of exactly th
 about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
 ```
 
-Pictures can be read and written on any number of threads at once, each
-call with an allocator its thread may use.
-
-- `image.resize` makes a picture of the size given, stretched if the
-  shapes differ. Both sizes cover the same area: smaller, a pixel is the
-  average of the area it covers, with parts of pixels at its edges;
-  larger, it is between the nearest pixels' middles (bilinear). Each
-  direction goes by its own rule. Averages are of the sRGB values, weighted
-  by opacity, and exact until they are rounded once, so one colour stays
-  that colour. A 12-megapixel photo to half its size: about 0.07 s
-  (-O fast).
-- `image.info` gives the size `decode` would, and the EXIF orientation it
-  turns a JPEG by (5 to 8: the sides change places; `width` and `height`
-  are those of the upright picture). The first 128 KB of a file are nearly
-  always enough; `.truncated` asks for more. To plan memory: `decode` takes
-  at most 12 bytes a pixel for a JPEG while it works, and the picture it
-  gives is 4.
-- PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
-  and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
-  the fixed codes or with its own, whichever is smallest), in the smallest
-  colour layout the pixels allow (a palette for 256 colours or fewer,
-  grey, no opacity channel when all are opaque), each row with the filter
-  libpng's heuristic picks. Within 1 to 4 % of zlib's sizes; a 1080p
-  picture in about 1.4 s at `.default`, 0.3 s at `.fast` (-O fast).
-  `image.deflate.zlib`/`deflate` are there for other uses.
-- WebP: lossless (every transform, colour cache, codes per tile) and lossy
-  (VP8 key frames: both loop filters, segments, all partitions; chroma
-  upsampled as libwebp's "fancy" upsampler), opacity beside lossy
-  pictures (plain or lossless, with its filters), animations composed as
-  libwebp's WebPAnimDecoder does. Pixel for pixel what libwebp gives, a
-  1080p picture in about 40 ms (-O fast). VP8's tables come from libwebp
-  (`image/LICENSE-libwebp`).
-- TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
-  not, any corner first; written run-length coded with a TGA 2 footer.
-  Opacity is what the file says, 0 all over too; 32-bit files whose
-  header has no opacity bits are opaque when those bytes are all 0.
-  TGA has no magic number, so `decode` tries it last, when its header
-  makes sense.
-- ICO/CUR: PNG pictures and bitmaps with their masks (1 to 32 bits);
-  `entries` lists the sizes; written with PNG pictures.
-- Radiance HDR: run-length coded (new and old) and flat rows, any
-  direction; written run-length coded from `image.FloatImage`.
-
-- JPEG: baseline and progressive, any chroma subsampling (smoothly
-  upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
-  inverted ones too), turned upright by its EXIF orientation. Within 3
-  levels of libjpeg's output (Pillow's), a 12-megapixel photo in about
-  0.3 s (-O fast). Not read: arithmetic coding, lossless and 12-bit JPEG.
-  A file cut short gives what there is of its picture, as libjpeg does
-  (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
-  refuses it with `.truncated`.
-- JPEG is written baseline, with the standard's tables at a `quality` of 1
-  to 100 as libjpeg scales them and the colours at half size (4:2:0) or
-  whole (`.chroma = .full`, 4:4:4: for coloured text and thin lines); a
-  picture of greys without colours; opacity left out. Files are no bigger
-  than libjpeg's and as near to the picture; 1080p in about 23 ms (-O
-  fast).
-- GIF: `decode` gives the first frame; `decode_frames` every frame as it
-  is seen (disposal, transparency, interlacing, local palettes), with
-  browsers' timing (a delay under 20 ms plays as 100 ms).
+What each format reads and writes, how fast, and how a picture is resized:
+[codec's README](https://github.com/Neperion/codec#pictures). `media.image`
+is that library's `codec.image`: a program that names the same commit of
+codec as media does has one `Image`.
 
 ### Sound files
 
 ```nox
-sound := import("../media/sound.nox");
+sound := import("media/sound.nox");
 clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));    // WAV, FLAC, Ogg Vorbis, Opus or MP3, from its first bytes
 defer clip mut&.drop(a);
 // clip.rate, clip.channels, clip.samples: *mut []f32 (interleaved, -1 to 1)
 file := try sound.wav.encode(a, clip&, .pcm16);                        // or .float32
 ```
 
-Ogg Vorbis comes out as libvorbis gives it (to float rounding on the
-tests), about 800 times faster than real time for stereo at 44.1 kHz
-(`-O fast`). Floor 0, which encoders stopped writing in 2001, follows
-the specification but no file tests it.
-
-MP3 (and MP2, and Layer I) is a port of [minimp3](https://github.com/lieff/minimp3)
-(CC0, `sound/LICENSE-minimp3`) and gives its samples bit for bit: on the
-test files and on the ISO conformance streams (Layers I, II and III,
-free format, block switching, intensity stereo); 10,000 broken files
-give samples or an error, never a crash. ID3 and APE tags are
-skipped; the encoder delay and padding in a LAME/Xing tag are cut, so a
-file is as long as what was encoded (as ffmpeg gives it). A stream that
-goes from stereo to mono keeps its first frame's channels (where minimp3
-stops). A 3-minute
-192 kbps song decodes in about 170 ms (`-O fast`), as fast as minimp3's
-C without its SIMD code.
-
-Opus is a port of libopus 1.5.2's float decoder (BSD, `sound/LICENSE-libopus`)
-and gives its samples bit for bit: speech (SILK, at 8 to 16 kHz inside),
-music (CELT) and both at once (hybrid), frames of 2.5 to 60 ms and packets
-of up to 120 ms, mono, stereo and multichannel streams (mapping families
-0, 1, 2 and 255: 5.1, 7.1, ambisonics), the cross-fades and redundant
-frames where a stream changes mode, lost packets (a packet of one byte, as
-DTX writes, or none) concealed as libopus conceals them, the header's
-output gain, the pre-skip and the end trimmed to the last granule. Sound
-comes out at 48 kHz, the rate Opus works at. 26,000 broken files give
-samples or an error, never a crash. A 3-minute stereo song at 128 kbps
-decodes in about 0.5 s (`-O fast`), as fast as libopus's plain C.
-Not read: the in-band FEC copies (only useful to a stream that knows a
-packet is lost before the next one comes, not to a file) and the deep
-learning concealment of libopus 1.5's optional DRED/LPCNet.
+Vorbis, Opus and MP3 come out as libvorbis, libopus and minimp3 give them:
+[codec's README](https://github.com/Neperion/codec#sound) says which kinds
+of each.
 
 ### Text
 
 ```nox
-text := import("../media/text.nox");
+text := import("media/text.nox");
 bytes := try std.fs.read_file(s, a, "Go-Regular.ttf"&);   // kept as long as the font
 font := text.Font.parse(bytes).ok orelse ...;               // nothing copied, nothing allocated
 g := font&.glyph_index('A');                                // 0: the font has no glyph for it
@@ -1239,8 +1153,9 @@ headless Chrome and keeps a picture of it.
 - `platform/hidjoy.nox` (HID report layouts, DirectInput's numbering) + `platform/winjoy.nox`: joysticks on Windows.
 - `platform/hid.nox`, `platform/hid/`: Sony's and Nintendo's pads over HID (drivers, joining Joy-Cons); `platform/hidraw.nox` (Linux) and `platform/hidwin.nox` (Windows) move their reports.
 - `platform/web.nox` + `js/media.js` + `js/media-sound.js`: a page; `js/media-pretend.js`: its pretend hardware.
-- `image.nox`, `image/`: media.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
-- `sound.nox`, `sound/`: media.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
+- `image.nox`: media.image; `sound.nox`: media.sound, with `sound/mixer.nox`.
+  Both name what [codec](https://github.com/Neperion/codec) has; `build.nox`
+  says which commit of it.
 - `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `variations.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
@@ -1250,31 +1165,9 @@ headless Chrome and keeps a picture of it.
 - `examples/touch.nox`: draw with fingers and pens (pressure, eraser); their events printed.
 - `testers/`: the testers (above); `testers/kit/` what they share, `testers/web/` their page.
 - `site/`: the website. `gen/site.nox` makes its pages from `content/` and this README, `demos/` are programs of its own, `tutorials/game/` the tutorial's game after each step, `static/bench.js` runs programs in the pages, `static/lesson.js` a step beside its code, `build.sh` builds it all and `check.mjs` tries the result in Chrome. `.github/workflows/pages.yml` publishes it. The reference is made from the comments in the source: every public name needs one right above it, the comment lines in `media.nox`'s export list are its headings, a comment that ends with the line `Internal.` keeps a name out, and so does `// Internal.` between a struct's fields for the ones after it.
-- `tests/image_test.nox`: every format against pictures written by Pillow and
-  ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
-  loops, HDR within 3 levels of the floats read in Python), JPEGs cut
-  short against djpeg's pictures and at every byte, what the
-  encoders write read back (PNG in each colour layout, JPEG at each size
-  around a unit, TGA, ICO and CUR hot spots, HDR within RGBE's precision),
-  and all of it on four threads at once (`tests/make_images.py` makes
-  them; `--check` has Pillow read back what the test wrote).
 - `tests/xi2_test.nox`: XInput 2's device list and device events, as bytes made in the test
   (a pen, its eraser, a mouse; a pen's motion with valuators, a touch).
-- `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
-  against the samples Python's `wave` module reads (the `.f32` files), 32-bit
-  FLACs whose channels' difference has 33 bits (`tests/make_flac.py`), Ogg
-  Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)
-  against libvorbis's output, MP3s from LAME (MPEG-1, 2, 2.5; joint, plain,
-  mono, VBR, no tag) and MP2s against ffmpeg's (the `.s16` files;
-  `tests/make_mpeg_audio.py` makes them), Opus files from libopus (each
-  mode, 2.5 to 60 ms frames, mono, stereo, 5.1, lost packets, an output
-  gain, modes switching) against libopus 1.5.2's output (`tests/make_opus.py`
-  with `tests/opus_ref.c`), an MP3 between ID3 tags, and a WAV round trip.
-- `tests/decoders_fuzz.nox`: damaged files for every decoder of media.image and
-  media.sound: those one failed on before (`tests/testdata/fuzz/`), and with
-  `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
-- `tests/sizes_test.nox`: files whose sizes are made huge numbers, also where
-  a `usize` has 32 bits (`nox run --target wasm32-wasi`, with wasmtime).
+- `tests/names_test.nox`: media.image and media.sound are codec's, each name of them.
 - `tests/text_test.nox`: the Go fonts and Inter's Latin letters (`tests/fonts/`, their
   licences beside them) against what fontTools reads (`tests/make_text_refs.py`):
   glyphs, advances, bounds, the exact area of each glyph against the area drawn,
@@ -1360,10 +1253,9 @@ headless Chrome and keeps a picture of it.
 
 ## Testing without a screen
 
-Tests: `nox run tests/image_test.nox`, `nox run tests/sound_test.nox`,
-`nox run tests/text_test.nox`, `nox run tests/shape_test.nox`, `nox run tests/vary_test.nox`,
-`nox run tests/pads_test.nox`, `nox test tests/decoders_fuzz.nox` (from the
-repository's root).
+Tests: `nox run tests/text_test.nox`, `nox run tests/shape_test.nox`,
+`nox run tests/vary_test.nox`, `nox run tests/pads_test.nox` and the others of
+`.github/workflows/ci.yml` (from the repository's root).
 
 Linux: `Xvfb :7 &`, `DISPLAY=:7 nox run examples/hello.nox -- 100`, input
 with `xdotool`, the clipboard against `xclip` (`nox run

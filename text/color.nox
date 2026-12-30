@@ -10,7 +10,7 @@ math := std.math;
 types := import("types.nox");
 truetype := import("truetype.nox");
 raster := import("raster.nox");
-png := import("../image/png.nox");
+png := import("codec/image/png.nox");
 
 TextError := types.TextError;
 Font := truetype.Font;

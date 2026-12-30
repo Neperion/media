@@ -1,19 +1,13 @@
-// media.sound: sound files read and written, in Nox: WAV, FLAC, Ogg
-// Vorbis, Ogg Opus and MPEG audio (MP3, MP2; read), WAV (write). Usable without the rest of the media
-// library.
+// media.sound: sound files read and written (WAV, FLAC, Ogg Vorbis, Ogg
+// Opus, MP3 and MP2; WAV is written), and the mixer that plays them. The
+// files are the sound part of the codec library
+// (https://github.com/Neperion/codec), under the names they had here.
 //
 //     sound := import("media/sound.nox");
 //     clip := try sound.decode(a, bytes);      // the format from its first bytes
 //     defer clip mut&.drop(a);
 //     clip.samples: interleaved f32 from -1 to 1, clip.channels a frame
-std := import("std.nox");
-using std.prelude;
-types := import("sound/types.nox");
-wav_codec := import("sound/wav.nox");
-flac_codec := import("sound/flac.nox");
-vorbis_codec := import("sound/vorbis.nox");
-mp3_codec := import("sound/mp3.nox");
-opus_codec := import("sound/opus.nox");
+codec := import("codec/sound.nox");
 mixer := import("sound/mixer.nox");
 
 export {
@@ -32,47 +26,16 @@ export {
     VoiceId,
 }
 
-Sound := types.Sound;
-SoundError := types.SoundError;
-Format := types.Format;
-wav := wav_codec;
-flac := flac_codec;
-vorbis := vorbis_codec;
-mp3 := mp3_codec;
-opus := opus_codec;
+Sound := codec.Sound;
+SoundError := codec.SoundError;
+Format := codec.Format;
+decode := codec.decode;
+format_of := codec.format_of;
+wav := codec.wav;
+flac := codec.flac;
+vorbis := codec.vorbis;
+mp3 := codec.mp3;
+opus := codec.opus;
 Mixer := mixer.Mixer;
 Play := mixer.Play;
 VoiceId := mixer.VoiceId;
-
-// Which format the bytes are in, from their first bytes.
-format_of := proc(bytes: *[]u8) -> ?Format {
-    if bytes.len >= 12 and bytes.starts_with("RIFF"&) and bytes[8..12].eq("WAVE"&) {
-        return .wav;
-    }
-    if types.after_id3(bytes).starts_with("fLaC"&) {
-        return .flac;
-    }
-    if opus.looks_like(bytes) {
-        return .opus;
-    }
-    if bytes.starts_with("OggS"&) {
-        return .ogg;
-    }
-    if mp3.looks_like(bytes) {
-        return .mpeg;
-    }
-    return null;
-};
-
-// Reads a sound in any format this library knows; `drop` it with the same
-// allocator.
-decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
-    format := format_of(bytes)? orelse return .unknown_format;
-    switch format {
-        .wav do { return wav.decode(a, bytes) }
-        .flac do { return flac.decode(a, bytes) }
-        .ogg do { return vorbis.decode(a, bytes) }
-        .opus do { return opus.decode(a, bytes) }
-        .mpeg do { return mp3.decode(a, bytes) }
-    }
-};

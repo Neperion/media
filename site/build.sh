@@ -4,7 +4,7 @@
 #     sh site/build.sh [OUT] [BASE]
 #
 # from this repository's root, with these beside this
-# repository: ui (its media dependency pointed here, as CI does) and
+# repository: codec, ui (its media dependency pointed here, as CI does) and
 # noxlang (the Nox website) with nox in it as `core` (or NOX=its folder).
 set -e
 out=${1:-_site}
