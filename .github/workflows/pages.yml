@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths: [site/**, README.md, js/**, testers/**, '*.nox', platform/**, image/**, sound/**, text/**, .github/workflows/pages.yml]
+    paths: [site/**, README.md, js/**, testers/**, '*.nox', platform/**, build.nox, sound/**, text/**, .github/workflows/pages.yml]
   schedule:
     - cron: "32 4 * * *"
   workflow_dispatch:
@@ -30,6 +30,15 @@ jobs:
         with:
           repository: Neperion/ui
           path: ui
+      - name: The codec that build.nox names
+        # (the reference and the playground read its source)
+        id: pins
+        run: echo "codec=$(sed -n 's|.*Neperion/codec/archive/\([0-9a-f]*\)\.tar\.gz.*|\1|p' media/build.nox)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/codec
+          path: codec
+          ref: ${{ steps.pins.outputs.codec }}
       - uses: actions/checkout@v4
         with:
           repository: Neperion/noxlang

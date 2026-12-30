@@ -2,7 +2,6 @@
 * text=auto eol=lf
 
 # test data and fonts
-tests/testdata/** binary
 *.png binary
 *.bmp binary
 *.qoi binary

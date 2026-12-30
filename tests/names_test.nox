@@ -1,0 +1,43 @@
+// media.image and media.sound are the codec library's: what one of them
+// reads, the other takes, whichever name a program imports.
+//
+//     nox run tests/names_test.nox       (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+codec_image := import("codec/image.nox");
+codec_sound := import("codec/sound.nox");
+image := import("../image.nox");
+sound := import("../sound.nox");
+media := import("../media.nox");
+
+main := proc() -> i32 {
+    a := std.heap.allocator;
+    failed := 0;
+    check := proc(ok: bool, what: *str) {
+        println(f"{what}: {"ok"& if ok else "FAILED"&}");
+        if !ok { failed += 1 }
+    };
+    // a picture read by one name, written by another, read by the third
+    file := std.fs.read_file(std.Stream.blocking(), a, "tests/images/anim.gif"&).ok orelse std.panic("can't read tests/images/anim.gif");
+    pic: codec_image.Image = image.decode(a, file).ok;
+    defer pic mut&.drop(a);
+    png := media.image.png.encode(a, pic&).ok;
+    again: image.Image = codec_image.decode(a, png).ok;
+    defer again mut&.drop(a);
+    check(again.width == pic.width and again.pixels.len == pic.pixels.len, "one Image"&);
+    check(image.format_of(png)? == .png and media.image.info(png).ok.format == .png, "one Format"&);
+    // a sound, and the mixer playing it
+    samples: [64]f32 = [0.5].repeat(64);
+    made := codec_sound.Sound{ .rate = 48000, .channels = 1, .samples = samples mut&[..] };
+    wav := sound.wav.encode(a, made&, .float32).ok;
+    clip: codec_sound.Sound = media.sound.decode(a, wav).ok;
+    defer clip mut&.drop(a);
+    check(clip.samples.len == 64 and clip.samples[7]* == 0.5, "one Sound"&);
+    mixer := sound.Mixer.new(48000, 1);
+    _ = mixer mut&.play(clip&, .{ });
+    block: [32]f32 = [0.0].repeat(32);
+    sound.Mixer.render(mixer mut&, block mut&[..]);
+    check(block[31] != 0.0, "the mixer plays it"&);
+    println(f"{failed} failed");
+    return 0 if failed == 0 else 1;
+};

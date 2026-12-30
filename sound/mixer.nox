@@ -13,7 +13,7 @@
 // false, or the speakers are closed).
 std := import("std.nox");
 using std.prelude;
-types := import("types.nox");
+types := import("codec/sound.nox");
 atomic := std.atomic;
 
 export {

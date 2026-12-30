@@ -32,7 +32,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 types := import("platform/types.nox");
-image := import("image.nox");
+image := import("codec/image.nox");
 sound := import("sound.nox");
 text := import("text.nox");
 

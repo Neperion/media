@@ -1,0 +1,10 @@
+// media's one package: codec, which reads and writes pictures and sound
+// files. To work on it beside media, point it at a folder:
+// `.codec = .{ .path = "../codec" }`.
+deps := .{
+    .codec = .{
+        .url = "https://github.com/Neperion/codec/archive/bf40dfeb7130aaab02b2d207d5721f665d9efdc8.tar.gz",
+        .hash = "sha256-abe3347a6a56d7d3db59740c19db2afb27867b806c72c544fdb1ad23162167a0",
+        .strip = 1,
+    },
+};

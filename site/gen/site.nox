@@ -1,6 +1,6 @@
 // media's website, generated from this repository:
 //
-//   nox run site/gen/site.nox -- [--media DIR] [--www DIR] [--out DIR] [--base URL]
+//   nox run site/gen/site.nox -- [--media DIR] [--codec DIR] [--www DIR] [--out DIR] [--base URL]
 //
 // - The guide is README.md: each `###` part of its "Use" is a page under
 //   guide/, and so are "Getting started", "In a page" and "Testing without
@@ -16,7 +16,8 @@
 // - The reference is made from the comments in the source, by the Nox
 //   website's library.nox: a page for each heading in media.nox's list of
 //   exports, and one for each module. A public name needs a comment above
-//   it; the ones without are listed when the site is built.
+//   it; the ones without are listed when the site is built. media.image and
+//   media.sound come from the codec library: `--codec` says where it is.
 // - site/static/ is copied as it is.
 //
 // The Markdown, the colours of the code, the search and the light or dark
@@ -39,6 +40,7 @@ Page := struct {
     out: *str,              // where it goes in the site
     section: *str,          // "" (the home page) or one of SECTIONS
     source: *str,           // the file it comes from, in the repository
+    repo: *str = REPO&,     // which one
     title: *str = ""&,      // text; for the guide, the heading
     summary: *str = ""&,
     text: *str,             // the Markdown after the front matter
@@ -52,6 +54,7 @@ Site := struct {
     a: Allocator,
     s: Stream,
     media: *str = "."&,
+    codec: *str = "../codec"&,
     www: *str = "../noxlang"&,
     out: *str = "_site"&,
     base: *str = "https://neperion.github.io/media"&,
@@ -70,6 +73,7 @@ main := proc() -> Result(Error) {
         name := args[i]*;
         value := try (*str).parse(args[i + 1]*);
         if name.eq("--media"&) { site.media = value }
+        else if name.eq("--codec"&) { site.codec = value }
         else if name.eq("--www"&) { site.www = value }
         else if name.eq("--out"&) { site.out = value }
         else if name.eq("--base"&) { site.base = value.trim_end("/"&) }
@@ -85,6 +89,7 @@ main := proc() -> Result(Error) {
         .name = "media"&, .title = "Reference"&, .root = "media.nox"&, .folder = "reference"&, .source = ""&,
         .intro = INTRO&, .listed = "By subject"&, .parts = std.mem.empty(library.Part),
         .called = [("win"&, "Window"&), ("pad"&, "Gamepad"&)]&,
+        .others = [library.Other{ .name = "codec"&, .root = site.codec, .repo = "https://github.com/Neperion/codec"& }]&,
         .std = nox mut&, .std_at = "https://neperion.github.io/noxlang/std/"&,
     });
     try site.library mut&.read(site.media, REPO&);
@@ -207,7 +212,10 @@ Site.collect := proc(this: *mut Self) -> Result(Error) {
 
 Site.reference_page := proc(this: *mut Self, n: usize) -> Result(Error) {
     module := this*.library.modules.elems[n]*;
-    try this*.pages mut&.append(this*.a, .{ .out = module.out, .section = "reference"&, .source = this*.library.files.elems[module.file]*.path,
+    source := this*.library.files.elems[module.file]*.path;
+    repo: *str = REPO&;
+    if this*.library&.other(source)? => o: { (repo, source) = (o.repo, source.part(o.name.len + 1, source.len)) }
+    try this*.pages mut&.append(this*.a, .{ .out = module.out, .section = "reference"&, .source = source, .repo = repo,
         .title = "Reference"& if n == 0 else module.name, .summary = try search.plain(this*.a, module.summary), .text = ""&, .module = n });
     return .ok;
 };
@@ -441,7 +449,7 @@ Site.write := proc(this: *mut Self, page: *Page) -> Result(Error) {
     } else {
         try h mut&.print(a, f"<main class=\"{"home"& if home else "sheet"&}\">\n{page*.body}</main>\n");
     }
-    try h mut&.print(a, f"<footer>\n<p>A mistake on this page? <a href=\"{REPO&}/issues/new\">Report it</a> or <a href=\"{REPO&}/edit/main/{page*.source}\">correct it on GitHub</a>.</p>\n<p>media is free software under the MIT licence, written in <a href=\"{NOX_SITE&}\">Nox</a>. <a href=\"{REPO&}\">Source</a></p>\n</footer>\n</body>\n</html>\n");
+    try h mut&.print(a, f"<footer>\n<p>A mistake on this page? <a href=\"{page*.repo}/issues/new\">Report it</a> or <a href=\"{page*.repo}/edit/main/{page*.source}\">correct it on GitHub</a>.</p>\n<p>media is free software under the MIT licence, written in <a href=\"{NOX_SITE&}\">Nox</a>. <a href=\"{REPO&}\">Source</a></p>\n</footer>\n</body>\n</html>\n");
     return this.put(page*.out, h.text);
 };
 
@@ -506,8 +514,11 @@ Site.write_library := proc(this: *mut Self) -> Result(Error) {
     out: List(u8) = .{ };
     folders: List((*str, *str)) = .{ };
     try folders mut&.append(a, (try f"{this*.www}/core/lib".allocate(a), "lib/"&));
-    for name: in ["platform"&, "image"&, "sound"&, "text"&] {
+    for name: in ["platform"&, "sound"&, "text"&] {
         try folders mut&.append(a, (try f"{this*.media}/{name}".allocate(a), try f"packages/media/{name}/".allocate(a)));
+    }
+    for name: in ["image"&, "sound"&] {
+        try folders mut&.append(a, (try f"{this*.codec}/{name}".allocate(a), try f"packages/codec/{name}/".allocate(a)));
     }
     for folder: in folders.elems {
         walker := try fs.walk(this*.s, a, folder*.0);
@@ -525,6 +536,10 @@ Site.write_library := proc(this: *mut Self) -> Result(Error) {
     for name: in ["media.nox"&, "image.nox"&, "sound.nox"&, "text.nox"&] {
         try pack(a, out mut&, try f"packages/media/{name}".allocate(a), try fs.read_file(this*.s, a, try f"{this*.media}/{name}".allocate(a)));
     }
+    for name: in ["image.nox"&, "sound.nox"&] {
+        try pack(a, out mut&, try f"packages/codec/{name}".allocate(a), try fs.read_file(this*.s, a, try f"{this*.codec}/{name}".allocate(a)));
+    }
+    try pack(a, out mut&, "packages/media/build.nox"&, "deps := .{ .codec = .{ .path = \"../codec\" } };\n"&);
     for name: in ["star.png"&, "font.ttf"&] {
         try pack(a, out mut&, name, try fs.read_file(this*.s, a, try f"{this*.media}/site/tutorials/game/{name}".allocate(a)));
     }
