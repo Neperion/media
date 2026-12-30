@@ -439,6 +439,7 @@ text_of := proc(s: ?c.str) -> *[]u8 {
 // ---- the events
 
 State.push := proc(this: *mut Self, e: Event) {
+    if types.joined(this*.queue mut&[..], this*.first, this*.count, e) { return }
     if this*.count == QUEUE { return }
     hub := this.hub();
     hub*.pushes = u32.wrapping.add(hub*.pushes, 1);

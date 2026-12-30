@@ -1,0 +1,94 @@
+// What waits for a program that doesn't look at its events for a while
+// (types.joined, which every backend's queue asks): moves are added up,
+// so presses and releases aren't lost to them.
+//
+//     nox test tests/events_test.nox
+std := import("std.nox");
+using std.prelude;
+types := import("../platform/types.nox");
+testing := std.testing;
+
+SIZE := 256;
+MODS := types.Mods{ .shift = false, .ctrl = false, .alt = false, .super = false, .caps_lock = false, ._5 = 0 };
+
+// A queue as the backends have one.
+Queue := struct {
+    list: [SIZE]types.Event = undefined,
+    first: usize = 0,
+    count: usize = 0,
+    lost: usize = 0,
+};
+
+Queue.push := proc(this: *mut Self, e: types.Event) {
+    if types.joined(this*.list mut&[..], this*.first, this*.count, e) { return }
+    if this*.count == SIZE {
+        this*.lost += 1;
+        return;
+    }
+    this*.list[(this*.first + this*.count) % SIZE] = e;
+    this*.count += 1;
+};
+
+Queue.at := proc(this: *Self, i: usize) -> *types.Event { return this*.list[(this*.first + i) % SIZE]& };
+
+// Ten seconds of a mouse at 1000 Hz, with W held and a click in the middle.
+test_mouse := proc() -> Result(Error) {
+    q := Queue{ .first = 200 };
+    q mut&.push(.{ .key = .{ .key = .w, .down = true, .repeat = false, .mods = MODS } });
+    for i: in 0..10_000 {
+        if i == 5000 or i == 5010 {
+            q mut&.push(.{ .button = .{ .button = .left, .down = i == 5000, .x = 5000.0, .y = 0.0 } });
+        }
+        q mut&.push(.{ .motion = .{ .x = f32.from(i + 1), .y = 0.0, .dx = 1.0, .dy = 0.0 } });
+    }
+    q mut&.push(.{ .key = .{ .key = .w, .down = false, .repeat = false, .mods = MODS } });
+    try testing.expect_equal(usize.from(0), q.lost);
+    try testing.expect(q&.at(0)*.key.down and !q&.at(q.count - 1)*.key.down);
+    far: f32 = 0.0;
+    presses: usize = 0;
+    for i: in 0..q.count {
+        switch q&.at(i)* {
+            .motion => m: do {
+                far += m.dx;
+                // (each move ends where the ones before it led)
+                try testing.expect_equal(far, m.x);
+            }
+            .button => b: do {
+                presses += 1;
+                try testing.expect_equal(f32.from(5000 if b.down else 5010), far);
+            }
+            else { }
+        }
+    }
+    try testing.expect_equal(usize.from(2), presses);
+    return testing.expect_equal(f32.from(10_000), far);
+};
+
+// Ten fingers that move in turn, then all lift.
+test_fingers := proc() -> Result(Error) {
+    q := Queue{ };
+    for id: u32 in 0..10 { q mut&.push(.{ .finger = .{ .id = id, .phase = .down, .x = 0.0, .y = 0.0 } }) }
+    for i: in 0..1000 {
+        for id: u32 in 0..10 { q mut&.push(.{ .finger = .{ .id = id, .phase = .moved, .x = f32.from(i), .y = 0.0 } }) }
+    }
+    for id: u32 in 0..10 { q mut&.push(.{ .finger = .{ .id = id, .phase = .up, .x = 999.0, .y = 0.0 } }) }
+    try testing.expect_equal(usize.from(0), q.lost);
+    last: [10]f32 = undefined;
+    lifted: usize = 0;
+    for i: in 0..q.count {
+        f := q&.at(i)*.finger;
+        if f.phase == .up { lifted += 1 } else { last[usize.from(f.id)] = f.x }
+    }
+    try testing.expect_equal(usize.from(10), lifted);
+    for x: in last& {
+        try testing.expect_equal(f32.from(999), x*);
+    }
+    return .ok;
+};
+
+// A few moves stay as they came: drawing programs want each of them.
+test_few := proc() -> Result(Error) {
+    q := Queue{ };
+    for i: in 0..100 { q mut&.push(.{ .motion = .{ .x = f32.from(i), .y = 0.0, .dx = 1.0, .dy = 0.0 } }) }
+    return testing.expect_equal(usize.from(100), q.count);
+};

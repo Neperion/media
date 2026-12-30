@@ -242,6 +242,7 @@ Shared := struct {
 };
 
 Shared.push := proc(this: *mut Self, e: Event) {
+    if types.joined(this*.queue mut&[..], this*.head, this*.count, e) { return }
     if this*.count == QUEUE { return }       // (the program stopped reading: drop)
     this*.queue[(this*.head + this*.count) % QUEUE] = e;
     this*.count += 1;

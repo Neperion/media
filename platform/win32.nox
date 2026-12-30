@@ -395,6 +395,7 @@ State.check_monitor := proc(this: *mut Self) {
 };
 
 State.push := proc(this: *mut Self, e: Event) {
+    if types.joined(this*.queue mut&[..], this*.head, this*.count, e) { return }
     if this*.count == QUEUE {
         return;                 // full: the program hasn't polled for long
     }

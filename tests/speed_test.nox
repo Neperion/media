@@ -1,0 +1,109 @@
+// How long things take, for README.md's table:
+//
+//     nox test -O fast tests/speed_test.nox --bench
+//
+// Without `--bench` each runs once.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../media.nox");
+frames := import("../platform/frames.nox");
+text := media.text;
+testing := std.testing;
+
+INTER: *[]u8 = builtin.read_file("fonts/Inter-Regular-latin.otf")&;
+ARABIC: *[]u8 = builtin.read_file("shapes/arabic.ttf")&;
+LETTERS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"&;
+
+// ---- text
+
+// The 52 letters, from their outlines to coverage, at 16 pixels.
+test_letters := proc() -> Result(std.Error) {
+    font := text.Font.parse(INTER).ok orelse panic("Inter");
+    return testing.bench(proc() -> Result(std.Error) {
+        a := std.heap.allocator;
+        for ch: in LETTERS {
+            o := font&.outline(a, font&.glyph_index(u32.from(ch*))).ok orelse panic("an outline");
+            defer o mut&.drop(a);
+            b := text.rasterize(a, o&, font&.scale(16.0), 0.0).ok orelse panic("a picture");
+            testing.keep(b.pixels.len);
+            b mut&.drop(a);
+        }
+        return .ok;
+    }, .{ });
+};
+
+// How wide a line of 52 letters is, kerning and all.
+test_width := proc() -> Result(std.Error) {
+    font := text.Font.parse(INTER).ok orelse panic("Inter");
+    return testing.bench(proc() -> Result(std.Error) {
+        testing.keep(text.width(font&, 16.0, LETTERS));
+        return .ok;
+    }, .{ });
+};
+
+// Forty joined Arabic letters by the font's rules.
+test_arabic := proc() -> Result(std.Error) {
+    font := text.Font.parse(ARABIC).ok orelse panic("Arabic");
+    a := std.heap.allocator;
+    glyphs: List(text.Shaped) = .{ };
+    defer glyphs mut&.drop(a);
+    return testing.bench(proc() -> Result(std.Error) {
+        glyphs mut&.clear();
+        _ = text.shape(a, font&, "سلام عليكم ورحمة الله وبركاته مرحبا بكم في"&, .{ .rtl = true }, glyphs mut&);
+        testing.keep(glyphs.elems.len);
+        return .ok;
+    }, .{ });
+};
+
+// ---- sound: ten milliseconds of sixteen sounds at once, in stereo
+
+test_mixer := proc() -> Result(std.Error) {
+    static samples: [48000]f32 = [0.0].repeat(48000);
+    for s: in samples mut&, i: in 0.. { s* = f32.from(i % 100) / 100.0 - 0.5 }
+    clip := media.sound.Sound{ .samples = samples mut&[..], .rate = 44100, .channels = 1 };
+    mixer := media.Mixer.new(48000, 2);
+    for _ in 0..16 { _ = mixer mut&.play(clip&, .{ .looping = true, .volume = 0.05 }) }
+    block: [480 * 2]f32 = undefined;
+    return testing.bench(proc() -> Result(std.Error) {
+        mixer mut&.render(block mut&[..]);
+        testing.keep(block[0]);
+        return .ok;
+    }, .{ });
+};
+
+// ---- a camera's picture of 1280x720, as webcams send them
+
+static pixels: [1280 * 720]u32 = undefined;
+
+test_camera := proc() -> Result(std.Error) {
+    static raw: [1280 * 720 * 2]u8 = undefined;
+    return testing.bench(proc() -> Result(std.Error) {
+        testing.keep(frames.yuyv(raw&[..], 1280, 720, 1280 * 2, pixels mut&[..]));
+        return .ok;
+    }, .{ });
+};
+
+test_camera_jpeg := proc() -> Result(std.Error) {
+    jpg: *[]u8 = builtin.read_file("images/camera_720p.mjpg")&;
+    try testing.expect(frames.mjpeg(std.heap.allocator, jpg, 1280, 720, pixels mut&[..]));
+    return testing.bench(proc() -> Result(std.Error) {
+        testing.keep(frames.mjpeg(std.heap.allocator, jpg, 1280, 720, pixels mut&[..]));
+        return .ok;
+    }, .{ });
+};
+
+// ---- a window: 1280x720 drawn on the processor and shown (skipped without a screen)
+
+test_present := proc() -> Result(std.Error) {
+    if media.Window.open(.{ .title = "media's speed test"&, .size = [1280, 720] }).ok => win: {
+        defer win mut&.close();
+        events: [8]media.Event = undefined;
+        return testing.bench(proc() -> Result(std.Error) {
+            _ = win mut&.poll(events mut&[..]);
+            win mut&.present(pixels&[..], 1280, 720);
+            return .ok;
+        }, .{ });
+    }
+    return .ok;
+};

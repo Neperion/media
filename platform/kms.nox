@@ -267,6 +267,7 @@ State := struct {
 };
 
 State.push := proc(this: *mut Self, e: Event) {
+    if types.joined(this*.queue mut&[..], this*.head, this*.count, e) { return }
     if this*.count == QUEUE { return }
     this*.queue[(this*.head + this*.count) % QUEUE] = e;
     this*.count += 1;

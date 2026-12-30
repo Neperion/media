@@ -5,6 +5,7 @@ std := import("std.nox");
 using std.prelude;
 
 export {
+    joined,
     Key,
     Button,
     Mods,
@@ -866,6 +867,69 @@ Event := union {
     fd_ready: i32,          // a file `Window.watch_fd` watches can be read (Linux)
     finger: FingerEvent,    // a finger on a touch screen came down, moved or lifted
     pen: PenEvent,          // a pen came near, touched, moved, pressed a button, or left
+};
+
+// Whether `e` went into an event that a program hasn't looked at yet, when
+// a queue of them (`count` from `first` on, going round) is half full: one
+// more move of the same pointer, finger, pen, stick or trigger is added to
+// the last one. A program that stalls (loading, say) then finds where they
+// went, and room is left for the presses and releases. Called by each
+// backend before it queues an event.
+// Internal.
+joined := proc(queue: *mut []Event, first: usize, count: usize, e: Event) -> bool {
+    if count <= queue.len / 2 { return false }
+    // (fingers and sticks take turns, so not only the last one)
+    for back: in 1..std.math.min(count, 16) + 1 {
+        was := queue[(first + count - back) % queue.len];
+        switch e {
+            .motion => m: do {
+                if was*.motion mut& => w: {
+                    if w*.source == m.source {
+                        w* = .{ .x = m.x, .y = m.y, .dx = w*.dx + m.dx, .dy = w*.dy + m.dy, .source = m.source };
+                        return true;
+                    }
+                }
+            }
+            .finger => f: do {
+                if was*.finger mut& => w: {
+                    if w*.id == f.id {
+                        if w*.phase != .moved or f.phase != .moved { return false }
+                        w* = f;
+                        return true;
+                    }
+                }
+            }
+            .pen => p: do {
+                if was*.pen mut& => w: {
+                    if w*.id == p.id {
+                        if w*.phase != .moved or p.phase != .moved { return false }
+                        w* = p;
+                        return true;
+                    }
+                }
+            }
+            .pad_axis => a: do {
+                if was*.pad_axis mut& => w: {
+                    if w*.pad == a.pad and w*.axis == a.axis {
+                        w*.value = a.value;
+                        return true;
+                    }
+                }
+            }
+            .joystick_axis => a: do {
+                if was*.joystick_axis mut& => w: {
+                    if w*.joystick == a.joystick and w*.axis == a.axis {
+                        w*.value = a.value;
+                        return true;
+                    }
+                }
+            }
+            else { return false }
+        }
+        // (a press is where the pointer was: nothing moves past it)
+        if was* == .button or was* == .key or was* == .pad_button or was* == .joystick_button { return false }
+    }
+    return false;
 };
 
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):
