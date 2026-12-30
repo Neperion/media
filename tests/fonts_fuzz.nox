@@ -1,0 +1,93 @@
+// Fonts of any bytes: read, measured, drawn, shaped and moved along their
+// axes. An error or a picture, never a panic, and nothing left behind.
+//
+//     nox test -O safe tests/fonts_fuzz.nox              the fonts below
+//     nox test -O safe tests/fonts_fuzz.nox --fuzz=1m    looks for more
+//
+// A font that fails is kept in tests/testdata/fuzz/, and read from then on.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+text := import("../text.nox");
+testing := std.testing;
+
+// TrueType outlines and kerning; CFF outlines and GPOS; colour glyphs in
+// their three forms; a collection; rules for joined and reordered letters;
+// variable fonts, TrueType and CFF2.
+FONTS := [
+    builtin.read_file("shapes/indic-none.ttf")&,
+    builtin.read_file("fonts/emoji-cbdt.ttf")&,
+    builtin.read_file("fonts/sbix-test.ttf")&,
+    builtin.read_file("fonts/colr-test.ttf")&,
+    builtin.read_file("shapes/hebrew.ttf")&,
+    builtin.read_file("shapes/emoji.ttf")&,
+    builtin.read_file("shapes/gurmukhi.ttf")&,
+    builtin.read_file("shapes/arabic.ttf")&,
+    builtin.read_file("fonts/Inter-Regular-latin.otf")&,
+    builtin.read_file("fonts/Go-pair.ttc")&,
+    builtin.read_file("vary/source.otf")&,
+    builtin.read_file("vary/noto-rvrn.ttf")&,
+];
+
+// (Latin with kerning, joined Arabic, Hebrew with a mark, Gurmukhi with a
+// vowel sign that moves, an emoji sequence and a flag)
+WORDS := ["AVATo fi"&, "سلام"&, "שָׁלוֹם"&, "ਕਿਰਪਾ ਸ੍ਰੀ"&, "👨‍👩‍👧🇫🇷1️⃣"&];
+
+use := proc(font: *text.Font, a: Allocator) -> Result(Error) {
+    for word: in WORDS {
+        testing.keep(text.width(font, 14.0, word));
+        shaped: List(text.Shaped) = .{ };
+        defer shaped mut&.drop(a);
+        _ = text.shape(a, font, word, .{ .rtl = text.starts_rtl(word) }, shaped mut&);
+        for s: in shaped.elems {
+            try draw(font, a, s*.glyph);
+        }
+    }
+    // the first glyphs, and one that isn't there
+    for g: u32 in 0..4 {
+        try draw(font, a, g);
+    }
+    return draw(font, a, 0xffff);
+};
+
+draw := proc(font: *text.Font, a: Allocator, glyph: u32) -> Result(Error) {
+    if font.outline(a, glyph).ok => o: {
+        defer o mut&.drop(a);
+        if text.rasterize(a, o&, font.scale(24.0), 0.25).ok => b: {
+            b mut&.drop(a);
+        }
+    }
+    if text.color_glyph(a, font, glyph, 24.0, [10, 20, 30, 255]).ok => found: {
+        if found? => c: {
+            c mut&.drop(a);
+        }
+    }
+    return .ok;
+};
+
+read := proc(bytes: *[]u8) -> Result(Error) {
+    a := testing.allocator;
+    for index: in 0..std.math.min(text.font_count(bytes), 3) {
+        font := text.Font.parse_index(bytes, index).ok orelse continue;
+        m := text.metrics(font&, 16.0);
+        testing.keep(m);
+        try use(font&, a);
+        // and somewhere else on its axes
+        if font&.axis_count() > 0 {
+            for i: in 0..font&.axis_count() {
+                axis := font&.axis(i)? orelse continue;
+                tag: [4]u8 = [u8.truncate(axis.tag >> 24), u8.truncate(axis.tag >> 16), u8.truncate(axis.tag >> 8), u8.truncate(axis.tag)];
+                name := (*str).parse(tag&).ok orelse continue;
+                font mut&.set_variations([text.Variation{ .axis = name, .value = axis.max }]&);
+                try use(font&, a);
+            }
+            _ = font mut&.use_instance(0);
+            try use(font&, a);
+        }
+    }
+    return .ok;
+};
+
+test_fonts := proc() -> Result(Error) {
+    return testing.fuzz(read, .{ .name = "fonts"&, .seeds = FONTS&, .max_len = 64 * 1024 });
+};

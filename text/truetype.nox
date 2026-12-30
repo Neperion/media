@@ -307,7 +307,7 @@ Font.glyph_index := proc(this: *Self, code: u32) -> u32 {
         lo: u32 = 0;
         hi := groups;
         while lo < hi {
-            mid := (lo + hi) / 2;
+            mid := lo + (hi - lo) / 2;
             g := t + 16 + usize.from(mid) * 12;
             first := u32_at(b, g);
             last := u32_at(b, g + 4);
@@ -316,7 +316,7 @@ Font.glyph_index := proc(this: *Self, code: u32) -> u32 {
             } else if code > last {
                 lo = mid + 1;
             } else {
-                return u32_at(b, g + 8) + (code - first);
+                return u32.checked.add(u32_at(b, g + 8), code - first)? orelse 0;
             }
         }
         return 0;
@@ -521,6 +521,7 @@ gpos_kerning := proc(this: *Font, left: u32, right: u32) -> f32 {
     lookups := this*.gpos_lookups;
     if feature + 4 > b.len or lookups + 2 > b.len { return 0.0 }
     total: f32 = 0.0;
+    looked: usize = 0;
     for i: in 0..usize.from(u16_at(b, feature + 2)) {
         index := u16_at(b, feature + 4 + i * 2);
         if index >= u16_at(b, lookups) { continue }
@@ -528,6 +529,9 @@ gpos_kerning := proc(this: *Font, left: u32, right: u32) -> f32 {
         if lookup + 6 > b.len { continue }
         kind := u16_at(b, lookup);
         for k: in 0..usize.from(u16_at(b, lookup + 4)) {
+            // (real fonts have a few dozen; a damaged one may say millions)
+            looked += 1;
+            if looked > 4096 { return total }
             sub := lookup + usize.from(u16_at(b, lookup + 6 + k * 2));
             t := kind;
             if t == 9 and sub + 8 <= b.len {
@@ -793,6 +797,10 @@ lean := proc(cmds: *mut []PathCmd, k: f32) {
 // The most points a glyph may have, its components' together.
 MAX_POINTS := 65536;
 
+// The most glyphs a composite may be made of, the ones inside its parts
+// counted too: parts of parts of nothing would take for ever.
+MAX_PARTS := 4096;
+
 ON_CURVE: u8 = 1;
 LAST: u8 = 2;           // a contour's last point
 
@@ -804,6 +812,7 @@ Points := struct {
     xs: List(f32) = .{ },
     ys: List(f32) = .{ },
     flags: List(u8) = .{ },
+    parts: usize = 0,           // glyphs gathered so far
 };
 
 Points.drop := proc(this: *mut Self) {
@@ -924,6 +933,8 @@ first_phantoms := proc(this: *Font, glyph: u32, x_min: i32) -> [4][2]f32 {
 // its phantom points go to `phantoms`.
 gather := proc(this: *Font, pts: *mut Points, glyph: u32, depth: u32, phantoms: *mut [4][2]f32) -> Result(TextError) {
     if depth > 8 { return .{ .corrupt = "composite glyphs nest too deep"& } }
+    pts*.parts += 1;
+    if pts*.parts > MAX_PARTS { return .{ .unsupported = "a glyph made of more than 4096 others"& } }
     (at:, len:) = try glyph_range(this, glyph);
     b := this*.data;
     if len == 0 {
@@ -1115,6 +1126,7 @@ gather_composite := proc(this: *Font, pts: *mut Points, glyph: u32, from: usize,
     more := true;
     while more {
         (c:, next:) = try read_component(b, p, end);
+        if offsets.xs.elems.len >= MAX_PARTS { return .{ .unsupported = "a glyph made of more than 4096 others"& } }
         try offsets mut&.add(c.m.e, c.m.f, 0);
         p = next;
         more = c.flags & MORE != 0;

@@ -406,7 +406,11 @@ Machine := struct {
     scalars: [MAX_REGIONS]f32 = undefined,  // the regions' scalars of the item variation data in use
     regions: usize = 0,
     scalars_for: u32 = 0xffffffff,          // which item variation data they are of
+    steps: usize = 0,                       // numbers and operators run, subroutines' too
 };
+
+// (subroutines that call others many times each could go on for ever)
+MOST_RUN := 4_000_000;
 
 // The scalars of the regions item variation data `vsindex` blends with.
 Machine.region_scalars := proc(this: *mut Self) -> Result(TextError) {
@@ -509,6 +513,8 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
     s := this*.stack mut&;
     p := start;
     while p < end {
+        this*.steps += 1;
+        if this*.steps > MOST_RUN { return corrupt("a charstring that doesn't end"&) }
         b0 := u32.from(b[p]*);
         p += 1;
         // numbers
@@ -628,7 +634,7 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
             }
             15 do { // vsindex (CFF2)
                 if !this*.cff2 or n < 1 { return corrupt("vsindex outside CFF2, or without its operand"&) }
-                this*.vsindex = u32.from(s[n - 1]*) if s[n - 1]* >= 0.0 else 0;
+                this*.vsindex = whole(s[n - 1]*)? orelse 0;
             }
             16 do { // blend (CFF2): the values stay on the stack
                 if !this*.cff2 { return corrupt("blend outside CFF2"&) }
@@ -638,10 +644,9 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
             10, 29 do { // callsubr, callgsubr
                 if n < 1 { return corrupt("a subroutine call without its number"&) }
                 subrs := this*.local if b0 == 10 else this*.global;
-                k := i32.from(s[n - 1]*) + subrs.bias();
+                k := whole(s[n - 1]* + f32.from(subrs.bias()))? orelse return corrupt("a subroutine number that can't be one"&);
                 this*.n = n - 1;
-                if k < 0 { return corrupt("a subroutine number below 0"&) }
-                (from:, to:) = try subrs.item(b, u32.from(k));
+                (from:, to:) = try subrs.item(b, k);
                 if try this.run(from, to, depth + 1) { return true }
                 continue;       // the stack is the subroutine's now
             }
@@ -698,6 +703,13 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
         this*.n = 0;
     }
     return false;
+};
+
+// A number from the stack as a count or an index: null for one below 0 or
+// too large (blends can make any).
+whole := proc(v: f32) -> ?u32 {
+    if !(v >= 0.0 and v < 16777216.0) { return null }
+    return u32.from(v);
 };
 
 absf := proc(v: f32) -> f32 {

@@ -30,6 +30,9 @@ export {
 // Axes past this many stay at their defaults.
 MAX_AXES := 16;
 
+// (what a table may say it varies along before it is taken for damaged)
+MOST_AXES := 256;
+
 // An axis of a variable font, in its own units ('wght': 100 to 900).
 Axis := struct {
     tag: u32,
@@ -173,6 +176,7 @@ absf := proc(v: f32) -> f32 {
 // How much one region of a store's region list counts at `coords`.
 region_scalar := proc(b: *[]u8, regions: usize, region: usize, coords: *[]i32) -> f32 {
     axes := usize.from(u16_at(b, regions));
+    if axes > MOST_AXES { return 0.0 }
     at := regions + 4 + region * axes * 6;
     scalar: f32 = 1.0;
     for i: in 0..axes {
@@ -292,6 +296,7 @@ feature_substitution := proc(b: *[]u8, table: usize, index: u32, coords: *[]i32)
 
 conditions_hold := proc(b: *[]u8, set: usize, coords: *[]i32) -> bool {
     n := usize.from(u16_at(b, set));
+    if n > MOST_AXES { return false }
     for k: in 0..n {
         c := set + usize.from(u32_at(b, set + 2 + k * 4));
         if u16_at(b, c) != 1 { return false }
@@ -315,6 +320,7 @@ conditions_hold := proc(b: *[]u8, set: usize, coords: *[]i32) -> bool {
 vary_points := proc(b: *[]u8, gvar: usize, glyph: u32, coords: *[]i32, first: usize, xs: *mut []f32, ys: *mut []f32, flags: *[]u8, scratch: *mut []f32) {
     if gvar == 0 or glyph >= u16_at(b, gvar + 12) { return }
     axes := usize.from(u16_at(b, gvar + 4));
+    if axes > MOST_AXES { return }
     shared_count := usize.from(u16_at(b, gvar + 6));
     shared := gvar + usize.from(u32_at(b, gvar + 8));
     long := u16_at(b, gvar + 14) & 1 != 0;

@@ -152,19 +152,28 @@ Raster.cubic := proc(this: *mut Self, x0: f32, y0: f32, c1x: f32, c1y: f32, c2x:
     }
 };
 
+// As far as a glyph may be from the pen, in pixels.
+FAR: f32 = 1.0e6;
+
 // Draws an outline at `scale` pixels per font unit, its origin shifted
 // right yb `shift_x` pixels (0 to 1, for placing glyphs between pixels).
 rasterize := proc(a: Allocator, outline: *Outline, scale: f32, shift_x: f32) -> Result(TextError, Bitmap) {
     if outline*.cmds.len == 0 {
         return Bitmap{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = std.mem.empty(u8) };
     }
-    left := i32.from(floorf(outline*.x_min * scale + shift_x));
-    right := i32.from(ceilf(outline*.x_max * scale + shift_x));
-    top := -i32.from(ceilf(outline*.y_max * scale));
-    bottom := -i32.from(floorf(outline*.y_min * scale));
-    w := usize.from(right - left + 2);       // a column of margin for the last edges
-    h := usize.from(bottom - top);
-    if h == 0 or w > 4096 or h > 4096 { return .{ .unsupported = "a glyph bigger than 4096 pixels"& } }
+    x0 := floorf(outline*.x_min * scale + shift_x);
+    x1 := ceilf(outline*.x_max * scale + shift_x);
+    y0 := floorf(outline*.y_min * scale);
+    y1 := ceilf(outline*.y_max * scale);
+    // (written so that a NaN, or a glyph miles away, is refused too)
+    if !(x1 - x0 <= 4094.0 and y1 - y0 <= 4096.0 and x0 > -FAR and x1 < FAR and y0 > -FAR and y1 < FAR) {
+        return .{ .unsupported = "a glyph bigger than 4096 pixels"& };
+    }
+    left := i32.from(x0);
+    top := -i32.from(y1);
+    w := usize.from(i32.from(x1) - left + 2);       // a column of margin for the last edges
+    h := usize.from(-i32.from(y0) - top);
+    if h == 0 { return Bitmap{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = std.mem.empty(u8) } }
     acc := a.alloc(f32, w * h + 1).ok orelse return .out_of_memory;
     defer a.free(acc);
     for v: in acc { v* = 0.0 }

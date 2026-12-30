@@ -10,7 +10,7 @@ math := std.math;
 types := import("types.nox");
 truetype := import("truetype.nox");
 raster := import("raster.nox");
-png := import("codec/image.nox").png;
+image := import("codec/image.nox");
 
 TextError := types.TextError;
 Font := truetype.Font;
@@ -109,6 +109,7 @@ cbdt_png := proc(b: *[]u8, cblc: (usize, usize), cbdt: (usize, usize), glyph: u3
     count := usize.from(u32_at(b, rec + 8));
     for i: in 0..count {
         entry := array + i * 8;
+        if entry + 8 > at + len { return null }
         first := u16_at(b, entry);
         last := u16_at(b, entry + 2);
         if glyph < first or glyph > last { continue }
@@ -123,11 +124,15 @@ cbdt_png := proc(b: *[]u8, cblc: (usize, usize), cbdt: (usize, usize), glyph: u3
         if index_format == 1 {
             o := u32_at(b, sub + 8 + k * 4);
             off = usize.from(o);
-            size = usize.from(u32_at(b, sub + 12 + k * 4) - o);
+            end := u32_at(b, sub + 12 + k * 4);
+            if end < o { return null }
+            size = usize.from(end - o);
         } else if index_format == 3 {
             o := u16_at(b, sub + 8 + k * 2);
             off = usize.from(o);
-            size = usize.from(u16_at(b, sub + 10 + k * 2) - o);
+            end := u16_at(b, sub + 10 + k * 2);
+            if end < o { return null }
+            size = usize.from(end - o);
         } else if index_format == 2 {
             size = usize.from(u32_at(b, sub + 8));
             big = sub + 12;
@@ -137,10 +142,13 @@ cbdt_png := proc(b: *[]u8, cblc: (usize, usize), cbdt: (usize, usize), glyph: u3
             found := false;
             for j: in 0..n {
                 pair := sub + 12 + j * 4;
+                if pair + 8 > b.len { return null }
                 if u16_at(b, pair) == glyph {
                     o := u16_at(b, pair + 2);
                     off = usize.from(o);
-                    size = usize.from(u16_at(b, pair + 6) - o);
+                    end := u16_at(b, pair + 6);
+                    if end < o { return null }
+                    size = usize.from(end - o);
                     found = true;
                     break;
                 }
@@ -152,6 +160,7 @@ cbdt_png := proc(b: *[]u8, cblc: (usize, usize), cbdt: (usize, usize), glyph: u3
             n := usize.from(u32_at(b, sub + 20));
             found := false;
             for j: in 0..n {
+                if sub + 26 + j * 2 > b.len { return null }
                 if u16_at(b, sub + 24 + j * 2) == glyph {
                     off = size * j;
                     found = true;
@@ -198,7 +207,7 @@ sbix_png := proc(font: *Font, sbix: (usize, usize), glyph: u32, px: f32) -> ?Fou
     b := font*.data;
     (at:, len:) = sbix;
     if glyph >= font*.num_glyphs { return null }
-    strikes := usize.from(u32_at(b, at + 4));
+    strikes := std.math.min(usize.from(u32_at(b, at + 4)), len / 4);
     best: usize = strikes;
     best_ppem: u32 = 0;
     for i: in 0..strikes {
@@ -234,12 +243,24 @@ sbix_png := proc(font: *Font, sbix: (usize, usize), glyph: u32, px: f32) -> ?Fou
     return null;
 };
 
+// The most pixels a glyph is wide or high.
+MOST_PIXELS: u32 = 4096;
+
+// The most layers' pixels drawn for one glyph, together.
+MOST_LAYERED: usize = 1 << 26;
+
 // A strike's picture decoded and scaled to `px`.
 from_png := proc(a: Allocator, f: Found, px: f32) -> Result(TextError, ?ColorBitmap) {
-    pic := png.decode(a, f.data).ok orelse return null;      // (a picture that doesn't read: no colour form)
+    // (a picture that doesn't read, or is as large as no glyph is: no colour form)
+    said := image.info(f.data).ok orelse return null;
+    if said.format != .png or said.width > MOST_PIXELS or said.height > MOST_PIXELS { return null }
+    pic := image.png.decode(a, f.data).ok orelse return null;
     defer pic mut&.drop(a);
     if pic.width == 0 or pic.height == 0 or f.ppem <= 0.0 { return null }
     k := px / f.ppem;
+    if !(f32.from(pic.width) * k <= f32.from(MOST_PIXELS) and f32.from(pic.height) * k <= f32.from(MOST_PIXELS)) {
+        return .{ .unsupported = "a glyph bigger than 4096 pixels"& };
+    }
     w := std.math.max(u32.from(math.ceil(f32.from(pic.width) * k - 0.01)), 1);
     h := std.math.max(u32.from(math.ceil(f32.from(pic.height) * k - 0.01)), 1);
     out := a.alloc(u8, usize.from(w) * usize.from(h) * 4).ok orelse return .out_of_memory;
@@ -341,6 +362,7 @@ layers := proc(a: Allocator, font: *Font, colr: (usize, usize), cpal: (usize, us
         for bm: in bitmaps.elems { bm.drop(a) }
         bitmaps mut&.drop(a);
     }
+    drawn: usize = 0;
     left: i32 = 0;
     top: i32 = 0;
     right: i32 = 0;
@@ -355,6 +377,8 @@ layers := proc(a: Allocator, font: *Font, colr: (usize, usize), cpal: (usize, us
             return .out_of_memory;
         }
         if bm.width == 0 { continue }
+        drawn += bm.pixels.len;
+        if drawn > MOST_LAYERED { return .{ .unsupported = "a colour glyph of too many or too large layers"& } }
         r := bm.left + i32.from(bm.width);
         d := bm.top + i32.from(bm.height);
         if right == left {
@@ -372,6 +396,7 @@ layers := proc(a: Allocator, font: *Font, colr: (usize, usize), cpal: (usize, us
     }
     w := u32.from(right - left);
     h := u32.from(bottom - top);
+    if w > MOST_PIXELS or h > MOST_PIXELS { return .{ .unsupported = "a glyph bigger than 4096 pixels"& } }
     // composited premultiplied, then made straight
     acc := a.alloc(f32, usize.from(w) * usize.from(h) * 4).ok orelse return .out_of_memory;
     defer a.free(acc);

@@ -51,7 +51,7 @@ Outline := struct {
 
 // Frees its steps, with the allocator they came from.
 Outline.drop := proc(this: *mut Self, a: Allocator) {
-    if this*.cmds.len > 0 { a.free(this*.cmds) }
+    a.free(this*.cmds);
     this* = undefined;
 };
 
@@ -78,7 +78,12 @@ Builder := struct {
     cmds: List(PathCmd) = .{ },
 };
 
+// (a glyph of a real font has some hundred steps; a damaged one's program
+// can go round and round)
+MAX_STEPS := 1 << 17;
+
 Builder.add := proc(this: *mut Self, c: PathCmd) -> Result(TextError) {
+    if this*.cmds.elems.len >= MAX_STEPS { return .{ .unsupported = "a glyph of more than 131072 lines and curves"& } }
     if this*.cmds mut&.append(this*.a, c) == .err { return .out_of_memory }
     return .ok;
 };

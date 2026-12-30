@@ -1,0 +1,180 @@
+// Small fonts made to keep a reader busy for ever, or to make it ask for
+// all the memory there is: each is refused, in a moment.
+//
+//     nox test -O safe tests/endless_test.nox
+std := import("std.nox");
+using std.prelude;
+text := import("../text.nox");
+testing := std.testing;
+
+// Bytes, big numbers first, as fonts have them.
+Bytes := struct { list: List(u8) = .{ } };
+
+Bytes.u8s := proc(this: *mut Self, items: *[]u8) {
+    if this*.list mut&.extend(testing.allocator, items) == .err {
+        panic("out of memory");
+    }
+};
+
+Bytes.u16 := proc(this: *mut Self, v: u32) {
+    this.u8s([u8.truncate(v >> 8), u8.truncate(v)]&);
+};
+
+Bytes.u32 := proc(this: *mut Self, v: u32) {
+    this.u16(v >> 16);
+    this.u16(v & 0xffff);
+};
+
+Table := struct { tag: *str, bytes: Bytes = .{ } };
+
+// A font of these tables beside the ones that every font needs: `glyphs`
+// glyphs, the letter A being glyph 1.
+font_of := proc(kind: u32, glyphs: u32, tables: *[]Table) -> Bytes {
+    a := testing.allocator;
+    head := Table{ .tag = "head"& };
+    for _ in 0..9 {
+        head.bytes mut&.u16(0);
+    }
+    head.bytes mut&.u16(1000);               // units per em
+    for _ in 0..15 {
+        head.bytes mut&.u16(0);
+    }
+    head.bytes mut&.u16(1);                  // long loca
+    head.bytes mut&.u16(0);
+    hhea := Table{ .tag = "hhea"& };
+    for i: in 0..18 {
+        hhea.bytes mut&.u16(1 if i == 17 else 0);
+    }
+    maxp := Table{ .tag = "maxp"& };
+    maxp.bytes mut&.u32(0x5000);
+    maxp.bytes mut&.u16(glyphs);
+    hmtx := Table{ .tag = "hmtx"& };
+    hmtx.bytes mut&.u32(500 << 16);
+    cmap := Table{ .tag = "cmap"& };
+    for v: u32 in [0, 1, 0, 4, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1, 0, 'A', 0, 'A', 0, 1] {
+        cmap.bytes mut&.u16(v);
+    }
+    all: List(*Table) = .{ };
+    defer all mut&.drop(a);
+    for t: in [head&, hhea&, maxp&, hmtx&, cmap&] {
+        if all mut&.append(a, t) == .err {
+            panic("out of memory");
+        }
+    }
+    for t: in tables {
+        if all mut&.append(a, t) == .err {
+            panic("out of memory");
+        }
+    }
+    out: Bytes = .{ };
+    out mut&.u32(kind);
+    out mut&.u16(u32.from(all.elems.len));
+    for _ in 0..3 {
+        out mut&.u16(0);
+    }
+    at := 12 + 16 * all.elems.len;
+    for t: in all.elems {
+        out mut&.u8s(t**.tag);
+        out mut&.u32(0);
+        out mut&.u32(u32.from(at));
+        out mut&.u32(u32.from(t**.bytes.list.elems.len));
+        at += t**.bytes.list.elems.len;
+    }
+    for t: in all.elems {
+        out mut&.u8s(t**.bytes.list.elems);
+    }
+    for t: in [head mut&, hhea mut&, maxp mut&, hmtx mut&, cmap mut&] {
+        t*.bytes.list mut&.drop(a);
+    }
+    return out;
+};
+
+// Glyphs 1 to 8, each a composite of 1,000 times the next, glyph 9 empty:
+// 10^24 glyphs of nothing.
+test_parts_of_parts := proc() -> Result(Error) {
+    a := testing.allocator;
+    loca := Table{ .tag = "loca"& };
+    glyf := Table{ .tag = "glyf"& };
+    defer loca.bytes.list mut&.drop(a);
+    defer glyf.bytes.list mut&.drop(a);
+    loca.bytes mut&.u32(0);
+    for g: u32 in 0..10 {
+        if g >= 1 and g <= 8 {
+            for v: u32 in [0xffff, 0, 0, 0, 0] {
+                glyf.bytes mut&.u16(v);
+            }
+            for k: in 0..1000 {
+                glyf.bytes mut&.u16(2 | (0x20 if k < 999 else 0));   // (an offset of two bytes; more follow)
+                glyf.bytes mut&.u16(g + 1);
+                glyf.bytes mut&.u16(0);
+            }
+        }
+        loca.bytes mut&.u32(u32.from(glyf.bytes.list.elems.len));
+    }
+    bytes := font_of(0x00010000, 10, [loca, glyf]&);
+    defer bytes.list mut&.drop(a);
+    font := text.Font.parse(bytes.list.elems).ok orelse return testing.fail();
+    try testing.expect_equal(1, font&.glyph_index('A'));
+    return testing.expect(font&.outline(a, 1).err => _);
+};
+
+// A CFF font whose subroutines each call the next 60 times, the last
+// drawing lines: 60^9 of them.
+test_subroutines := proc() -> Result(Error) {
+    a := testing.allocator;
+    for draws: in [true, false] {
+        cff := Table{ .tag = "CFF "& };
+        defer cff.bytes.list mut&.drop(a);
+        cff.bytes mut&.u8s([1, 0, 4, 1]&);
+        index := proc(items: *[]*[]u8) {
+            cff.bytes mut&.u16(u32.from(items.len));
+            if items.len == 0 {
+                return;
+            }
+            cff.bytes mut&.u8s([2]&);
+            at: u32 = 1;
+            cff.bytes mut&.u16(at);
+            for i: in items {
+                at += u32.from(i*.len);
+                cff.bytes mut&.u16(at);
+            }
+            for i: in items {
+                cff.bytes mut&.u8s(i*);
+            }
+        };
+        index(["x"&]&);
+        // the top DICT: where the charstrings are (an operand of three bytes)
+        call: [9][121]u8 = undefined;
+        for c: in call mut&, k: u8 in 0.. {
+            for i: usize in 0..60 {
+                c*[i * 2] = 139 - 107 + k + 1;       // (107: the bias of a small index)
+                c*[i * 2 + 1] = 29;                  // callgsubr
+            }
+            c*[120] = 11;                            // return
+        }
+        line: [4]u8 = [140, 140, 5, 11];             // 1 1 rlineto return
+        nothing: [4]u8 = [140, 140, 1, 11];          // 1 1 hstem return
+        subrs: [10]*[]u8 = undefined;
+        for k: in 0..9 {
+            subrs[k] = call[k]&;
+        }
+        subrs[9] = line& if draws else nothing&;
+        size := 0;
+        for i: in subrs {
+            size += i.len;
+        }
+        charstrings := u32.from(4 + (2 + 1 + 4 + 1) + (2 + 1 + 4 + 4) + 2 + (2 + 1 + 22 + size));
+        index([[28, u8.truncate(charstrings >> 8), u8.truncate(charstrings), 17]&]&);
+        index([]&);
+        index(subrs&);
+        try testing.expect_equal(charstrings, u32.from(cff.bytes.list.elems.len));
+        index([[14]&, [32, 29, 14]&]&);              // glyph 1: subroutine 0
+        bytes := font_of(0x4f54544f, 2, [cff]&);
+        defer bytes.list mut&.drop(a);
+        font := text.Font.parse(bytes.list.elems).ok orelse return testing.fail();
+        try testing.expect(font&.outline(a, 1).err => _);
+        blank := font&.outline(a, 0).ok orelse return testing.fail();
+        blank mut&.drop(a);
+    }
+    return .ok;
+};
