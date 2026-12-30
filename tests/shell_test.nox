@@ -34,6 +34,19 @@ message := proc(kind: u8, serial: u32, path: *[]u8, interface: *[]u8, member: *[
     return m;
 };
 
+// A text that isn't UTF-8 would end the connection: what isn't is U+FFFD.
+test_odd_text := proc() {
+    texts: [6]*[]u8 = ["caf\xe9.png"&, "a\0b"&, "\xf0\x9f\x98"&, "caf\u{e9} \u{1f600}"&, ""&, "\xff"&];
+    wanted: [6]*[]u8 = ["caf\u{fffd}.png"&, "a\u{fffd}b"&, "\u{fffd}\u{fffd}\u{fffd}"&, "caf\u{e9} \u{1f600}"&, ""&, "\u{fffd}"&];
+    w := dbus.Writer{ };
+    defer w mut&.drop();
+    for text: in texts& { w mut&.text(text*) }
+    w mut&.u32(77);
+    r := dbus.Reader{ .bytes = w.bytes.elems };
+    for text: in wanted&, k: usize in 0.. { check(r mut&.text().eq(text*), f"odd text {k}") }
+    check(r mut&.u32() == 77 and r.ok, f"what comes after it");
+};
+
 test_notify_body := proc() {
     pixels: [2]u32 = [0x80ff0000, 0xff00ff00];
     buttons: [2]*str = ["Reply"&, "Later"&];
@@ -391,6 +404,7 @@ test_clip_store := proc() {
 };
 
 main := proc() {
+    test_odd_text();
     test_notify_body();
     test_notifier();
     test_tray();

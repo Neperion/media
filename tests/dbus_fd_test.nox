@@ -3,7 +3,8 @@
 // it; a connection whose bus didn't agree to pass fds refuses to send
 // them. Run with a session bus (DBUS_SESSION_BUS_ADDRESS) it also checks
 // that the bus agrees and passes one from one connection to another,
-// with a reply and with a call (`call_fds`).
+// with a reply and with a call (`call_fds`), and that a text that isn't
+// UTF-8 doesn't end the connection.
 //
 //     nox run tests/dbus_fd_test.nox      (from the library's folder)
 std := import("std.nox");
@@ -164,6 +165,24 @@ test_session_bus := proc() {
         _ = y&.wait_readable(10);
     }
     check(took, "an fd sent with a call arrives");
+    // a file's name that is no text doesn't cost it the connection
+    name := dbus.Writer{ };
+    name mut&.text("caf\xe9.png"&);
+    _ = x mut&.call(y&.unique_name(), "/test"&, "org.nox.Test"&, "Name"&, "s"&, name.bytes.elems);
+    name mut&.drop();
+    came := false;
+    for _ in 0..200 {
+        if y mut&.next()? => m: {
+            call := m;
+            r := call&.reader();
+            if call.kind == dbus.CALL and call.member.eq("Name"&) { came = r mut&.text().eq("caf\u{fffd}.png"&) }
+            call mut&.free();
+            if came { break }
+            continue;
+        }
+        _ = y&.wait_readable(10);
+    }
+    check(came, "a name that isn't UTF-8 arrives as text");
     _ = close(q[0]);
     _ = close(p[0]);
 };

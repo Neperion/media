@@ -89,10 +89,24 @@ Writer.boolean := proc(this: *mut Self, v: bool) {
     this.u32(1 if v else 0);
 };
 
-// A string or an object path: its length, its bytes, a 0.
+// A string or an object path: its length, its bytes, a 0. The bus ends the
+// connection of whoever sends it a text that isn't UTF-8 or has a 0 in it
+// (a file's name can be the first), so U+FFFD is sent for such a byte.
 Writer.text := proc(this: *mut Self, v: *[]u8) {
-    this.u32(u32.from(v.len));
-    _ = this*.bytes mut&.extend(std.heap.allocator, v);
+    this.u32(0);
+    from := this*.bytes.elems.len;
+    if std.unicode.utf8_validate(v) and v.index_of_scalar(0) == null {
+        _ = this*.bytes mut&.extend(std.heap.allocator, v);
+    } else {
+        at: usize = 0;
+        while at < v.len {
+            len: usize = 0;
+            if v[at]* != 0 { if std.unicode.utf8_decode(v[at..]).ok => d: { len = d.len } }
+            _ = this*.bytes mut&.extend(std.heap.allocator, v[at..at + len] if len > 0 else "\u{fffd}"&);
+            at += std.math.max(len, 1);
+        }
+    }
+    put_word(this*.bytes.elems, from - 4, u32.from(this*.bytes.elems.len - from));
     this.byte(0);
 };
 
