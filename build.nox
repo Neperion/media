@@ -5,8 +5,8 @@ nox_version := "0.1.0-dev.1";
 
 deps := .{
     .codec = .{
-        .url = "https://github.com/Neperion/codec/archive/eebf44e9d2c5ffca085dc8da3ed01c836bcfd0a4.tar.gz",
-        .hash = "sha256-7aa2fd836dd6378693cd9e3339fd7791cbe3529a2dd6383469c9f191c3adbccd",
+        .url = "https://github.com/Neperion/codec/archive/d772b51f9720d54d0cb6063e48bcccf261ccb944.tar.gz",
+        .hash = "sha256-64df0e53de023635b4db50731e609e1d062e4f4abe7f402214a6e5330c75e373",
         .strip = 1,
     },
 };

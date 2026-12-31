@@ -941,9 +941,11 @@ anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, 
 defer anim mut&.drop(a);                    // image.webp.decode_frames the same
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
 sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
-small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .default, .best
-photo := try image.jpeg.encode_with(a, pic&, .{ .quality = 75, .chroma = .full });  // jpeg.encode: 90 and .half
-thumb := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
+small := try image.png.encode(a, pic&, .{ .level = .best });  // .fast, .default, .best
+photo := try image.jpeg.encode(a, pic&, .{ .quality = 75, .chroma = .full });  // else 90 and .half
+wide := try image.resize(a, pic&, 160, 90);       // a new picture of exactly that size
+thumb := try image.thumbnail(a, bytes, 256);      // the file as a small picture, 256 pixels at most either way
+safe := try image.decode(a, bytes, .{ .max_pixels = 4_000_000 });  // .too_large for more, before memory is taken
 about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
 ```
 
@@ -965,6 +967,7 @@ song := try sound.open(a, bytes);                                       // or a 
 defer song mut&.drop();
 try song mut&.seek(30 * u64.from(song.rate));                          // half a minute in, exactly
 n := try song mut&.read(out mut&[0..]);                                // out: [1024]f32. n frames; fewer than fit: the end
+safe := try sound.decode(a, bytes, .{ .max_samples = 10 * 60 * 48_000 * 2 });   // .too_large for more than ten minutes in stereo
 ```
 
 Vorbis, Opus and MP3 come out as libvorbis, libopus and minimp3 give them:
