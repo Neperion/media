@@ -23,7 +23,7 @@ test_letters := proc() -> Result(std.Error) {
     return testing.bench(proc() -> Result(std.Error) {
         a := std.heap.allocator;
         for ch: in LETTERS {
-            o := font&.outline(a, font&.glyph_index(u32.from(ch*))).ok orelse panic("an outline");
+            o := font&.outline(a, font&.glyph_index(char.from(ch*))).ok orelse panic("an outline");
             defer o mut&.drop(a);
             b := text.rasterize(a, o&, font&.scale(16.0), 0.0).ok orelse panic("a picture");
             testing.keep(b.pixels.len);

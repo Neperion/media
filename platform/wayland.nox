@@ -1089,19 +1089,17 @@ State.key := proc(this: *mut Self, code: u32, down: bool, repeat: bool) {
     this.push(.{ .key = .{ .key = key, .down = down, .repeat = repeat, .mods = mods } });
     if !down or mods.ctrl or mods.alt { return }
     k := this*.keys? orelse return;
-    ch := k.char(code + 8, this*.mod_mask, this*.group);
-    if ch != 0 { this.push(.{ .text = ch }) }
+    if k.char(code + 8, this*.mod_mask, this*.group)? => ch: { this.push(.{ .text = ch }) }
 };
 
 // What `key` types on the person's keyboard layout (with Shift held:
 // `shift`), null when it types nothing (Enter, arrows, F1...): to label
 // keys as the person sees them ("Press Z" on AZERTY for `.w`).
-Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?char {
     s := this*.s;
     code := keymap.evdev_of(key)? orelse return null;
     k := s*.keys? orelse return null;
-    ch := k.char(code + 8, 1 if shift else 0, s*.group);        // Shift: XKB's first real modifier
-    return null if ch == 0 else ch;
+    return k.char(code + 8, 1 if shift else 0, s*.group);       // Shift: XKB's first real modifier
 };
 
 // The name to show for `key` on the person's layout, into `out`: what it

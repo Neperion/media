@@ -84,7 +84,7 @@ await page.mouse.wheel(0, 100);
 await printed(/wheel/, "the wheel turns");
 await page.keyboard.press("a");
 await printed(/key = \.a\b.*down = true/, "a key goes down");
-await printed(/text.*97/, "and types its letter");
+await printed(/text.*'a'/, "and types its letter");
 await page.keyboard.press("w");
 await printed(/woken/, "a wake");
 await page.keyboard.press("t");

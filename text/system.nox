@@ -214,8 +214,9 @@ look_in := proc(s: std.Stream, a: Allocator, root: *[]u8, sub: *[]u8, known: *[]
     return .ok;
 };
 
-// The kind of font character `code` wants (`any` for most).
-font_for := proc(code: u32) -> FontKind {
+// The kind of font character `c` wants (`any` for most).
+font_for := proc(c: char) -> FontKind {
+    code := u32.from(c);
     if code < 0x0590 { return .any }
     if code <= 0x05ff or code >= 0xfb1d and code <= 0xfb4f { return .hebrew }
     if code <= 0x06ff or code >= 0x0750 and code <= 0x077f or code >= 0x08a0 and code <= 0x08ff or code >= 0xfb50 and code <= 0xfdff or code >= 0xfe70 and code <= 0xfeff { return .arabic }

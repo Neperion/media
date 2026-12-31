@@ -1781,7 +1781,7 @@ Window.ime_key := proc(this: *mut Self, e: Event, raw: *GenericEvent) -> bool {
 };
 
 // The character a key event types, if any.
-Window.text_of := proc(this: *Self, k: types.KeyEvent, code: u8) -> ?u32 {
+Window.text_of := proc(this: *Self, k: types.KeyEvent, code: u8) -> ?char {
     if !k.down or k.mods.ctrl or k.mods.alt { return null }
     return this.character(code, k.mods.shift, k.mods.caps_lock);
 };
@@ -2205,20 +2205,20 @@ Window.load_keymap := proc(this: *mut Self) {
 };
 
 // The character a key types with these modifiers, if any.
-Window.character := proc(this: *Self, code: u8, shift: bool, caps: bool) -> ?u32 {
+Window.character := proc(this: *Self, code: u8, shift: bool, caps: bool) -> ?char {
     return keymap.keysym_char(this.keysym(code, shift, caps));
 };
 
 // What `key` types on the person's keyboard layout (with Shift held:
 // `shift`), null when it types nothing (Enter, arrows, F1...): to label
 // keys as the person sees them ("Press Z" on AZERTY for `.w`).
-Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?char {
     code := keymap.evdev_of(key)? orelse return null;
     if code + 8 > 255 { return null }
     if this.character(u8.truncate(code + 8), shift, false)? => ch: { return ch }
     // a dead key (German ^, French ¨): the accent it adds, as a mark of its own
     sym := this.keysym(u8.truncate(code + 8), shift, false);
-    dead := [u32.from('`'), 0xb4, '^', '~', 0xaf, 0x2d8, 0x2d9, 0xa8, 0x2da, 0x2dd, 0x2c7, 0xb8, 0x2db];
+    dead: [13]char = ['`', '´', '^', '~', '¯', '˘', '˙', '¨', '˚', '˝', 'ˇ', '¸', '˛'];
     if sym >= 0xfe50 and sym < 0xfe50 + 13 { return dead[usize.from(sym - 0xfe50)] }
     return null;
 };

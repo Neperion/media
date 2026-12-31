@@ -10,6 +10,7 @@ using std.prelude;
 thread := std.thread;
 atomic := std.atomic;
 types := import("types.nox");
+utf16 := import("utf16.nox");
 frames := import("frames.nox");
 
 export {
@@ -120,26 +121,6 @@ get_u64 := proc(obj: Object, key: *Guid) -> ?u64 {
     return v;
 };
 
-// A 0-ended UTF-16 string as UTF-8, as much as fits.
-utf8_of := proc(wide: [*]u16, out: *mut [128]u8) -> *[]u8 {
-    n: usize = 0;
-    i: usize = 0;
-    while wide[i]* != 0 {
-        cp := u32.from(wide[i]*);
-        i += 1;
-        if cp >= 0xd800 and cp < 0xdc00 and wide[i]* >= 0xdc00 and wide[i]* < 0xe000 {
-            cp = 0x10000 + ((cp - 0xd800) << 10) + (u32.from(wide[i]*) - 0xdc00);
-            i += 1;
-        }
-        bytes: [4]u8 = undefined;
-        k := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
-        if k == 0 or n + k > out*.len { break }
-        std.mem.copy(out[n..n + k], bytes&[0..k]);
-        n += k;
-    }
-    return out[0..n];
-};
-
 static started: bool = false;
 
 start := proc() -> bool {
@@ -182,7 +163,7 @@ name_of := proc(device: Object, info: *mut CameraInfo) {
     if f*(device, FRIENDLY_NAME&, wide mut&, length mut&) < 0 { return }
     if wide? => w: {
         text: [128]u8 = undefined;
-        info.set_name(utf8_of(w, text mut&));
+        info.set_name(utf16.to_utf8(utf16.to_end(w), text mut&[..]));
         CoTaskMemFree(([*mut]u8).from(w));
     }
 };

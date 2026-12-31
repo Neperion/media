@@ -299,7 +299,8 @@ Font.parse_index := proc(bytes: *[]u8, index: u32) -> Result(TextError, Self) {
 };
 
 // The glyph of a character (0, the "missing" glyph, when the font has none).
-Font.glyph_index := proc(this: *Self, code: u32) -> u32 {
+Font.glyph_index := proc(this: *Self, c: char) -> u32 {
+    code := u32.from(c);
     b := this*.data;
     t := this*.cmap;
     if this*.cmap_format == 12 {

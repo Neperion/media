@@ -33,12 +33,12 @@ metrics := proc(font: *Font, px: f32) -> Metrics {
     };
 };
 
-// The code point at byte `i` and its length (U+FFFD and 1 for a bad byte).
-next_char := proc(text: *[]u8, i: usize) -> (u32, usize) {
+// The character at byte `i` and its length (U+FFFD and 1 for a bad byte).
+next_char := proc(text: *[]u8, i: usize) -> (char, usize) {
     if std.unicode.utf8_decode(text[i..]).ok => d: {
-        return (d.code_point, d.len);
+        return (d.char, d.len);
     }
-    return (0xfffd, 1);
+    return (std.unicode.replacement, 1);
 };
 
 // How far the pen goes over `text`, in pixels.

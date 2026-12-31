@@ -149,11 +149,11 @@ Fonts.get := proc(this: *Self, f: Font) -> *text.Font {
 
 // The font that draws `code` in place of `f` when that hasn't it (`f`
 // itself, with its box for unknown characters, when none has).
-Fonts.choose := proc(this: *mut Self, f: Font, code: u32) -> Chosen {
+Fonts.choose := proc(this: *mut Self, f: Font, code: char) -> Chosen {
     own := this.get(f);
     gid := own.glyph_index(code);
     first := Chosen{ .font = own, .id = 1 if f == .bold else 0, .gid = gid };
-    if gid != 0 or code < 0x20 { return first }
+    if gid != 0 or code < ' ' { return first }
     if !this*.looked {
         this*.looked = true;
         if text.system_fonts(std.Stream.blocking(), this*.a).ok => found: {

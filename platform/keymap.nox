@@ -120,15 +120,15 @@ from_x11 := proc(code: u8) -> Key {
 // The character an X keysym types, if it types one: Latin-1 keysyms are
 // their code point, and 0x01000000 + n is the code point n. Keys that
 // edit (backspace, enter, tab) type nothing: their key event says it.
-keysym_char := proc(sym: u32) -> ?u32 {
+keysym_char := proc(sym: u32) -> ?char {
     if (sym >= 0x20 and sym <= 0x7e) or (sym >= 0xa0 and sym <= 0xff) {
-        return sym;
+        return char.new(sym);
     }
     if sym >= 0x01000100 and sym <= 0x0110ffff {
-        return sym - 0x01000000;
+        return char.new(sym - 0x01000000);
     }
     if sym >= 0xffb0 and sym <= 0xffb9 {
-        return sym - 0xffb0 + '0';                      // the keypad's digits
+        return char.from(sym - 0xffb0 + '0');                      // the keypad's digits
     }
     switch sym {
         0xffaa do { return '*' }
@@ -136,7 +136,7 @@ keysym_char := proc(sym: u32) -> ?u32 {
         0xffad do { return '-' }
         0xffae do { return '.' }
         0xffaf do { return '/' }
-        0x20ac do { return 0x20ac }                     // the euro sign's old keysym
+        0x20ac do { return '€' }                        // the euro sign's old keysym
         else { return null }
     }
 };

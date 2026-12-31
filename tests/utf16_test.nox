@@ -1,0 +1,33 @@
+// UTF-16 as Windows and macOS give it: whole pairs, halves, the 0 at the end.
+//
+//     nox test tests/utf16_test.nox       (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+testing := std.testing;
+utf16 := import("../platform/utf16.nox");
+
+test_decode := proc() -> Result(std.Error) {
+    // a, é, an emoji's pair, its first half alone, its second half alone,
+    // and a first half with nothing after it
+    units := [u16.from('a'), 0xe9, 0xd83d, 0xde00, 0xd83d, 'b', 0xde00, 0xd83d];
+    want: [7](?char, usize) = [('a', 1), ('é', 1), ('😀', 2), (null, 1), ('b', 1), (null, 1), (null, 1)];
+    at: usize = 0;
+    for (character:, len:) in want {
+        (c:, size:) = utf16.decode(units&, at);
+        try testing.expect(c == character and size == len);
+        at += size;
+    }
+    try testing.expect_equal(units.len, at);
+    return .ok;
+};
+
+test_to_utf8 := proc() -> Result(std.Error) {
+    units := [u16.from('n'), 0xf6, 0xd83d, 0xde00, 0xde00, 'x', 0, 'y'];
+    out: [16]u8 = undefined;
+    try testing.expect(utf16.to_utf8(units&, out mut&[..]).eq("nö😀\u{fffd}x"&));
+    // from a pointer, up to the 0
+    try testing.expect_equal(6, utf16.to_end(units&[..].ptr).len);
+    // what doesn't fit whole is left out
+    try testing.expect(utf16.to_utf8(units&, out mut&[0..6]).eq("nö"&));
+    return .ok;
+};

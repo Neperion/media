@@ -172,10 +172,10 @@ App := struct {
     held: [KEYS]bool = [false].repeat(KEYS),
     tested: [KEYS]bool = [false].repeat(KEYS),
     // what is printed on the keys that type: alone, with Shift, with AltGr
-    low: [KEYS]u32 = [0].repeat(KEYS),
-    high: [KEYS]u32 = [0].repeat(KEYS),
-    alt: [KEYS]u32 = [0].repeat(KEYS),
-    known: [boards.TYPING_LEN]u32 = [0].repeat(boards.TYPING_LEN),   // what they type, as far as known
+    low: [KEYS]?char = [null].repeat(KEYS),
+    high: [KEYS]?char = [null].repeat(KEYS),
+    alt: [KEYS]?char = [null].repeat(KEYS),
+    known: [boards.TYPING_LEN]?char = [null].repeat(boards.TYPING_LEN),   // what they type, as far as known
     told: bool = false,                         // the system says it (else: learned from typing)
     board: ?usize = null,                       // of KEYBOARDS
     picked: bool = false,                       // by hand, as is the shape
@@ -203,7 +203,7 @@ App := struct {
 // What the system says the keys type; true when that is new.
 App.ask_system := proc(this: *mut Self) -> bool {
     win := this*.shell.win&;
-    now: [boards.TYPING_LEN]u32 = [0].repeat(boards.TYPING_LEN);
+    now: [boards.TYPING_LEN]?char = [null].repeat(boards.TYPING_LEN);
     n: usize = 0;
     for key: in boards.TYPING&, i: usize in 0.. {
         if win.key_char(media.Key.from(u16.from(key*)), false)? => ch: {
@@ -222,13 +222,13 @@ App.ask_system := proc(this: *mut Self) -> bool {
 };
 
 // A dead key's accent as a sign of its own.
-plain_accent := proc(ch: u32) -> u32 {
+plain_accent := proc(ch: char) -> char {
     switch ch {
-        0x300 do { return '`' }
-        0x301 do { return 0xb4 }
-        0x302 do { return '^' }
-        0x303 do { return '~' }
-        0x308 do { return 0xa8 }
+        '\u{300}' do { return '`' }
+        '\u{301}' do { return '´' }
+        '\u{302}' do { return '^' }
+        '\u{303}' do { return '~' }
+        '\u{308}' do { return '¨' }
         else { return ch }
     }
 };
@@ -240,36 +240,40 @@ App.print_caps := proc(this: *mut Self) {
         got := media.languages(tags mut&[0..]);
         this*.board = boards.find(this*.known&, got[0]*&.tag() if got.len > 0 else ""&);
     }
-    this*.low = [0].repeat(KEYS);
-    this*.high = [0].repeat(KEYS);
-    this*.alt = [0].repeat(KEYS);
+    this*.low = [null].repeat(KEYS);
+    this*.high = [null].repeat(KEYS);
+    this*.alt = [null].repeat(KEYS);
     if this*.board? => i: {
         b := boards.KEYBOARDS[i]&;
         for key: in boards.TYPING&, low: in boards.points(b*.low)&, high: in boards.points(b*.high)& {
             n := usize.from(key*);
             this*.low[n] = low*;
             this*.high[n] = high*;
-            this*.alt[n] = boards.with_alt(b, low*) if low* != 0 else 0;
+            this*.alt[n] = null;
+            if low*? => c: { this*.alt[n] = boards.with_alt(b, c) }
         }
         if !this*.shaped { this*.layout = 1 if b*.iso else 0 }
     } else if !this*.shaped {
         // an unknown layout whose extra key types something of its own: ISO
-        this*.layout = 1 if this*.known[37] != 0 and this*.known[37] != this*.known[36] else 0;
+        this*.layout = 1 if this*.known[37] != null and this*.known[37] != this*.known[36] else 0;
     }
     if !this*.shaped and this*.tested[100] { this*.layout = 1 }
     if !this*.picked {
         // the keys that differ from the layout found
         for key: in boards.TYPING&, ch: in this*.known& {
             n := usize.from(key*);
-            if ch* == 0 { continue }
+            if ch* == null { continue }
             if this*.low[n] != ch* {
                 this*.low[n] = ch*;
-                this*.high[n] = 0;
-                this*.alt[n] = 0;
+                this*.high[n] = null;
+                this*.alt[n] = null;
             }
-            if !this*.told or kit.WEB and this*.high[n] != 0 { continue }
-            up := plain_accent(this*.shell.win&.key_char(media.Key.from(u16.from(key*)), true)? orelse 0);
-            this*.high[n] = up if up != ch* else 0;
+            if !this*.told or kit.WEB and this*.high[n] != null { continue }
+            this*.high[n] = null;
+            if this*.shell.win&.key_char(media.Key.from(u16.from(key*)), true)? => typed: {
+                up := plain_accent(typed);
+                if up != ch* { this*.high[n] = up }
+            }
         }
     }
     this*.shell mut&.invalidate();
@@ -367,20 +371,20 @@ App.on_key := proc(this: *mut Self, k: media.KeyEvent) {
         plain := !k.mods.shift and !k.mods.ctrl and !k.mods.alt and !k.mods.super;
         this*.last_learnable = u16.from(n) if plain else 0;
         if k.key == .backspace { this.erase() }
-        if k.key == .enter or k.key == .kp_enter { this.type_code(0x21b5) }   // ↵
+        if k.key == .enter or k.key == .kp_enter { this.type_code('↵') }
     } else if this*.last? => l: {
         if l.key == k.key { this*.last = k }
     }
 };
 
-App.on_text := proc(this: *mut Self, ch: u32) {
-    if ch < 0x20 or ch == 0x7f { return }
+App.on_text := proc(this: *mut Self, ch: char) {
+    if ch < ' ' or ch == '\u{7f}' { return }
     this.type_code(ch);
     n := usize.from(this*.last_learnable);
     // what the key types on this layout, where the system doesn't say
     if n != 0 and !this*.told {
         // (a phone's keyboard gives capitals without saying Shift)
-        own := ch + 32 if ch >= 'A' and ch <= 'Z' else ch;
+        own: ?char = char.from(u32.from(ch) + 32) if ch >= 'A' and ch <= 'Z' else ch;
         for key: in boards.TYPING&, known: in this*.known mut& {
             if usize.from(key*) == n and known* != own and !this*.caps_lock {
                 known* = own;
@@ -391,9 +395,9 @@ App.on_text := proc(this: *mut Self, ch: u32) {
     this*.last_learnable = 0;
 };
 
-App.type_code := proc(this: *mut Self, ch: u32) {
+App.type_code := proc(this: *mut Self, ch: char) {
     bytes: [4]u8 = undefined;
-    n := std.unicode.utf8_encode(ch, bytes mut&).ok orelse return;
+    n := std.unicode.utf8_encode(ch, bytes mut&);
     if this*.typed_len + n > this*.typed.len {
         // keep the newer half
         keep := this*.typed.len / 2;
@@ -648,26 +652,24 @@ draw_cap := proc(this: *App, c: *Canvas, cap: *Cap, lit: f32) {
 // how much bigger than on the board).
 legend := proc(this: *App, c: *Canvas, cap: *Cap, w: f32, cx: f32, cy: f32, ink: Color, big: f32) {
     n := usize.from(cap*.key);
-    sign := proc(ch: u32, x: f32, y: f32, size: f32, font: kit.Font, color: Color) {
-        buf: [4]u8 = undefined;
-        m := std.unicode.utf8_encode(ch, buf mut&).ok orelse return;
-        c.label(x, y, size * big, font, color, .center, f"{buf&[0..m]#s}");
+    sign := proc(ch: char, x: f32, y: f32, size: f32, font: kit.Font, color: Color) {
+        c.label(x, y, size * big, font, color, .center, f"{ch}");
     };
-    low := this*.low[n];
-    if low != 0 {
-        high := this*.high[n];
+    if this*.low[n]? => low: {
+        capital := boards.capital(low);
+        high := this*.high[n]? orelse capital;
         alt := this*.alt[n];
         side := 9.0 * big;
-        if high == 0 or high == boards.capital(low) and high != low or low == 'i' and high == 0x130 {
+        if this*.high[n] == null or high == capital and high != low or low == 'i' and high == 'İ' {
             // a letter, or a key with one sign
-            sign(high if high != 0 else boards.capital(low), cx - (4.0 * big if alt != 0 else 0.0), cy, 16.0, .bold, ink);
-            if alt != 0 { sign(alt, cx + 11.0 * big, cy + 8.0 * big, 11.0, .regular, ink.fade(0.75)) }
+            sign(high, cx - (4.0 * big if alt != null else 0.0), cy, 16.0, .bold, ink);
+            if alt? => a: { sign(a, cx + 11.0 * big, cy + 8.0 * big, 11.0, .regular, ink.fade(0.75)) }
             return;
         }
-        x := cx - side if alt != 0 else cx;
+        x := cx - side if alt != null else cx;
         sign(high, x, cy - 8.5 * big, 12.0, .regular, ink.fade(0.8));
         sign(low, x, cy + 7.0 * big, 13.0, .bold, ink);
-        if alt != 0 { sign(alt, cx + side, cy + 7.0 * big, 12.0, .regular, ink.fade(0.75)) }
+        if alt? => a: { sign(a, cx + side, cy + 7.0 * big, 12.0, .regular, ink.fade(0.75)) }
         return;
     }
     text := this.named(cap*.main);
@@ -723,8 +725,8 @@ last_key := proc(this: *App, c: *Canvas, w: f32, h: f32) {
                     else { }
                 }
             }
-            if this*.low[usize.from(n)] != 0 {
-                m := std.unicode.utf8_encode(boards.capital(this*.low[usize.from(n)]), (*mut [4]u8).from(name_buf mut&)).ok orelse 0;
+            if this*.low[usize.from(n)]? => low: {
+                m := std.unicode.utf8_encode(boards.capital(low), (*mut [4]u8).from(name_buf mut&));
                 name = name_buf&[0..m];
             }
         } else {

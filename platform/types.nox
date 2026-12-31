@@ -825,7 +825,7 @@ JoyHatEvent := struct {
 Event := union {
     quit:,                  // the window's close button, or the system asks to quit
     key: KeyEvent,
-    text: u32,              // a character typed (a Unicode code point), after its key
+    text: char,             // a character typed, after its key
     motion: MouseMove,
     button: MouseButton,
     wheel: Wheel,
@@ -1145,24 +1145,21 @@ WindowKind := union { normal:, dialog:, popup_menu:, tooltip: };
 // layout when it types something (`typed`: `Window.key_char`'s, capital
 // letters: "Q", "Ä", "Ñ"), else its English name ("Left Shift", "Keypad
 // Enter", "F5").
-key_name := proc(key: Key, typed: ?u32, out: *mut [32]u8) -> *str {
+key_name := proc(key: Key, typed: ?char, out: *mut [32]u8) -> *str {
     n: usize = 0;
     tag := Key.tag_of(key);
     keypad := tag >= 84 and tag <= 99 or tag == 103;      // named as keypad keys, whatever they type
-    if typed? => ch: {
+    if typed? => c: {
+        ch := u32.from(c);
         if ch > 0x20 and ch != 0x7f and !keypad {
             up := ch;
             if ch >= 'a' and ch <= 'z' or ch >= 0xe0 and ch <= 0xfe and ch != 0xf7 { up = ch - 32 }
             else if ch >= 0x3b1 and ch <= 0x3c9 and ch != 0x3c2 { up = ch - 32 }       // Greek
             else if ch >= 0x430 and ch <= 0x44f { up = ch - 32 }                        // Cyrillic
             bytes: [4]u8 = undefined;
-            switch std.unicode.utf8_encode(up, bytes mut&) {
-                .ok => k: do {
-                    for i: in 0..k { out*[i] = bytes[i] }
-                    return (*str).from_unchecked(out[0..k]);
-                }
-                .err do { }
-            }
+            k := std.unicode.utf8_encode(char.from(up), bytes mut&);
+            for i: in 0..k { out*[i] = bytes[i] }
+            return (*str).from_unchecked(out[0..k]);
         }
     }
     // (an open union: a key without a name here has none to give)

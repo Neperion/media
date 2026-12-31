@@ -159,7 +159,7 @@ test_input := proc(win: *mut media.Window, pixels: *[]u32) {
     name: [32]u8 = undefined;
     check(win.key_name(.a, name mut&).len > 0, "a key's name");
     check(media.super_name().len > 0, "the Windows, Command or Super key's name");
-    if win.key_char(.a, false)? => c: { check(c > 32, f"what the key types: {c}") }
+    if win.key_char(.a, false)? => c: { check(c > ' ', f"what the key types: {c}") }
 };
 
 test_screens := proc(win: *mut media.Window) {

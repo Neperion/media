@@ -53,18 +53,18 @@ starts_rtl := proc(text: *[]u8) -> bool {
     while i < text.len {
         (c:, n:) = next_char(text, i);
         i += n;
-        k := bidi_class(c);
+        k := bidi_class(u32.from(c));
         if k == .l { return false }
         if k == .r or k == .al { return true }
     }
     return false;
 };
 
-next_char := proc(text: *[]u8, i: usize) -> (u32, usize) {
+next_char := proc(text: *[]u8, i: usize) -> (char, usize) {
     if std.unicode.utf8_decode(text[i..]).ok => d: {
-        return (d.code_point, d.len);
+        return (d.char, d.len);
     }
-    return (0xfffd, 1);
+    return (std.unicode.replacement, 1);
 };
 
 // One character while its level is worked out.
@@ -78,11 +78,11 @@ bidi_runs := proc(a: Allocator, text: *[]u8, rtl: ?bool, out: *mut List(BidiRun)
     i: usize = 0;
     while i < text.len {
         (c:, n:) = next_char(text, i);
-        k := bidi_class(c);
+        k := bidi_class(u32.from(c));
         // explicit embeddings and isolates: neutrals here
         if k == .lre or k == .lro or k == .rle or k == .rlo or k == .pdf { k = .bn }
         if k == .lri or k == .rli or k == .fsi or k == .pdi { k = .on }
-        if cs mut&.append(a, .{ .at = u32.truncate(u64.from(i)), .len = u32.truncate(u64.from(n)), .code = c, .kind = k, .first = k, .level = 0 }) == .err { return .out_of_memory }
+        if cs mut&.append(a, .{ .at = u32.truncate(u64.from(i)), .len = u32.truncate(u64.from(n)), .code = u32.from(c), .kind = k, .first = k, .level = 0 }) == .err { return .out_of_memory }
         i += n;
     }
     para: u8 = 0;

@@ -6,6 +6,12 @@ which may break code. What does is marked **breaking** here.
 
 ## Unreleased
 
+- A character is a `char`, Nox's new type for one, where it was a `u32`
+  (**breaking**): `.text` events, `Window.key_char`, `text.next_char`, and
+  what `Font.glyph_index` and `text.font_for` take. `font&.glyph_index('A')`
+  and `line.push(ch)` stay as they are; a number becomes a character with
+  `char.from(0x4e2d)` or is written `'中'`, and `u32.from(ch)` is its number.
+  media needs a Nox that has `char`.
 - A program that stalls loses no presses or releases: moves of the mouse,
   a finger or a stick that wait to be looked at are added up. A key let go
   while a game was loading stayed down on Windows, macOS and Wayland.

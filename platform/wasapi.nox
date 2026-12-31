@@ -10,6 +10,7 @@ using std.prelude;
 thread := std.thread;
 atomic := std.atomic;
 types := import("types.nox");
+utf16 := import("utf16.nox");
 
 export {
     Speakers,
@@ -134,27 +135,7 @@ device_name := proc(d: Object, out: *mut [256]u8) -> *[]u8 {
     defer _ = PropVariantClear(value mut&);
     if value.kind != 31 { return ""& }
     wide := value.value? orelse return ""&;
-    return utf8_of(wide, out);
-};
-
-// A 0-ended UTF-16 string as UTF-8, as much as fits.
-utf8_of := proc(wide: [*]u16, out: *mut [256]u8) -> *[]u8 {
-    n: usize = 0;
-    i: usize = 0;
-    while wide[i]* != 0 {
-        cp := u32.from(wide[i]*);
-        i += 1;
-        if cp >= 0xd800 and cp < 0xdc00 and wide[i]* >= 0xdc00 and wide[i]* < 0xe000 {
-            cp = 0x10000 + ((cp - 0xd800) << 10) + (u32.from(wide[i]*) - 0xdc00);
-            i += 1;
-        }
-        bytes: [4]u8 = undefined;
-        k := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
-        if k == 0 or n + k > out*.len { break }
-        std.mem.copy(out[n..n + k], bytes&[0..k]);
-        n += k;
-    }
-    return out[0..n];
+    return utf16.to_utf8(utf16.to_end(wide), out[..]);
 };
 
 // The device's id (to tell the default among the others), or empty.
@@ -163,7 +144,7 @@ device_id := proc(d: Object, out: *mut [256]u8) -> *[]u8 {
     get_id := (*proc.callconv(.C)(this: Object, out: *mut ?[*mut]u16) -> i32).from(method(d, 5));
     if get_id*(d, id mut&) < 0 { return ""& }
     wide := id? orelse return ""&;
-    text := utf8_of(wide, out);
+    text := utf16.to_utf8(utf16.to_end(wide), out[..]);
     CoTaskMemFree(([*mut]u8).from(wide));
     return text;
 };

@@ -5,6 +5,7 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
+utf16 := import("utf16.nox");
 
 export {
     Target,
@@ -295,19 +296,14 @@ add_wide := proc(files: *mut FileList, a: std.mem.Allocator, wide: *[]u16, text:
     defer out mut&.drop(a);
     k: usize = 0;
     while k < wide.len {
-        cp := u32.from(wide[k]*);
-        k += 1;
-        if cp >= 0xd800 and cp < 0xdc00 and k < wide.len and wide[k]* >= 0xdc00 and wide[k]* < 0xe000 {
-            cp = 0x1_0000 + ((cp - 0xd800) << 10) + (u32.from(wide[k]*) - 0xdc00);
-            k += 1;
-        } else if cp >= 0xd800 and cp < 0xe000 {
-            cp = std.unicode.replacement;
-        }
-        if text and cp == 13 and k < wide.len and wide[k]* == 10 {
+        (one:, size:) = utf16.decode(wide, k);
+        k += size;
+        c := one? orelse std.unicode.replacement;
+        if text and c == '\r' and k < wide.len and wide[k]* == 10 {
             continue;                           // CR LF: just LF
         }
         bytes: [4]u8 = undefined;
-        len := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
+        len := std.unicode.utf8_encode(c, bytes mut&);
         if !out mut&.extend(a, bytes&[0..len]).ok { return false }
     }
     if text { return files.add_text(a, out.elems) }

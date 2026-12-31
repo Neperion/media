@@ -1014,13 +1014,13 @@ State.key_or_button := proc(this: *mut Self, code: u16, value: i32) {
 };
 
 // What a key types on a US layout.
-typed := proc(code: u16, shift: bool, caps: bool) -> ?u32 {
+typed := proc(code: u16, shift: bool, caps: bool) -> ?char {
     if code >= 128 { return null }
     plain := US_PLAIN[usize.from(code)];
     if plain == 0 { return null }
     letter := plain >= 'a' and plain <= 'z';
     upper := shift != (caps and letter);
-    return u32.from(US_SHIFT[usize.from(code)] if upper else plain);
+    return char.from(US_SHIFT[usize.from(code)] if upper else plain);
 };
 
 US_PLAIN: [128]u8 = [
@@ -1248,7 +1248,7 @@ Window.warp := proc(this: *mut Self, x: f32, y: f32) -> bool {
 };
 
 // The keys' names and characters as a US layout has them.
-Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?char {
     _ = this;
     code := keymap.evdev_of(key)? orelse return null;
     return typed(u16.truncate(code), shift, false);

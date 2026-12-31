@@ -149,7 +149,7 @@ for e: in win mut&.poll(events mut&[..]) {
   SDL's scancodes and the browser's `KeyboardEvent.code`): `.w` is the key
   above `.s` on every layout. It is a `union.open(u16)`: keys without a
   name still arrive as their number. What a key types comes as `.text`
-  events (Unicode code points) after it.
+  events (a `char` each) after it.
 - `poll` fills the array given and returns the part it filled; what didn't
   fit waits for the next call. While a program doesn't look, moves of the
   same pointer, finger, pen or stick are added up once many wait, so no
@@ -1062,7 +1062,7 @@ packages ship, best first; nothing but folders is read:
 fonts := try text.system_fonts(s, a);          // none in a page
 defer fonts mut&.drop(a);
 for f: in fonts.list.elems { /* f.path, f.index (in a .ttc), f.kind */ }
-want := text.font_for(0x4E2D);                 // .cjk: which kind of font a character wants
+want := text.font_for('中');                    // .cjk: which kind of font a character wants
 ```
 
 Shaping turns text into the glyphs a font draws it with, by the font's
@@ -1214,6 +1214,7 @@ headless Chrome and keeps a picture of it.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
 - `platform/kms.nox`: the screen with no desktop (Linux).
 - `platform/objc.nox` (the Objective-C runtime and the frameworks), `platform/cocoa.nox`, `platform/mackeys.nox`, `platform/coreaudio.nox`, `platform/avcamera.nox` (cameras): macOS.
+- `platform/utf16.nox`: Windows's and macOS's text as characters and UTF-8.
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/wgi.nox` (Xbox pads), `platform/dinputff.nox` (force feedback), `platform/mfcamera.nox` (cameras): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
@@ -1275,6 +1276,7 @@ headless Chrome and keeps a picture of it.
   pair (keys taken or not, chosen text, composition, keys handed back).
 - `tests/files_test.nox`: dropped file lists: `text/uri-list` with escapes,
   hosts and other links, text that isn't UTF-8, plain paths.
+- `tests/utf16_test.nox`: whole and half surrogate pairs, text cut to fit.
 - `tests/keymap_test.nox`: XKB keymaps as libxkbcommon writes them
   (`tests/keymaps/`: us, de, fr, us+ru): the characters keys type with
   Shift, Caps Lock, AltGr, NumLock and a second layout.
