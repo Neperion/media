@@ -1209,7 +1209,7 @@ headless Chrome and keeps a picture of it.
 - `platform/types.nox`: `Key`, `Button`, `Mods`, `Event`, options, `WindowHandle`, `MediaError`.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
 - `platform/linux.nox`: Wayland or X11, chosen when the window opens.
-- `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `tools/wayland_protocols.nox`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `tools/keysym_names.nox` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
+- `platform/wayland.nox`, `platform/wayland/` (the protocols' XML and `protocol.nox`, their tables, made by `nox step wayland`), `platform/xkb.nox` (keymaps), `platform/keysyms.nox` (keysym names, made by `nox step keysyms` from xkbcommon's header), `platform/decor.nox` (the frame media draws): Wayland.
 - `platform/x11.nox`, `platform/xcursor.nox`, `platform/ibus.nox` + `platform/dbus.nox` (input methods), `platform/alsa.nox`, `platform/clock.nox`, `platform/evdev.nox`, `platform/waker.nox` (`wake`, `watch_fd`), `platform/v4l2.nox` (cameras; `platform/frames.nox` turns their pictures into pixels): Linux.
 - `platform/portal.nox`: the desktop portal's file dialogs and links (over `platform/dbus.nox`); `platform/shell.nox`: notifications and the tray icon over the same bus.
 - `platform/kms.nox`: the screen with no desktop (Linux).

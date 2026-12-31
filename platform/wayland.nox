@@ -1,7 +1,7 @@
 // The window on Wayland, through libwayland-client: the protocol's own C
 // library, on every Wayland desktop (GNOME, KDE, sway, Hyprland...).
 // Declared here by hand and linked by name (`extern "wayland-client"`);
-// the protocols' tables are wayland/protocol.nox (tools/wayland_protocols.nox
+// the protocols' tables are wayland/protocol.nox (`nox step wayland`
 // makes it from the XML files beside it). Keymaps are read by xkb.nox,
 // so libxkbcommon isn't needed either.
 //

@@ -1,12 +1,49 @@
 // media's one package: codec, which reads and writes pictures and sound
 // files. To work on it beside media, point it at a folder:
 // `.codec = .{ .path = "../codec" }`.
-nox_version := "0.1.0-dev.1";
+nox_version := "0.1.0-dev.2";
 
 deps := .{
     .codec = .{
         .url = "https://github.com/Neperion/codec/archive/d772b51f9720d54d0cb6063e48bcccf261ccb944.tar.gz",
         .hash = "sha256-64df0e53de023635b4db50731e609e1d062e4f4abe7f402214a6e5330c75e373",
         .strip = 1,
+    },
+};
+
+// The files that are made from others: `nox step` lists them, and a build of
+// media's own programs makes one again when what it is made from changed.
+steps := .{
+    .wayland = .{
+        .run = "tools/wayland_protocols.nox",
+        .args = [
+            "platform/wayland/protocol.nox",
+            "platform/wayland/alpha-modifier-v1.xml",
+            "platform/wayland/cursor-shape-v1.xml",
+            "platform/wayland/fractional-scale-v1.xml",
+            "platform/wayland/idle-inhibit-unstable-v1.xml",
+            "platform/wayland/pointer-constraints-unstable-v1.xml",
+            "platform/wayland/pointer-warp-v1.xml",
+            "platform/wayland/primary-selection-unstable-v1.xml",
+            "platform/wayland/relative-pointer-unstable-v1.xml",
+            "platform/wayland/tablet-v2.xml",
+            "platform/wayland/text-input-unstable-v3.xml",
+            "platform/wayland/viewporter.xml",
+            "platform/wayland/wayland.xml",
+            "platform/wayland/xdg-activation-v1.xml",
+            "platform/wayland/xdg-decoration-unstable-v1.xml",
+            "platform/wayland/xdg-dialog-v1.xml",
+            "platform/wayland/xdg-output-unstable-v1.xml",
+            "platform/wayland/xdg-shell.xml",
+            "platform/wayland/xdg-toplevel-icon-v1.xml",
+        ],
+        .makes = "platform/wayland/protocol.nox",
+    },
+    // (its list comes from a header of the system's libxkbcommon)
+    .keysyms = .{
+        .run = "tools/keysym_names.nox",
+        .args = ["platform/keysyms.nox", "/usr/include/xkbcommon/xkbcommon-keysyms.h"],
+        .makes = "platform/keysyms.nox",
+        .by_hand = true,
     },
 };
