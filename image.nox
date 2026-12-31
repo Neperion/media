@@ -7,20 +7,36 @@
 //     pic := try image.decode(a, bytes);        // the format from its first bytes
 //     defer pic mut&.drop(a);
 //     pic.pixels[y * pic.width + x]*            // an image.Rgba
+//     map := try image.decode_as(u16, a, bytes);    // or other pixels: here grey, 16 bits
+//     anim := try image.frames(a, bytes);       // or each frame in turn, for an animation
+//     about := image.exif(bytes);               // when, where and with what a photo was taken
 codec := import("codec/image.nox");
 
 export {
     Image,
+    ImageOf,
     Rgba,
+    Rgba16,
+    RgbaFloat,
     ImageError,
     Format,
     Limits,
     decode,
+    decode_as,
+    convert,
     format_of,
     info,
     Info,
+    exif,
+    Exif,
+    Place,
+    Taken,
     resize,
     thumbnail,
+    frames,
+    Frames,
+    Frame,
+    Area,
     qoi,
     bmp,
     png,
@@ -30,21 +46,32 @@ export {
     ico,
     hdr,
     webp,
-    deflate,
-    FloatImage,
 }
 
 Image := codec.Image;
+ImageOf := codec.ImageOf;
 Rgba := codec.Rgba;
+Rgba16 := codec.Rgba16;
+RgbaFloat := codec.RgbaFloat;
 ImageError := codec.ImageError;
 Format := codec.Format;
 Limits := codec.Limits;
 decode := codec.decode;
+decode_as := codec.decode_as;
+convert := codec.convert;
 format_of := codec.format_of;
 info := codec.info;
 Info := codec.Info;
+exif := codec.exif;
+Exif := codec.Exif;
+Place := codec.Place;
+Taken := codec.Taken;
 resize := codec.resize;
 thumbnail := codec.thumbnail;
+frames := codec.frames;
+Frames := codec.Frames;
+Frame := codec.Frame;
+Area := codec.Area;
 qoi := codec.qoi;
 bmp := codec.bmp;
 png := codec.png;
@@ -54,5 +81,3 @@ tga := codec.tga;
 ico := codec.ico;
 hdr := codec.hdr;
 webp := codec.webp;
-deflate := codec.deflate;
-FloatImage := codec.FloatImage;
