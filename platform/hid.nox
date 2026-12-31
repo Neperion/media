@@ -141,7 +141,11 @@ Hid.look := proc(this: *mut Self, p: *mut pads.Pads, now: f64) {
         h := port.open_found(f)? orelse continue;
         kind := types.pad_kind(f*.vendor, f*.product, ""&);
         this*.slots[free] = .{
-            .used = true, .key = f*.key, .handle = h, .vendor = f*.vendor, .product = f*.product,
+            .used = true,
+            .key = f*.key,
+            .handle = h,
+            .vendor = f*.vendor,
+            .product = f*.product,
             .dev = .{ .kind = kind, .product = f*.product, .bluetooth = f*.bluetooth },
         };
         this.give_pad(p, free);

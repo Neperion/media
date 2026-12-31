@@ -343,8 +343,7 @@ draw_moving := proc(this: *mut App, c: *Canvas) {
         ly := (y - pr.y) / k;
         tag := area&.view(pr.x, pr.y, k);
         label: [48]u8 = undefined;
-        text := f"{this*.last_delta[0]#+.0f}, {this*.last_delta[1]#+.0f}".write_to(label mut&[..]).ok orelse label&[0..0] if s*.win.captured
-            else f"{this*.pointer[0]#.0f}, {this*.pointer[1]#.0f}".write_to(label mut&[..]).ok orelse label&[0..0];
+        text := f"{this*.last_delta[0]#+.0f}, {this*.last_delta[1]#+.0f}".write_to(label mut&[..]).ok orelse label&[0..0] if s*.win.captured else f"{this*.pointer[0]#.0f}, {this*.pointer[1]#.0f}".write_to(label mut&[..]).ok orelse label&[0..0];
         tw := tag&.measure(12.0, .bold, text) + 16.0;
         tx := lx + 14.0;
         ty := ly + 14.0;

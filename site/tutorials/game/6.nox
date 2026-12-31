@@ -30,22 +30,22 @@ static pixels: [WIDTH * HEIGHT]u32 = undefined;
 
 Game := struct {
     win: media.Window,
-//# state
+    //# state
     now: f64 = 0.0,             // when the last frame was drawn, in seconds
     basket: f32 = 320.0,        // its middle
     left: bool = false,         // these keys are held
     right: bool = false,
-//#
-//# rules
+    //#
+    //# rules
     stars: [STARS]Star = undefined,
     score: u32 = 0,
     lives: u32 = 3,
     random: std.random.Xoshiro256,
-//#
-//# speakers
+    //#
+    //# speakers
     speakers: ?media.Speakers = null,
     mixer: media.Mixer = media.Mixer.new(48000, 2),
-//#
+    //#
     star: image.Image,
     font: text.Font,
 };
@@ -54,7 +54,7 @@ Game := struct {
 //# step
 // One frame of the game. False ends it.
 Game.step := proc(this: *mut Self) -> bool {
-//# events
+    //# events
     events: [64]media.Event = undefined;
     for e: in this*.win mut&.poll(events mut&[..]) {
         switch e* {
@@ -64,16 +64,16 @@ Game.step := proc(this: *mut Self) -> bool {
                 this*.win mut&.close();
                 return false;
             }
-//# keys
+            //# keys
             .key => k: do {
                 if k.key == .left { this*.left = k.down }
                 if k.key == .right { this*.right = k.down }
-//# again
+                //# again
                 if k.key == .space and k.down and this*.lives == 0 { this.start() }
-//#
+                //#
             }
-//#
-//# pointer
+            //#
+            //# pointer
             // the mouse, a finger or a pen
             .motion => m: do {
                 this*.basket = m.x;
@@ -81,38 +81,38 @@ Game.step := proc(this: *mut Self) -> bool {
             .button => b: do {
                 if b.down and this*.lives == 0 { this.start() }
             }
-//#
-//# press
+            //#
+            //# press
             .pad_button => b: do {
                 if b.down and b.button == .south and this*.lives == 0 { this.start() }
             }
-//#
+            //#
             else { }
         }
     }
-//#
+    //#
 
-//# time
+    //# time
     now := media.seconds();
     passed := f32.from(std.math.min(now - this*.now, 0.1));
     this*.now = now;
-//#
-//# move
+    //#
+    //# move
     if this*.left { this*.basket -= SPEED * passed }
     if this*.right { this*.basket += SPEED * passed }
-//# pads
+    //# pads
     for pad: in this*.win&.gamepads() {
         push := pad.axis(.left_x);
         if push > 0.15 or push < -0.15 { this*.basket += push * SPEED * passed }
         if pad.down(.dpad_left) { this*.basket -= SPEED * passed }
         if pad.down(.dpad_right) { this*.basket += SPEED * passed }
     }
-//#
+    //#
     this*.basket = std.math.clamp(this*.basket, BASKET_WIDTH / 2.0, f32.from(WIDTH) - BASKET_WIDTH / 2.0);
-//#
+    //#
     if this*.lives > 0 { this.fall(passed) }
 
-//# draw
+    //# draw
     // the sky, darker at the top
     for y: in 0..HEIGHT {
         shade := u32.from(y * 60 / HEIGHT);
@@ -120,19 +120,19 @@ Game.step := proc(this: *mut Self) -> bool {
             pixel* = (8 + shade / 3) << 16 | (12 + shade / 2) << 8 | (32 + shade);
         }
     }
-//# pictures
+    //# pictures
     for star: in this*.stars& { picture(this*.star&, star*.x, star*.y) }
-//#
-//# box
+    //#
+    //# box
     box(this*.basket - BASKET_WIDTH / 2.0, BASKET_TOP, BASKET_WIDTH, 26.0, 0xe8743b);
-//#
-//# words
+    //#
+    //# words
     line: [32]u8 = undefined;
     if f"{this*.score} stars, {this*.lives} lives".write_to(line mut&[..]).ok => score: { this.write(score, 26.0, 20.0, 40.0) }
     if this*.lives == 0 { this.write("Press Space, click or press a button"&, 28.0, 100.0, 250.0) }
-//#
+    //#
     this*.win mut&.present(pixels&[..], u32.from(WIDTH), u32.from(HEIGHT));
-//#
+    //#
     return true;
 };
 //#
@@ -165,14 +165,14 @@ Game.fall := proc(this: *mut Self, passed: f32) {
         near := star*.x > this*.basket - BASKET_WIDTH / 2.0 and star*.x < this*.basket + BASKET_WIDTH / 2.0;
         if near and star*.y > BASKET_TOP and star*.y < BASKET_TOP + 26.0 {
             this*.score += 1;
-//# play
+            //# play
             pan := star*.x / f32.from(WIDTH) * 2.0 - 1.0;
             pitch := 1.0 + f32.from(this*.score % 8) * 0.125;
             _ = this*.mixer mut&.play(PING&, .{ .volume = 0.5, .pan = pan, .pitch = pitch });
-//#
-//# rumble
+            //#
+            //# rumble
             for pad: in this*.win&.gamepads() { _ = this*.win mut&.rumble(pad*.id, 0.0, 0.5, 0.08) }
-//#
+            //#
             this.drop(star);
         } else if star*.y > f32.from(HEIGHT) + 20.0 {
             this*.lives -= 1;
@@ -274,7 +274,7 @@ static game: Game = undefined;
 main := proc() -> i32 {
     switch media.Window.open(.{ .title = "Catch the stars"&, .size = [640, 480], .resizable = false }) {
         .ok => win: do {
-//# load
+            //# load
             game = .{
                 .win = win,
                 .now = media.seconds(),
@@ -282,20 +282,20 @@ main := proc() -> i32 {
                 .star = image.decode(std.heap.allocator, STAR&).ok,
                 .font = text.Font.parse(FONT&).ok,
             };
-//#
+            //#
         }
         .err => why: do {
             eprintln(why.describe());
             return 1;
         }
     }
-//# begin
+    //# begin
     game mut&.start();
-//#
-//# open_speakers
+    //#
+    //# open_speakers
     make_ping();
     game.speakers = media.Speakers.open(.{ }, game.mixer mut&, media.Mixer.render).ok;
-//#
+    //#
     media.run(game mut&, Game.step);
     return 0;
 };

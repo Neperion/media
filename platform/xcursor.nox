@@ -210,20 +210,23 @@ parse := proc(a: Allocator, bytes: *[]u8, size: u32) -> ?Shape {
     if frames == 0 { return null }
     out := a.alloc(Frame, frames).ok orelse return null;
     n: usize = 0;
+    // (many entries may name one picture: no more is read than the file holds)
+    left := bytes.len / 4;
     for i: in 0..count {
         entry := header + i * 12;
         if u32_at(bytes, entry) != IMAGE or u32_at(bytes, entry + 4) != best { continue }
         at := usize.from(u32_at(bytes, entry + 8));
-        if read_image(a, bytes, at)? => f: {
+        if read_image(a, bytes, at, left)? => f: {
+            left -= f.pixels.len;
             out[n]* = f;
             n += 1;
+        } else {
+            for f: in out[0..n] { a.free(f*.pixels) }
+            a.free(out);
+            return null;
         }
     }
-    if n == 0 {
-        a.free(out);
-        return null;
-    }
-    return Shape{ .frames = out[0..n] };
+    return Shape{ .frames = out };
 };
 
 distance := proc(a: u32, b: u32) -> u32 {
@@ -231,8 +234,8 @@ distance := proc(a: u32, b: u32) -> u32 {
 };
 
 // The image chunk at `at`: header size, type, nominal size, version,
-// width, height, hot x, hot y, delay, then the pixels.
-read_image := proc(a: Allocator, bytes: *[]u8, at: usize) -> ?Frame {
+// width, height, hot x, hot y, delay, then the pixels (`most` at most).
+read_image := proc(a: Allocator, bytes: *[]u8, at: usize, most: usize) -> ?Frame {
     if at + 36 > bytes.len or u32_at(bytes, at + 4) != IMAGE { return null }
     header := usize.from(u32_at(bytes, at));
     width := u32_at(bytes, at + 16);
@@ -242,7 +245,7 @@ read_image := proc(a: Allocator, bytes: *[]u8, at: usize) -> ?Frame {
     if hot[0] >= width or hot[1] >= height { return null }
     count := usize.from(width) * usize.from(height);
     from := at + header;
-    if from + count * 4 > bytes.len { return null }
+    if count > most or from + count * 4 > bytes.len { return null }
     pixels := a.alloc(u32, count).ok orelse return null;
     for p: in pixels, i: in 0.. {
         p* = u32_at(bytes, from + i * 4);

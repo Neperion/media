@@ -1186,6 +1186,20 @@ export class Media {
         }
         const from = new Uint32Array(this.memory.buffer, address, width * height);
         const to = new Uint32Array(w.image.data.buffer);
+        const show = () => {
+            const { width: cw, height: ch } = w.canvas;
+            if (cw === width && ch === height) return ctx.putImageData(w.image, 0, 0);
+            // a picture of another size fills the window
+            const other = w.other ?? (w.other = document.createElement("canvas"));
+            if (other.width !== width || other.height !== height) {
+                other.width = width;
+                other.height = height;
+            }
+            other.getContext("2d").putImageData(w.image, 0, 0);
+            ctx.imageSmoothingEnabled = false;
+            ctx.clearRect(0, 0, cw, ch);
+            ctx.drawImage(other, 0, 0, cw, ch);
+        };
         if (w.transparent) {
             // premultiplied 0xAARRGGBB to the canvas's straight RGBA
             for (let i = 0; i < from.length; i++) {
@@ -1198,7 +1212,7 @@ export class Media {
                 const b = Math.min(255, Math.round((p & 0xff) * k));
                 to[i] = ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
             }
-            ctx.putImageData(w.image, 0, 0);
+            show();
             return;
         }
         for (let i = 0; i < from.length; i++) {
@@ -1206,7 +1220,7 @@ export class Media {
             // RGBA in memory is 0xAABBGGRR as a little-endian u32
             to[i] = 0xff000000 | ((p & 0xff) << 16) | (p & 0xff00) | ((p >>> 16) & 0xff);
         }
-        ctx.putImageData(w.image, 0, 0);
+        show();
     }
 
     async startSound() {

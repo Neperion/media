@@ -32,8 +32,11 @@ InterfaceData := struct.ordered { size: u32, class: Guid, flags: u32, reserved: 
 Attributes := struct.ordered { size: u32, vendor: u16, product: u16, version: u16 };
 // HIDP_CAPS
 Caps := struct.ordered {
-    usage: u16, usage_page: u16,
-    input_length: u16, output_length: u16, feature_length: u16,
+    usage: u16,
+    usage_page: u16,
+    input_length: u16,
+    output_length: u16,
+    feature_length: u16,
     reserved: [17]u16,
     counts: [10]u16,
 };

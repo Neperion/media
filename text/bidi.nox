@@ -103,7 +103,9 @@ bidi_runs := proc(a: Allocator, text: *[]u8, rtl: ?bool, out: *mut List(BidiRun)
         if c*.kind == .en and strong == .al { c*.kind = .an }
         if c*.kind == .l or c*.kind == .r or c*.kind == .al { strong = c*.kind }
     }
-    for c: in all { if c*.kind == .al { c*.kind = .r } }
+    for c: in all {
+        if c*.kind == .al { c*.kind = .r }
+    }
     // W4: one separator between two numbers of a kind
     for k: in 1..n {
         if k + 1 >= n { break }
@@ -117,15 +119,24 @@ bidi_runs := proc(a: Allocator, text: *[]u8, rtl: ?bool, out: *mut List(BidiRun)
     // W5: terminators (%, $) next to European numbers are numbers
     k: usize = 0;
     while k < n {
-        if all[k]*.kind != .et and all[k]*.kind != .bn { k += 1; continue }
+        if all[k]*.kind != .et and all[k]*.kind != .bn {
+            k += 1;
+            continue;
+        }
         end := k;
         while end < n and (all[end]*.kind == .et or all[end]*.kind == .bn) { end += 1 }
         near := k > 0 and all[k - 1]*.kind == .en or end < n and all[end]*.kind == .en;
-        if near { for m: in k..end { if all[m]*.kind == .et { all[m]*.kind = .en } } }
+        if near {
+            for m: in k..end {
+                if all[m]*.kind == .et { all[m]*.kind = .en }
+            }
+        }
         k = end;
     }
     // W6: other separators are neutral; W7: numbers after L are L
-    for c: in all { if c*.kind == .es or c*.kind == .et or c*.kind == .cs { c*.kind = .on } }
+    for c: in all {
+        if c*.kind == .es or c*.kind == .et or c*.kind == .cs { c*.kind = .on }
+    }
     strong = sos;
     for c: in all {
         if c*.kind == .en and strong == .l { c*.kind = .l }
@@ -136,7 +147,10 @@ bidi_runs := proc(a: Allocator, text: *[]u8, rtl: ?bool, out: *mut List(BidiRun)
     // N1, N2: neutrals between letters of one direction take it; else the paragraph's
     k = 0;
     while k < n {
-        if !neutral(all[k]*.kind) { k += 1; continue }
+        if !neutral(all[k]*.kind) {
+            k += 1;
+            continue;
+        }
         end := k;
         while end < n and neutral(all[end]*.kind) { end += 1 }
         before := sos if k == 0 else strength(all[k - 1]*.kind);
@@ -192,7 +206,10 @@ bidi_runs := proc(a: Allocator, text: *[]u8, rtl: ?bool, out: *mut List(BidiRun)
     while level >= lowest_odd and lowest_odd != 255 {
         m: usize = 0;
         while m < runs.len {
-            if runs[m]*.level < level { m += 1; continue }
+            if runs[m]*.level < level {
+                m += 1;
+                continue;
+            }
             end := m;
             while end < runs.len and runs[end]*.level >= level { end += 1 }
             lo := m;
@@ -319,7 +336,10 @@ brackets := proc(a: Allocator, all: *mut []C, para: u8, sos: Bidi) -> Result(Tex
             while j > 0 {
                 j -= 1;
                 s := strength(all[j]*.kind);
-                if s == .l or s == .r { before = s; break }
+                if s == .l or s == .r {
+                    before = s;
+                    break;
+                }
             }
             dir = opposite if before == opposite else embedding;
         }

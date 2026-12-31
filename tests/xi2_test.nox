@@ -83,8 +83,7 @@ test_devices := proc() {
     b.zeros(7);
     b.u16(4);                       // num_infos
     b.zeros(22);
-    pen_valuators := [[0.0, 0.0, 0.0, 32767.0], [1.0, 0.0, 0.0, 32767.0], [2.0, f64.from(PRESSURE), 0.0, 65535.0],
-        [3.0, f64.from(TILT_X), -64.0, 63.0], [4.0, f64.from(TILT_Y), -64.0, 63.0]];
+    pen_valuators := [[0.0, 0.0, 0.0, 32767.0], [1.0, 0.0, 0.0, 32767.0], [2.0, f64.from(PRESSURE), 0.0, 65535.0], [3.0, f64.from(TILT_X), -64.0, 63.0], [4.0, f64.from(TILT_Y), -64.0, 63.0]];
     device(b, 12, 3, "Wacom Intuos Pro M Pen stylus"&, pen_valuators&[0..]);
     device(b, 13, 3, "Wacom Intuos Pro M Pen Eraser"&, pen_valuators&[0..]);
     mouse_valuators := [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];

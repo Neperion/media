@@ -45,8 +45,14 @@ App := struct {
 
 App.pick := proc(this: *mut Self, which: usize) {
     a := std.heap.allocator;
-    if this*.shown mut&*? => old: { copy := old; copy mut&.drop(a) }
-    if this*.lost mut&*? => old: { copy := old; copy mut&.drop(a) }
+    if this*.shown mut&*? => old: {
+        copy := old;
+        copy mut&.drop(a);
+    }
+    if this*.lost mut&*? => old: {
+        copy := old;
+        copy mut&.drop(a);
+    }
     this*.shown = null;
     this*.lost = null;
     this*.problem = null;
@@ -121,7 +127,9 @@ App.step := proc(this: *mut Self) -> bool {
                 this*.mouse = [m.x, m.y];
             }
             .drop do { this.take() }
-            .chosen => got: do { if got { this.take() } }
+            .chosen => got: do {
+                if got { this.take() }
+            }
             else { }
         }
     }
@@ -224,10 +232,13 @@ main := proc() -> i32 {
             image.bmp.encode(a, original&).ok orelse return 1,
             image.tga.encode(a, original&).ok orelse return 1,
             image.qoi.encode(a, original&).ok orelse return 1,
-            PNG&, WEBP&, JPEG&, JPEG_SMALL&, PNG&,
+            PNG&,
+            WEBP&,
+            JPEG&,
+            JPEG_SMALL&,
+            PNG&,
         ],
-        .rows = [list.Row{ .name = "BMP"& }, list.Row{ .name = "TGA"& }, list.Row{ .name = "QOI"& }, list.Row{ .name = "PNG"& },
-            list.Row{ .name = "WebP, quality 60"& }, list.Row{ .name = "JPEG, quality 60"& }, list.Row{ .name = "JPEG, quality 12"& }, list.Row{ .name = "Yours"& }],
+        .rows = [list.Row{ .name = "BMP"& }, list.Row{ .name = "TGA"& }, list.Row{ .name = "QOI"& }, list.Row{ .name = "PNG"& }, list.Row{ .name = "WebP, quality 60"& }, list.Row{ .name = "JPEG, quality 60"& }, list.Row{ .name = "JPEG, quality 12"& }, list.Row{ .name = "Yours"& }],
     };
     for r: in app.rows mut&, f: in app.files& { r*.bytes = f*.len }
     app mut&.pick(5);

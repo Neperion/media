@@ -42,7 +42,8 @@ series := proc(d: *Device) -> bool {
 
 // Nothing to set up: it reports at once.
 start := proc(d: *mut Device, now: f64, out: *mut Out) -> Ask {
-    _ = now; _ = out;
+    _ = now;
+    _ = out;
     d*.ready = true;
     return .nothing;
 };
@@ -54,10 +55,14 @@ stick := proc(v: u16) -> f32 {
 // The hat's 1 (up) to 8 (up-left), 0 none: [up, right, down, left].
 HAT: [9][4]bool = [
     [false, false, false, false],
-    [true, false, false, false], [true, true, false, false],
-    [false, true, false, false], [false, true, true, false],
-    [false, false, true, false], [false, false, true, true],
-    [false, false, false, true], [true, false, false, true],
+    [true, false, false, false],
+    [true, true, false, false],
+    [false, true, false, false],
+    [false, true, true, false],
+    [false, false, true, false],
+    [false, false, true, true],
+    [false, false, false, true],
+    [true, false, false, true],
 ];
 
 input := proc(d: *mut Device, report: *[]u8, now: f64, into: *mut Reading) -> bool {

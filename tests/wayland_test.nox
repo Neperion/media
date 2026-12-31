@@ -154,7 +154,10 @@ test_others := proc(win: *mut wayland.Window, pixels: *mut []u32) {
     other: wayland.Window = undefined;
     switch win.open_window(.{ .title = "second"&, .size = [200, 120] }) {
         .ok => w: do { other = w }
-        .err => why: do { check(false, f"open_window: {why.describe()}"); return }
+        .err => why: do {
+            check(false, f"open_window: {why.describe()}");
+            return;
+        }
     }
     check(other.s*.root == s and s*.others[0] == other.s, "the second window is the first's");
     check(other.s*.surface != s*.surface and other.s*.toplevel != null, "a toplevel of its own");
@@ -164,14 +167,20 @@ test_others := proc(win: *mut wayland.Window, pixels: *mut []u32) {
     dialog: wayland.Window = undefined;
     switch win.open_window(.{ .title = "dialog"&, .size = [160, 90], .kind = .dialog, .modal = true }) {
         .ok => w: do { dialog = w }
-        .err => why: do { check(false, f"a dialog: {why.describe()}"); return }
+        .err => why: do {
+            check(false, f"a dialog: {why.describe()}");
+            return;
+        }
     }
     check(dialog.s*.modal and s.blocker() == dialog.s, "a modal dialog blocks its opener");
     check(other.s.blocker() == null, "but not the other window");
     tip: wayland.Window = undefined;
     switch win.open_window(.{ .title = "tip"&, .size = [80, 24], .kind = .tooltip, .position = [10, 10] }) {
         .ok => w: do { tip = w }
-        .err => why: do { check(false, f"a tooltip: {why.describe()}"); return }
+        .err => why: do {
+            check(false, f"a tooltip: {why.describe()}");
+            return;
+        }
     }
     check(tip.s*.popup != null and tip.s*.toplevel == null, "a tooltip is a popup");
     check(tip&.size()[0] == 80 and tip&.size()[1] == 24, f"the tooltip's size: {tip&.size()[0]} x {tip&.size()[1]}");
@@ -198,13 +207,25 @@ test_touch := proc(win: *mut wayland.Window) {
     a: [6]wayland.Argument = undefined;
     k := s*.scale;
     // two fingers down, the first moves, both lift
-    a[0].u = 1; a[1].u = 0; a[2].o = s*.surface; a[3].i = 7; a[4].i = fixed(10.0); a[5].i = fixed(20.0);
+    a[0].u = 1;
+    a[1].u = 0;
+    a[2].o = s*.surface;
+    a[3].i = 7;
+    a[4].i = fixed(10.0);
+    a[5].i = fixed(20.0);
     s.on_touch(0, a&[0..].ptr);
-    a[3].i = 8; a[4].i = fixed(50.0); a[5].i = fixed(60.0);
+    a[3].i = 8;
+    a[4].i = fixed(50.0);
+    a[5].i = fixed(60.0);
     s.on_touch(0, a&[0..].ptr);
-    a[0].u = 0; a[1].i = 7; a[2].i = fixed(15.0); a[3].i = fixed(25.0);
+    a[0].u = 0;
+    a[1].i = 7;
+    a[2].i = fixed(15.0);
+    a[3].i = fixed(25.0);
     s.on_touch(2, a&[0..].ptr);
-    a[0].u = 2; a[1].u = 0; a[2].i = 7;
+    a[0].u = 2;
+    a[1].u = 0;
+    a[2].i = 7;
     s.on_touch(1, a&[0..].ptr);
     a[2].i = 8;
     s.on_touch(1, a&[0..].ptr);
@@ -223,16 +244,20 @@ test_touch := proc(win: *mut wayland.Window) {
     // a pen: near, down with pressure and tilt, up, away (one frame each)
     s*.tools[0] = .{ .proxy = s*.surface, .kind = 0x140, .id = 42 };
     tool := s*.tools mut&[0];
-    a[0].u = 3; a[1].o = null; a[2].o = s*.surface;
+    a[0].u = 3;
+    a[1].o = null;
+    a[2].o = s*.surface;
     s.on_tool(s*.surface?, 6, a&[0..].ptr);
-    a[0].i = fixed(30.0); a[1].i = fixed(40.0);
+    a[0].i = fixed(30.0);
+    a[1].i = fixed(40.0);
     s.on_tool(s*.surface?, 10, a&[0..].ptr);
     s.tool_frame(tool);
     a[0].u = 4;
     s.on_tool(s*.surface?, 8, a&[0..].ptr);
     a[0].u = 32768;
     s.on_tool(s*.surface?, 11, a&[0..].ptr);
-    a[0].i = fixed(-10.0); a[1].i = fixed(20.0);
+    a[0].i = fixed(-10.0);
+    a[1].i = fixed(20.0);
     s.on_tool(s*.surface?, 13, a&[0..].ptr);
     s.tool_frame(tool);
     s.on_tool(s*.surface?, 9, a&[0..].ptr);

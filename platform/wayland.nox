@@ -439,6 +439,7 @@ text_of := proc(s: ?c.str) -> *[]u8 {
 // ---- the events
 
 State.push := proc(this: *mut Self, e: Event) {
+    if types.joined(this*.queue mut&[..], this*.first, this*.count, e) { return }
     if this*.count == QUEUE { return }
     hub := this.hub();
     hub*.pushes = u32.wrapping.add(hub*.pushes, 1);
@@ -475,7 +476,9 @@ State.owner_of := proc(this: *mut Self, surface: ?*mut Proxy) -> *mut Self {
     hub := this.hub();
     x := surface? orelse return hub;
     for o: in hub*.others& {
-        if o*? => other: { if other.owns(x) { return other } }
+        if o*? => other: {
+            if other.owns(x) { return other }
+        }
     }
     return hub;
 };
@@ -485,7 +488,11 @@ State.blocker := proc(this: *mut Self) -> ?*mut Self {
     hub := this.hub();
     for o: in hub*.others& {
         if o*? => other: {
-            if other*.modal { if other*.opener? => op: { if op == this { return other } } }
+            if other*.modal {
+                if other*.opener? => op: {
+                    if op == this { return other }
+                }
+            }
         }
     }
     return null;
@@ -503,7 +510,9 @@ State.app_focused := proc(this: *mut Self) -> bool {
     hub := this.hub();
     if hub*.focused { return true }
     for o: in hub*.others& {
-        if o*? => other: { if other*.focused { return true } }
+        if o*? => other: {
+            if other*.focused { return true }
+        }
     }
     return false;
 };
@@ -517,14 +526,16 @@ State.route_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     to := this*.pointer_to? orelse return;
     if opcode == 1 { this*.pointer_to = null }
     blocker := to.blocker();
-    if opcode == 3 {                    // button: serial, time, button, state
+    if opcode == 3 { // button: serial, time, button, state
         down := args[3]*.u != 0;
         code := args[2]*.u;
         bit: u8 = 0;
         if code >= 0x110 and code < 0x118 { bit = u8.from(1) << u3.truncate(code - 0x110) }
         if down {
             this*.grab_serial = args[0]*.u;
-            if this.top_menu()? => menu: { if menu != to { menu.push(.dismissed) } }
+            if this.top_menu()? => menu: {
+                if menu != to { menu.push(.dismissed) }
+            }
             if blocker? => b: {
                 Window.flash(Window{ .s = b } mut&);
                 return;
@@ -545,7 +556,7 @@ State.route_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
 // and repeat rate are every window's.
 State.route_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     switch opcode {
-        1 do {                          // enter
+        1 do { // enter
             to := this.owner_of(args[1]*.o);
             this*.keyboard_to = to;
             if to != this {
@@ -556,12 +567,12 @@ State.route_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             }
             to.on_keyboard(opcode, args);
         }
-        2 do {                          // leave
+        2 do { // leave
             to := this*.keyboard_to? orelse return;
             this*.keyboard_to = null;
             to.on_keyboard(opcode, args);
         }
-        3 do {                          // key: a window under a modal dialog gets no presses
+        3 do { // key: a window under a modal dialog gets no presses
             to := this*.keyboard_to? orelse return;
             down := args[3]*.u != 0;
             if down {
@@ -574,7 +585,7 @@ State.route_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             to.on_keyboard(opcode, args);
             if to != this { this*.serial = to*.serial }
         }
-        4, 5 do {                       // modifiers, repeat info
+        4, 5 do { // modifiers, repeat info
             this.on_keyboard(opcode, args);
             for o: in this*.others& {
                 if o*? => other: { other.on_keyboard(opcode, args) }
@@ -593,7 +604,9 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
     kind := implementation? orelse return 0;
     switch kind* {
         0 do { state.on_registry(opcode, args) }
-        1 do { if opcode == p.XDG_WM_BASE_PING_EVENT { _ = wl_proxy_marshal_flags(proxy, p.XDG_WM_BASE_PONG, null, version_of(proxy), 0, args[0]*.u) } }
+        1 do {
+            if opcode == p.XDG_WM_BASE_PING_EVENT { _ = wl_proxy_marshal_flags(proxy, p.XDG_WM_BASE_PONG, null, version_of(proxy), 0, args[0]*.u) }
+        }
         2 do { state.on_configure(proxy, args[0]*.u) }
         3 do { state.on_toplevel(opcode, args) }
         4 do {
@@ -612,7 +625,9 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
         }
         7 do { state.on_output(proxy, opcode, args) }
         8 do { state.on_xdg_output(proxy, opcode, args) }
-        9 do { if opcode == p.WL_SEAT_CAPABILITIES_EVENT { state.on_seat(args[0]*.u) } }
+        9 do {
+            if opcode == p.WL_SEAT_CAPABILITIES_EVENT { state.on_seat(args[0]*.u) }
+        }
         10 do { state.route_pointer(opcode, args) }
         11 do { state.route_keyboard(opcode, args) }
         25 do { state.on_touch(opcode, args) }
@@ -656,9 +671,11 @@ dispatch := proc.callconv(.C)(implementation: ?*u8, proxy: *mut Proxy, opcode: u
         23 do { state.on_primary_source(proxy, opcode, args) }
         18 do {
             if opcode == p.XDG_ACTIVATION_TOKEN_V1_DONE_EVENT {
-                if state*.activation? => act: { if state*.surface? => surface: {
-                    _ = wl_proxy_marshal_flags(act, p.XDG_ACTIVATION_V1_ACTIVATE, null, version_of(act), 0, args[0]*.pointer, surface);
-                } }
+                if state*.activation? => act: {
+                    if state*.surface? => surface: {
+                        _ = wl_proxy_marshal_flags(act, p.XDG_ACTIVATION_V1_ACTIVATE, null, version_of(act), 0, args[0]*.pointer, surface);
+                    }
+                }
                 destroy(state*.token, p.XDG_ACTIVATION_TOKEN_V1_DESTROY);
                 state*.token = null;
             }
@@ -777,13 +794,18 @@ State.on_output := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [
     o := this.output_of(proxy)? orelse return;
     switch opcode {
         0 do { o*.position = [args[0]*.i, args[1]*.i] }                                   // geometry
-        1 do { if args[0]*.u & 1 != 0 { o*.mode = [args[1]*.i, args[2]*.i]; o*.refresh = args[3]*.i } }   // mode (current)
+        1 do {
+            if args[0]*.u & 1 != 0 {
+                o*.mode = [args[1]*.i, args[2]*.i];
+                o*.refresh = args[3]*.i;
+            }
+        } // mode (current)
         2 do { this*.screens_dirty = true }                                               // done: what changed is said
         3 do {
             o*.scale = args[0]*.i;                                                         // scale
             if o*.entered { this.rescale() }
         }
-        4 do {                                                                            // name
+        4 do { // name
             n := text_of(args[0]*.s);
             k := std.math.min(n.len, 64);
             std.mem.copy(o*.name_bytes mut&[0..k], n[0..k]);
@@ -804,7 +826,7 @@ State.on_xdg_output := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, arg
 
 State.on_surface := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     switch opcode {
-        0, 1 do {                       // enter, leave: an output
+        0, 1 do { // enter, leave: an output
             if args[0]*.o? => output: {
                 if this.output_of(output)? => o: { o*.entered = opcode == 0 }
             }
@@ -814,7 +836,7 @@ State.on_surface := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             }
             if this*.buffer_scale == 0 or version_of(this*.surface?) < 6 { this.rescale() }
         }
-        2 do {                          // preferred_buffer_scale (version 6)
+        2 do { // preferred_buffer_scale (version 6)
             this*.buffer_scale = args[0]*.i;
             this.rescale();
         }
@@ -833,7 +855,9 @@ State.rescale := proc(this: *mut Self) {
             k = f32.from(this*.buffer_scale);
         } else {
             most: i32 = 1;
-            for o: in this*.outputs& { if o*.proxy != null and o*.entered and o*.scale > most { most = o*.scale } }
+            for o: in this*.outputs& {
+                if o*.proxy != null and o*.entered and o*.scale > most { most = o*.scale }
+            }
             k = f32.from(most);
         }
     }
@@ -863,7 +887,7 @@ State.update_area := proc(this: *mut Self) {
 
 State.on_toplevel := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     switch opcode {
-        0 do {                          // configure: a size, and states
+        0 do { // configure: a size, and states
             this*.pending_size = [args[0]*.i, args[1]*.i];
             states: u32 = 0;
             if args[2]*.a? => list: {
@@ -926,9 +950,11 @@ State.on_seat := proc(this: *mut Self, caps: u32) {
     seat := this*.seat? orelse return;
     if caps & 1 != 0 and this*.pointer == null {
         this*.pointer = make(this, seat, p.WL_SEAT_GET_POINTER, p.wl_pointer&, KIND_POINTER);
-        if this*.shape_manager? => manager: { if this*.pointer? => ptr: {
-            this*.shape_device = wl_proxy_marshal_flags(manager, p.WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, p.wp_cursor_shape_device_v1&, version_of(manager), 0, usize.from(0), ptr);
-        } }
+        if this*.shape_manager? => manager: {
+            if this*.pointer? => ptr: {
+                this*.shape_device = wl_proxy_marshal_flags(manager, p.WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER, p.wp_cursor_shape_device_v1&, version_of(manager), 0, usize.from(0), ptr);
+            }
+        }
     }
     if caps & 2 != 0 and this*.keyboard == null {
         this*.keyboard = make(this, seat, p.WL_SEAT_GET_KEYBOARD, p.wl_keyboard&, KIND_KEYBOARD);
@@ -974,7 +1000,7 @@ mods_from := proc(real: u32) -> Mods {
 
 State.on_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     switch opcode {
-        0 do {                          // keymap: format, fd, size
+        0 do { // keymap: format, fd, size
             fd := args[1]*.h;
             size := usize.from(args[2]*.u);
             if args[0]*.u == 1 and size > 0 {
@@ -991,13 +1017,13 @@ State.on_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             }
             _ = close(fd);
         }
-        1 do {                          // enter: the keyboard is ours
+        1 do { // enter: the keyboard is ours
             this*.serial = args[0]*.u;
             this*.focused = true;
             this.push(.{ .focus = true });
             this.start_text();
         }
-        2 do {                          // leave: keys up, then the focus goes
+        2 do { // leave: keys up, then the focus goes
             this*.serial = args[0]*.u;
             this*.repeat_code = 0;
             for down: in this*.held mut&, code: in 0.. {
@@ -1011,7 +1037,7 @@ State.on_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             this.stop_text();
             this.push(.{ .focus = false });
         }
-        3 do {                          // key: serial, time, key, state
+        3 do { // key: serial, time, key, state
             this*.serial = args[0]*.u;
             code := args[2]*.u;
             down := args[3]*.u != 0;
@@ -1023,14 +1049,14 @@ State.on_keyboard := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
                 this*.repeat_code = 0;
             }
         }
-        4 do {                          // modifiers
+        4 do { // modifiers
             this*.mod_mask = args[1]*.u | args[2]*.u | args[3]*.u;
             this*.group = args[4]*.u;
             real := this*.mod_mask & 0xff;
             if this*.keys? => k: { real = k.real_mask(this*.mod_mask) }
             this*.mods = mods_from(real);
         }
-        5 do {                          // repeat_info: keys a second, delay in ms
+        5 do { // repeat_info: keys a second, delay in ms
             this*.repeat_rate = args[0]*.i;
             this*.repeat_delay = args[1]*.i;
         }
@@ -1102,7 +1128,7 @@ State.repeat_keys := proc(this: *mut Self, now: f64) {
 State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     k := this*.scale;
     switch opcode {
-        0 do {                          // enter: serial, surface, x, y
+        0 do { // enter: serial, surface, x, y
             this*.pointer_serial = args[0]*.u;
             this*.serial = args[0]*.u;
             this*.pointer_surface = args[1]*.o;
@@ -1115,7 +1141,7 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             this.apply_cursor();
             this.push(.{ .pointer_inside = true });
         }
-        1 do {                          // leave
+        1 do { // leave
             on_window := this*.pointer_surface == this*.surface;
             this*.pointer_surface = null;
             if !on_window {
@@ -1126,7 +1152,7 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             this*.inside = false;
             this.push(.{ .pointer_inside = false });
         }
-        2 do {                          // motion: time, x, y
+        2 do { // motion: time, x, y
             if this*.pointer_surface != this*.surface {
                 this.frame_pointer(this*.pointer_surface, unfixed(args[1]*.i), unfixed(args[2]*.i));
                 return;
@@ -1149,7 +1175,7 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             if this*.captured { return }        // the relative pointer says it
             this.push(.{ .motion = .{ .x = x, .y = y, .dx = dx, .dy = dy } });
         }
-        3 do {                          // button: serial, time, button, state
+        3 do { // button: serial, time, button, state
             this*.serial = args[0]*.u;
             down := args[3]*.u != 0;
             if this*.pointer_surface != this*.surface {
@@ -1194,10 +1220,10 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             }
             this.push(.{ .button = .{ .button = types.Button.from(button), .down = down, .x = x, .y = y, .clicks = clicks } });
         }
-        4 do {                          // axis: time, axis, value
+        4 do { // axis: time, axis, value
             this*.wheel[usize.from(args[1]*.u & 1)] += unfixed(args[2]*.i);
         }
-        5 do {                          // frame: the axes' events together
+        5 do { // frame: the axes' events together
             if this*.pointer_surface != this*.surface {
                 this*.wheel = [0.0, 0.0];
                 this*.wheel_120 = [0, 0];
@@ -1218,11 +1244,11 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             this*.wheel_120 = [0, 0];
             this*.wheel_discrete = false;
         }
-        8 do {                          // axis_discrete (before version 8)
+        8 do { // axis_discrete (before version 8)
             this*.wheel_120[usize.from(args[0]*.u & 1)] += args[1]*.i * 120;
             this*.wheel_discrete = true;
         }
-        9 do {                          // axis_value120
+        9 do { // axis_value120
             this*.wheel_120[usize.from(args[0]*.u & 1)] += args[1]*.i;
             this*.wheel_discrete = true;
         }
@@ -1237,7 +1263,7 @@ State.on_pointer := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
 State.on_touch := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     k := this*.scale;
     switch opcode {
-        0 do {                          // down: serial, time, surface, id, x, y
+        0 do { // down: serial, time, surface, id, x, y
             this*.serial = args[0]*.u;
             if args[2]*.o != this*.surface { return }
             id := args[3]*.i;
@@ -1256,10 +1282,10 @@ State.on_touch := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
                 this.push(.{ .button = .{ .button = .left, .down = true, .x = at[0], .y = at[1], .source = .finger } });
             }
         }
-        1 do {                          // up: serial, time, id
+        1 do { // up: serial, time, id
             this.lift(args[2]*.i, .up);
         }
-        2 do {                          // motion: time, id, x, y
+        2 do { // motion: time, id, x, y
             id := args[1]*.i;
             at := [unfixed(args[2]*.i) * k, unfixed(args[3]*.i) * k];
             for f: in this*.fingers mut& {
@@ -1275,7 +1301,7 @@ State.on_touch := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
                 }
             }
         }
-        4 do {                          // cancel: the compositor took every finger (a gesture)
+        4 do { // cancel: the compositor took every finger (a gesture)
             for f: in this*.fingers& {
                 if f*.used { this.lift(f*.id, .cancelled) }
             }
@@ -1325,28 +1351,45 @@ State.on_tool := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]
     switch opcode {
         0 do { t*.kind = args[0]*.u }                   // type
         1 do { t*.id = args[1]*.u }                     // hardware serial: high, low
-        5 do {                                          // removed
+        5 do { // removed
             if t*.shape? => d: { _ = wl_proxy_marshal_flags(d, p.WP_CURSOR_SHAPE_DEVICE_V1_DESTROY, null, version_of(d), DESTROY) }
             _ = wl_proxy_marshal_flags(proxy, p.ZWP_TABLET_TOOL_V2_DESTROY, null, version_of(proxy), DESTROY);
             t* = .{ };
         }
-        6 do {                                          // proximity in: serial, tablet, surface
+        6 do { // proximity in: serial, tablet, surface
             if args[2]*.o != this*.surface { return }
             t*.near = true;
             t*.pending |= 1;
             if t*.shape? => d: { _ = wl_proxy_marshal_flags(d, p.WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE, null, version_of(d), 0, args[0]*.u, SHAPES[0]) }
         }
-        7 do { if t*.near { t*.pending |= 2 } }         // proximity out
-        8 do { t*.touching = true; t*.pending |= 4 }     // down
-        9 do { t*.touching = false; t*.pending |= 8 }    // up
-        10 do {                                         // motion: x, y
+        7 do {
+            if t*.near { t*.pending |= 2 }
+        } // proximity out
+        8 do {
+            t*.touching = true;
+            t*.pending |= 4;
+        } // down
+        9 do {
+            t*.touching = false;
+            t*.pending |= 8;
+        } // up
+        10 do { // motion: x, y
             t*.at = [unfixed(args[0]*.i) * k, unfixed(args[1]*.i) * k];
             t*.pending |= 16;
         }
-        11 do { t*.pressure = f32.from(args[0]*.u) / 65535.0; t*.pending |= 16 }
-        13 do { t*.tilt = [unfixed(args[0]*.i), unfixed(args[1]*.i)]; t*.pending |= 16 }
-        14 do { t*.twist = unfixed(args[0]*.i); t*.pending |= 16 }
-        17 do {                                         // button: serial, button, state
+        11 do {
+            t*.pressure = f32.from(args[0]*.u) / 65535.0;
+            t*.pending |= 16;
+        }
+        13 do {
+            t*.tilt = [unfixed(args[0]*.i), unfixed(args[1]*.i)];
+            t*.pending |= 16;
+        }
+        14 do {
+            t*.twist = unfixed(args[0]*.i);
+            t*.pending |= 16;
+        }
+        17 do { // button: serial, button, state
             bit: u8 = 0;
             switch args[1]*.u {
                 0x14b do { bit = 1 }                    // BTN_STYLUS
@@ -1373,11 +1416,13 @@ State.tool_frame := proc(this: *mut Self, t: *mut Tool) {
     bits := t*.pending;
     t*.pending = 0;
     if !t*.near { return }
-    pen := types.PenEvent{ .phase = .moved, .x = t*.at[0], .y = t*.at[1], .pressure = t*.pressure, .tilt = t*.tilt, .twist = t*.twist,
-        .eraser = t*.kind == 0x141, .buttons = t*.buttons, .id = t*.id };
+    pen := types.PenEvent{ .phase = .moved, .x = t*.at[0], .y = t*.at[1], .pressure = t*.pressure, .tilt = t*.tilt, .twist = t*.twist, .eraser = t*.kind == 0x141, .buttons = t*.buttons, .id = t*.id };
     x := t*.at[0];
     y := t*.at[1];
-    if bits & 1 != 0 { pen.phase = .near; this.push(.{ .pen = pen }) }
+    if bits & 1 != 0 {
+        pen.phase = .near;
+        this.push(.{ .pen = pen });
+    }
     if bits & 32 != 0 {
         pen.phase = .button;
         this.push(.{ .pen = pen });
@@ -1680,7 +1725,7 @@ State.frame_button := proc(this: *mut Self, code: u32, down: bool, serial: u32, 
     seat := this*.seat? orelse return;
     hit := this*.on_frame;
     version := version_of(top);
-    if code == 0x110 {                  // left
+    if code == 0x110 { // left
         if down {
             switch hit.part {
                 .title do {
@@ -1772,16 +1817,16 @@ State.stop_text := proc(this: *mut Self) {
 State.on_text_input := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     a := std.heap.allocator;
     switch opcode {
-        2 do {                          // preedit_string: text, cursor begin, end (bytes)
+        2 do { // preedit_string: text, cursor begin, end (bytes)
             this*.preedit_next mut&.clear();
             _ = this*.preedit_next mut&.extend(a, text_of(args[0]*.s));
             this*.preedit_caret = usize.from(std.math.max(args[1]*.i, 0));
         }
-        3 do {                          // commit_string
+        3 do { // commit_string
             this*.commit_next mut&.clear();
             _ = this*.commit_next mut&.extend(a, text_of(args[0]*.s));
         }
-        5 do {                          // done: what came is the state now
+        5 do { // done: what came is the state now
             if this*.commit_next.elems.len > 0 {
                 chars := std.unicode.code_points(this*.commit_next.elems);
                 while chars mut&.next()? => ch: { this.push(.{ .text = ch }) }
@@ -1802,7 +1847,9 @@ State.on_text_input := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
 
 State.offer_of := proc(this: *mut Self, proxy: ?*mut Proxy) -> ?*mut Offer {
     x := proxy? orelse return null;
-    for o: in this*.offers mut& { if o*.proxy == x { return o } }
+    for o: in this*.offers mut& {
+        if o*.proxy == x { return o }
+    }
     return null;
 };
 
@@ -1851,12 +1898,12 @@ text_mime := proc(o: *Offer) -> ?*str {
 State.on_data_device := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
     k := this*.scale;
     switch opcode {
-        0 do {                          // data_offer: a new offer, its types follow
+        0 do { // data_offer: a new offer, its types follow
             made := args[0]*.o? orelse return;
             listen(this, made, KIND_DATA_OFFER);
             this.new_offer(made, false);
         }
-        1 do {                          // enter: serial, surface, x, y, offer
+        1 do { // enter: serial, surface, x, y, offer
             this*.drag_serial = args[0]*.u;
             this*.drag = args[4]*.o;
             this*.drag_at = [unfixed(args[2]*.i) * k, unfixed(args[3]*.i) * k];
@@ -1865,21 +1912,21 @@ State.on_data_device := proc(this: *mut Self, opcode: u32, args: [*]Argument) {
             this.accept_drag(mime);
             if mime != null { this.push(.{ .drag_over = this*.drag_at }) }
         }
-        2 do {                          // leave
+        2 do { // leave
             if this.offer_of(this*.drag)? => o: {
                 if o*.uri_list or text_mime(o) != null { this.push(.drag_left) }
             }
             if this*.drag != this*.selection { this.forget_offer(this*.drag) }
             this*.drag = null;
         }
-        3 do {                          // motion: time, x, y
+        3 do { // motion: time, x, y
             this*.drag_at = [unfixed(args[1]*.i) * k, unfixed(args[2]*.i) * k];
             if this.offer_of(this*.drag)? => o: {
                 if o*.uri_list or text_mime(o) != null { this.push(.{ .drag_over = this*.drag_at }) }
             }
         }
         4 do { this.on_drop() }         // drop
-        5 do {                          // selection: the clipboard's offer (or none)
+        5 do { // selection: the clipboard's offer (or none)
             if this*.selection != this*.drag { this.forget_offer(this*.selection) }
             this*.selection = args[0]*.o;
             // (also when the keyboard comes back: the compositor says it again)
@@ -1941,10 +1988,16 @@ State.receive := proc(this: *mut Self, a: Allocator, offer: *mut Proxy, mime: *s
     if pipe2(fds mut&, O_CLOEXEC) != 0 { return null }
     // (a 0 after the type: libwayland reads it as a C string)
     name: [128]u8 = [0].repeat(128);
-    if mime.len >= name.len { _ = close(fds[0]); _ = close(fds[1]); return null }
+    if mime.len >= name.len {
+        _ = close(fds[0]);
+        _ = close(fds[1]);
+        return null;
+    }
     std.mem.copy(name mut&[0..mime.len], mime);
     receive_code := p.WL_DATA_OFFER_RECEIVE;
-    if this.offer_of(offer)? => o: { if o*.primary { receive_code = p.ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE } }
+    if this.offer_of(offer)? => o: {
+        if o*.primary { receive_code = p.ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE }
+    }
     _ = wl_proxy_marshal_flags(offer, receive_code, null, version_of(offer), 0, name&[0..].ptr, fds[1]);
     _ = close(fds[1]);
     _ = wl_display_flush(this*.display);
@@ -1972,7 +2025,7 @@ State.receive := proc(this: *mut Self, a: Allocator, offer: *mut Proxy, mime: *s
 State.on_source := proc(this: *mut Self, proxy: *mut Proxy, opcode: u32, args: [*]Argument) {
     switch opcode {
         1 do { send_kept(this*.clip&, text_of(args[0]*.s), args[1]*.h) }    // send: mime type, fd
-        2 do {                          // cancelled: another program's clipboard now
+        2 do { // cancelled: another program's clipboard now
             if this*.source == proxy {
                 this*.source = null;
                 this*.clip mut&.clear();
@@ -2195,10 +2248,12 @@ State.make_window := proc(this: *mut Self, options: WindowOptions, opener: ?*mut
             if kind == .dialog {
                 // over its opener (the compositor keeps it there, and may centre it)
                 if o.toplevel_of()? => parent: { _ = wl_proxy_marshal_flags(top, p.XDG_TOPLEVEL_SET_PARENT, null, version_of(top), 0, parent) }
-                if state*.modal { if state*.dialog_manager? => m: {
-                    state*.xdg_dialog = wl_proxy_marshal_flags(m, p.XDG_WM_DIALOG_V1_GET_XDG_DIALOG, p.xdg_dialog_v1&, version_of(m), 0, usize.from(0), top);
-                    if state*.xdg_dialog? => d: { _ = wl_proxy_marshal_flags(d, p.XDG_DIALOG_V1_SET_MODAL, null, version_of(d), 0) }
-                } }
+                if state*.modal {
+                    if state*.dialog_manager? => m: {
+                        state*.xdg_dialog = wl_proxy_marshal_flags(m, p.XDG_WM_DIALOG_V1_GET_XDG_DIALOG, p.xdg_dialog_v1&, version_of(m), 0, usize.from(0), top);
+                        if state*.xdg_dialog? => d: { _ = wl_proxy_marshal_flags(d, p.XDG_DIALOG_V1_SET_MODAL, null, version_of(d), 0) }
+                    }
+                }
             }
         }
         // the desktop's decorations, where it draws them
@@ -2317,7 +2372,9 @@ State.close_other := proc(this: *mut Self) {
     _ = wl_display_flush(s*.display);
     // forgotten by the first window
     for o: in hub*.others mut& {
-        if o*? => other: { if other == s { o* = null } }
+        if o*? => other: {
+            if other == s { o* = null }
+        }
     }
     kept: usize = 0;
     for i: in 0..hub*.menu_count {
@@ -2329,8 +2386,12 @@ State.close_other := proc(this: *mut Self) {
         }
     }
     hub*.menu_count = kept;
-    if hub*.pointer_to? => t: { if t == s { hub*.pointer_to = null } }
-    if hub*.keyboard_to? => t: { if t == s { hub*.keyboard_to = null } }
+    if hub*.pointer_to? => t: {
+        if t == s { hub*.pointer_to = null }
+    }
+    if hub*.keyboard_to? => t: {
+        if t == s { hub*.keyboard_to = null }
+    }
     a.destroy(s);
 };
 
@@ -2734,8 +2795,9 @@ faded := proc(to: *mut []u32, from: *[]u32, fade: f32, transparent: bool) {
 
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
-// ignored; with WindowOptions.transparent, 0xAARRGGBB premultiplied). It covers the window (a picture of another size is scaled to
-// it where the compositor can).
+// ignored; with WindowOptions.transparent, 0xAARRGGBB premultiplied). It
+// fills the window: a picture of another size is stretched to it, where the
+// compositor can.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     s := this*.s;

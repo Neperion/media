@@ -42,30 +42,80 @@ alone. Either way a build holds only what the program uses.
 ## Getting started
 
 You need [Nox](https://github.com/Neperion/nox) (its README says how to
-install it or build it from source with a C compiler) and a C compiler.
-media uses [codec](https://github.com/Neperion/codec) for pictures and
-sound files; its `build.nox` names it, at a known commit, and Nox fetches
-it when it first builds media.
+install it or build it from source) and a C compiler. On Linux, windows
+need the plain library names of three libraries, and no headers: Debian and
+Ubuntu, `sudo apt install libwayland-dev libxcb1-dev libasound2-dev`;
+Fedora, `libwayland-devel libxcb-devel alsa-lib-devel`. In your program's
+folder:
 
-On Linux the linker needs the plain library names of libwayland-client,
-libxcb and libasound (Debian and Ubuntu:
-`sudo apt install libwayland-dev libxcb1-dev libasound2-dev`;
-Fedora: `libwayland-devel libxcb-devel alsa-lib-devel`); no headers are
-read. The testers draw with [ui](https://github.com/Neperion/ui), cloned
-beside media.
+```sh
+nox fetch --save media https://github.com/Neperion/media/archive/COMMIT.tar.gz
+```
+
+COMMIT is the newest one of
+[media's page](https://github.com/Neperion/media/commits/main). This
+downloads it, with [codec](https://github.com/Neperion/codec) that it uses
+for pictures and sound files, and writes it into the program's `build.nox`.
+Then, in `follow.nox`:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+media := import("media");
+
+SIDE := 40.0;
+
+// A square that follows the pointer.
+main := proc() -> Result(media.MediaError) {
+    win := try media.Window.open(.{ .title = "Follow me"&, .size = [640, 360] });
+    defer win mut&.close();
+    static pixels: [1920 * 1080]u32 = undefined;
+    x: f32 = 320.0;
+    y: f32 = 180.0;
+    events: [64]media.Event = undefined;
+    while true {
+        // draw: 0xRRGGBB, rows from the top
+        w := std.math.min(win&.size()[0], 1920);
+        h := std.math.min(win&.size()[1], 1080);
+        for row: in 0..h {
+            for column: in 0..w {
+                inside := std.math.abs(f32.from(column) - x) < SIDE and std.math.abs(f32.from(row) - y) < SIDE;
+                pixels[usize.from(row * w + column)] = 0xffb454 if inside else 0x1b1f2a;
+            }
+        }
+        win mut&.present(pixels&[0..usize.from(w * h)], w, h);
+
+        // sleep until something happens
+        for e: in win mut&.wait(events mut&[..]) {
+            switch e* {
+                .quit do { return .ok }
+                .key => k: do {
+                    if k.down and k.key == .escape { return .ok }
+                }
+                .motion => m: do {
+                    x = m.x;
+                    y = m.y;
+                }
+                else { }
+            }
+        }
+    }
+};
+```
+
+`nox run follow.nox` opens the window. `nox build follow.nox --target
+x86_64-windows` makes a Windows program of it, on any system. The
+[tutorials](https://neperion.github.io/media/tutorials/) go on from here,
+and `examples/hello.nox` has sound, the clipboard and a gamepad in one
+small program.
 
 ## Use
 
-Name media in your program's `build.nox` (`nox fetch --save media URL` with
-an archive of a commit, or `.media = .{ .path = "../media" }` for a clone
-beside it), then import it by name:
-
-```nox
-media := import("media");                 // media.image, media.sound, media.text too
-```
-
-A program that imports `../media/media.nox` by its path instead needs
-codec fetched first: `nox fetch`, once, in media's folder.
+`media := import("media")` has all of it: `media.image`, `media.sound` and
+`media.text` too. A build holds only what the program uses. To work on
+media itself, name a clone in the program's `build.nox` instead: `.media =
+.{ .path = "../media" }`. A program that imports `../media/media.nox` by its
+path needs codec fetched first: `nox fetch`, once, in media's folder.
 
 ### A window and its events
 
@@ -99,7 +149,9 @@ for e: in win mut&.poll(events mut&[..]) {
   name still arrive as their number. What a key types comes as `.text`
   events (Unicode code points) after it.
 - `poll` fills the array given and returns the part it filled; what didn't
-  fit waits for the next call. `wait` is `poll` that waits for at least
+  fit waits for the next call. While a program doesn't look, moves of the
+  same pointer, finger, pen or stick are added up once many wait, so no
+  press or release is lost. `wait` is `poll` that waits for at least
   one event (a page can't wait: there it is `poll`).
 - `win.size()` is the drawable area in pixels; `.resized` says when it
   changes.
@@ -170,7 +222,8 @@ for e: in win mut&.poll(events mut&[..]) {
   library needs to draw in the window. gpu takes it as is.
 - `win mut&.present(pixels, width, height)` shows a picture made on the
   processor (`0xRRGGBB` a pixel, rows from the top), for programs without
-  a GPU.
+  a GPU. It fills the window: one of another size is stretched, so a game
+  can draw 320 x 180 pixels for any window.
 - `win&.wake()`, from any thread, makes a waiting `wait` return with
   `.woken` (a worker that finished, a message for the loop); wakes before
   the next look may come as one. Linux: an eventfd in the wait's poll set;
@@ -951,7 +1004,8 @@ charstrings: subroutines, CID-keyed fonts) are read, alone or in a
 collection (.ttc: `text.font_count(bytes)`, `Font.parse_index(bytes, i)`).
 Kerning comes from the kern table or from GPOS pair adjustments (its
 'kern' feature). A damaged font gives an error or draws wrong, never reads
-outside its bytes (fuzzed in `-O safe`).
+outside its bytes, and never keeps the program busy for long
+(`tests/fonts_fuzz.nox`, `tests/endless_test.nox`).
 
 A variable font holds a whole family, thin to black, narrow to wide, its
 glyphs moving along axes. Put it where you want it; outlines, advances,
@@ -1254,10 +1308,67 @@ headless Chrome and keeps a picture of it.
   two fingers on a touch screen, a pen's tip and barrel button, both as
   the mouse too.
 - `tests/mackeys_test.nox`: macOS's key codes both ways.
+- `tests/live_test.nox`: a real window through `media.nox`, the same checks
+  on every system: sizes, a wake from another thread, the clipboard,
+  cursors, keys, screens, a second window, the speakers.
+- `tests/stretch_test.nox`: a picture of another size fills the window, read
+  back from the screen (X11, Windows).
+- `tests/events_test.nox`: what waits for a program that doesn't look: moves
+  added up, no press or release lost.
+- `tests/fonts_fuzz.nox`, `tests/readers_fuzz.nox` (keymaps, cursor files,
+  controller mappings and reports, camera pictures, drops) and
+  `tests/messages_fuzz.nox` (D-Bus, the portal, the input method, the sound
+  server): damaged input, changed at random with `nox test -O safe FILE
+  --fuzz=1m`. What once failed is kept in `tests/testdata/fuzz/`.
+- `tests/endless_test.nox`: two fonts made to never end.
+- `tests/speed_test.nox`: the table in Speed below.
+- `tests/readme.nox`: the program of Getting started, built and run.
+- `tests/page/window.mjs`: `tests/page/window.nox` in headless Chrome: the
+  picture, keys, mouse, touch, clipboard, a wake, the title, sizes, sound.
 - `tests/page-camera.mjs`: `examples/camera.nox` in headless Chrome with
   its pretend camera: pictures, the name, a refused camera.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,
   clipboard, scale, a made-up gamepad).
+
+## Speed
+
+On one core of a 2.1 GHz Xeon (`nox test -O fast tests/speed_test.nox
+--bench`):
+
+| What | Time |
+|---|---|
+| A letter from its outline to a picture, 16 pixels | 3.3 µs |
+| The width of a line of 52 letters, with kerning | 7 µs |
+| A line of 42 Arabic characters shaped | 20 µs |
+| 10 ms of 16 sounds mixed, in stereo | 40 µs |
+| A camera's picture of 1280x720, YUYV | 1.6 ms |
+| The same, a simple Motion JPEG one | 4.8 ms |
+| `present` of 1280x720, X11 | 1.3 ms |
+
+`Window.wait` sleeps until something happens: a program that waits uses no
+processor time meanwhile, except that with a gamepad there it looks at it
+120 times a second.
+
+## Limits
+
+| What | At most |
+|---|---|
+| Gamepads at once, and joysticks | 8 of each |
+| Fingers on a touch screen | 10 (Wayland, no desktop) |
+| Windows of one program | 16 (X11, Wayland), 8 (macOS), 1 (no desktop) |
+| Files `Window.watch_fd` watches | 8 |
+| Drag areas of a borderless window | 16 |
+| Kinds of data on the clipboard | 48, of which a program puts 16 |
+| Patterns of one `FileFilter` | 16 |
+| Sounds a `Mixer` plays at once | 64 |
+| Channels, and frames in one block of sound (Linux) | 8, 4096 |
+| Axes of a variable font | 16 (more stay where they are) |
+| Parts of one glyph that is made of others | 4096 |
+| Side of an emoji's picture | 4096 pixels |
+| Layouts, and levels of a key, in a Wayland keymap | 4, 8 |
+
+Windows needs Windows 10, version 1703 or newer; fonts are drawn without hinting; what each
+system can't do is said where it is described above.
 
 ## Testing without a screen
 

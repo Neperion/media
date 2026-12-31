@@ -1,0 +1,253 @@
+// A real window on the system the test runs on, through what a program
+// uses (media.nox): opened, drawn in, resized, woken from another thread,
+// its clipboard, cursors, keys, screens and a second window beside it,
+// then the speakers. The same checks on every system.
+//
+//     nox run tests/live_test.nox
+//
+// It needs a desktop, or what stands in for one: `xvfb-run` for X11, a
+// headless Weston for Wayland (see .github/workflows/ci.yml).
+std := import("std.nox");
+using std.prelude;
+media := import("../media.nox");
+Atomic := std.atomic.Value;
+
+static failed: usize = 0;
+static checks: usize = 0;
+
+check := proc(ok: bool, what: Format) {
+    checks += 1;
+    if !ok {
+        println(f"FAILED: {what}");
+        failed += 1;
+    }
+};
+
+// Takes events until `want` finds the one it waits for: five seconds at most.
+seen := proc(win: *mut media.Window, want: proc(e: *media.Event) -> bool) -> bool {
+    until := media.seconds() + 5.0;
+    events: [8]media.Event = undefined;
+    while media.seconds() < until {
+        for e: in win.poll(events mut&[..]) {
+            if want(e) { return true }
+        }
+        _ = std.Stream.blocking().sleep(2_000_000);
+    }
+    return false;
+};
+
+// ---- drawing, sizes and looks
+
+test_window := proc(win: *mut media.Window, pixels: *mut []u32) {
+    size := win.size();
+    // (a console's window is the whole screen)
+    whole := size[0] != 320 or size[1] != 200;
+    check(size[0] > 0 and size[1] > 0, f"a size: {size[0]} x {size[1]}");
+    check(win.scale() > 0.0, f"a scale: {win.scale()}");
+    win.present(pixels[0..320 * 200], 320, 200);
+    // a picture of another size is stretched, or drawn as it is: never read past
+    win.present(pixels[0..64 * 48], 64, 48);
+    win.set_title("Größe 日本"&);
+    win.set_icon(pixels[0..32 * 32], 32, 32);
+    if !whole {
+        win.resize(400, 300);
+        check(seen(win, proc(e: *media.Event) -> bool { return win.size()[0] == 400 and win.size()[1] == 300 }) or win.size()[0] == 400, f"resized: {win.size()[0]} x {win.size()[1]}");
+        win.present(pixels[0..400 * 300], 400, 300);
+        win.set_size_limits([100, 100], [800, 600]);
+        win.set_borderless(true);
+        win.set_borderless(false);
+        win.set_on_top(true);
+        win.set_on_top(false);
+        win.set_opacity(0.5);
+        win.set_opacity(1.0);
+    }
+    win.fullscreen(true);
+    _ = seen(win, proc(e: *media.Event) -> bool { return e* == .resized });
+    now := win.size();
+    check(now[0] > 0 and now[1] > 0, f"the whole screen: {now[0]} x {now[1]}");
+    win.fullscreen(false);
+    win.minimize();
+    win.restore();
+    win.maximize();
+    win.restore();
+    win.flash();
+    testing.keep(win.appearance());
+};
+
+// ---- a wait another thread ends
+
+test_wake := proc(win: *mut media.Window) {
+    // (what the calls before left)
+    events: [8]media.Event = undefined;
+    while win.poll(events mut&[..]).len > 0 { }
+    later := proc(win: *media.Window) {
+        _ = std.Stream.blocking().sleep(100_000_000);
+        win.wake();
+    };
+    start := media.seconds();
+    // (two pointers to one window: `wake` is what other threads may call)
+    t := std.thread.Thread.spawn(std.heap.allocator, later, (win,)).ok orelse std.panic("no thread");
+    woken := false;
+    while !woken and media.seconds() - start < 10.0 {
+        for e: in win.wait(events mut&[..]) {
+            if e* == .woken { woken = true }
+        }
+    }
+    t.join();
+    waited := media.seconds() - start;
+    check(woken and waited < 5.0, f"woken by the other thread after {waited#.2} s");
+    // one place for events: the others are kept for the next call
+    win.wake();
+    one: [1]media.Event = undefined;
+    again := false;
+    for _ in 0..1000 {
+        for e: in win.poll(one mut&[..]) {
+            if e* == .woken { again = true }
+        }
+        if again { break }
+        _ = std.Stream.blocking().sleep(1_000_000);
+    }
+    check(again, "events one at a time");
+};
+
+// ---- the clipboard
+
+test_clipboard := proc(win: *mut media.Window) {
+    a := std.heap.allocator;
+    if win.set_clipboard("hello ünï"&).err => why: {
+        // (a headless Weston has no seat, so no clipboard)
+        println(f"  no clipboard here: {why.describe()}");
+        return;
+    }
+    if win.clipboard(a).ok => got: {
+        if got? => text: {
+            check(text.eq("hello ünï"&), f"the clipboard's text: {text}");
+            a.free(text);
+        } else {
+            println("  no clipboard here: nothing came back");
+            return;
+        }
+    }
+    bytes: *[]u8 = "\x00\x01\xff"&;
+    check(win.set_clipboard_items([media.ClipItem{ .kind = media.TEXT_KIND, .bytes = "both"& }, media.ClipItem{ .kind = "application/x-media-test"&, .bytes = bytes }]&) == .ok, "two kinds at once");
+    kinds := media.ClipKinds{ };
+    _ = win.clipboard_kinds(kinds mut&);
+    check(kinds&.has("application/x-media-test"&) and kinds&.has(media.TEXT_KIND), f"its {kinds.count} kinds");
+    if win.clipboard_data(a, "application/x-media-test"&).ok => got: {
+        if got? => data: {
+            check(data.eq(bytes), "bytes of its own kind");
+            a.free(data);
+        } else {
+            check(false, "nothing of its own kind");
+        }
+    }
+};
+
+// ---- the pointer, the keys, the screens
+
+test_input := proc(win: *mut media.Window, pixels: *[]u32) {
+    shapes: [6]media.Cursor = [.arrow, .text, .hand, .wait, .crosshair, .hidden];
+    for shape: in shapes& { win.set_cursor(shape*) }
+    win.set_cursor(.arrow);
+    testing.keep(win.set_cursor_picture(pixels[0..16 * 16], 16, 16, [8, 8]));
+    // (held only where there is a pointer: a headless Weston has none)
+    win.capture(true);
+    win.capture(false);
+    check(!win*.captured, "the pointer let go");
+    win.text_input(.{ .area = [10, 10, 100, 20] });
+    win.text_input(null);
+    name: [32]u8 = undefined;
+    check(win.key_name(.a, name mut&).len > 0, "a key's name");
+    check(media.super_name().len > 0, "the Windows, Command or Super key's name");
+    if win.key_char(.a, false)? => c: { check(c > 32, f"what the key types: {c}") }
+};
+
+test_screens := proc(win: *mut media.Window) {
+    list: [8]media.Screen = undefined;
+    screens := win.screens(list mut&[..]);
+    check(screens.len > 0, "a screen");
+    for s: in screens {
+        check(s*.bounds[2] > 0 and s*.bounds[3] > 0 and s*.scale > 0.0, f"{s.name()#s}: {s*.bounds[2]} x {s*.bounds[3]}, scale {s*.scale}");
+        check(s*.usable[2] > 0 and s*.usable[2] <= s*.bounds[2] and s*.usable[3] <= s*.bounds[3], "its usable part is inside");
+    }
+    modes: [64]media.DisplayMode = undefined;
+    for m: in win.display_modes(modes mut&[..]) { check(m*.size[0] > 0 and m*.size[1] > 0, "a mode's size") }
+    testing.keep(win.gamepads().len);
+    testing.keep(win.joysticks().len);
+};
+
+// ---- another window
+
+test_second := proc(win: *mut media.Window, pixels: *[]u32) {
+    switch win.open_window(.{ .title = "second"&, .size = [200, 120], .kind = .dialog }) {
+        .ok => other: do {
+            w := other;
+            size := w&.size();
+            check(size[0] == 200 and size[1] == 120, f"the second window: {size[0]} x {size[1]}");
+            w mut&.present(pixels[0..200 * 120], 200, 120);
+            events: [8]media.Event = undefined;
+            _ = w mut&.poll(events mut&[..]);
+            w mut&.close();
+        }
+        // (a console has room for one)
+        .err => why: do { println(f"  no second window here: {why.describe()}") }
+    }
+    events: [8]media.Event = undefined;
+    _ = win.poll(events mut&[..]);
+};
+
+// ---- the system, the speakers
+
+static blocks: Atomic(u32) = .{ .raw = 0 };
+
+test_system := proc() {
+    list: [16]media.Language = undefined;
+    testing.keep(media.languages(list mut&[..]).len);
+    testing.keep(media.power());
+    devices: [16]media.SoundDevice = undefined;
+    found := media.sound_devices(devices mut&[..], false);
+    println(f"  {found.len} speakers");
+    silence := proc(count: *mut Atomic(u32), block: *mut []f32) {
+        for s: in block { s* = 0.0 }
+        _ = count.fetch_add(1, .relaxed);
+    };
+    switch media.Speakers.open(.{ }, blocks mut&, silence) {
+        .ok => speakers: do {
+            s := speakers;
+            until := media.seconds() + 5.0;
+            while blocks&.load(.relaxed) < 3 and media.seconds() < until {
+                _ = std.Stream.blocking().sleep(5_000_000);
+            }
+            check(blocks&.load(.relaxed) >= 3, "the speakers ask for sound");
+            s mut&.close();
+            after := blocks&.load(.relaxed);
+            _ = std.Stream.blocking().sleep(50_000_000);
+            check(blocks&.load(.relaxed) == after, "and no more once closed");
+        }
+        // (a machine without a sound card)
+        .err => why: do { println(f"  no speakers here: {why.describe()}") }
+    }
+};
+
+testing := std.testing;
+
+main := proc() -> i32 {
+    static pixels: [800 * 600]u32 = [0].repeat(800 * 600);
+    for p: in pixels mut&, i: in 0.. { p* = 0xff000000 | u32.truncate(i) }
+    switch media.Window.open(.{ .title = "media's live test"&, .size = [320, 200] }) {
+        .ok => opened: do {
+            win := opened;
+            test_window(win mut&, pixels mut&[..]);
+            test_wake(win mut&);
+            test_clipboard(win mut&);
+            test_input(win mut&, pixels&[..]);
+            test_screens(win mut&);
+            test_second(win mut&, pixels&[..]);
+            win mut&.close();
+        }
+        .err => why: do { check(false, f"no window: {why.describe()}") }
+    }
+    test_system();
+    println(f"live_test: {checks} checks, {failed} failed");
+    return 0 if failed == 0 else 1;
+};

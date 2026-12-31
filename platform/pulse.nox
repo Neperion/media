@@ -97,7 +97,10 @@ Reader := struct {
     bytes: *[]u8,
     at: usize = 0,
     ok: bool = true,
+    depth: u32 = 0,         // the values `skip` is inside of
 };
+
+DEEPEST: u32 = 16;          // (a format holds a list of properties: 3 at most)
 
 Reader.left := proc(this: *Self) -> usize {
     return this*.bytes.len - this*.at;
@@ -164,10 +167,12 @@ Reader.sample_spec := proc(this: *mut Self) -> u32 {
 
 // Steps over one value of whatever kind it is.
 Reader.skip := proc(this: *mut Self) {
-    if !this*.ok or this.left() == 0 {
+    if !this*.ok or this.left() == 0 or this*.depth == DEEPEST {
         this*.ok = false;
         return;
     }
+    this*.depth += 1;
+    defer this*.depth -= 1;
     kind := this*.bytes[this*.at]*;
     switch kind {
         't', 'N' do { _ = this.text() }

@@ -266,7 +266,7 @@ prepare := proc(options: SoundOptions, shared: *mut Shared, input: bool) -> ?Med
         return hresult("no audio device enumerator"&, 0);
     }
     defer release(enumerator);
-    e := enumerator?;
+    e := enumerator? orelse return hresult("no audio device enumerator"&, 0);
     device: ?Object = null;
     if options.device? => words: {
         device = find_device(e, words, flow);
@@ -286,7 +286,7 @@ prepare := proc(options: SoundOptions, shared: *mut Shared, input: bool) -> ?Med
     if activate*(d, IID_IAudioClient&, CLSCTX_ALL, null, client mut&) < 0 {
         return hresult("can't open the sound device"&, 0);
     }
-    c := client?;
+    c := client? orelse return hresult("can't open the sound device"&, 0);
     channels := u16.from(options.channels);
     format := WaveFormat{
         .format_tag = 0xfffe,
@@ -325,7 +325,14 @@ prepare := proc(options: SoundOptions, shared: *mut Shared, input: bool) -> ?Med
     }
     set_event := (*proc.callconv(.C)(this: Object, event: [*mut]u8) -> i32).from(method(c, 13));
     _ = set_event*(c, event);
-    shared* = .{ .client = c, .render_client = render?, .event = event, .frames = frames, .channels = usize.from(channels), .running = .{ .raw = true } };
+    shared* = .{
+        .client = c,
+        .render_client = render? orelse std.unreachable(), // (the call succeeded)
+        .event = event,
+        .frames = frames,
+        .channels = usize.from(channels),
+        .running = .{ .raw = true }
+    };
     return null;
 };
 

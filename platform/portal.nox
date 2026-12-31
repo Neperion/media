@@ -126,8 +126,7 @@ Portal.watch_appearance := proc(this: *mut Self) -> types.Appearance {
     if this*.watching or this*.tried and this*.bus.fd < 0 { return this*.appearance }
     if !this.connect() { return this*.appearance }
     this*.watching = true;
-    matches := ["type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'"&,
-        "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.gnome.desktop.interface'"&];
+    matches := ["type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'"&, "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.gnome.desktop.interface'"&];
     for match: in matches& {
         rule := dbus.Writer{ };
         defer rule mut&.drop();

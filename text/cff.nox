@@ -159,8 +159,14 @@ read_real := proc(b: *[]u8, from: usize, end: usize) -> Result(TextError, (f64, 
                 if negative { v = -v }
                 if exp_sign != 0 {
                     k := exponent * exp_sign;
-                    while k > 0 { v *= 10.0; k -= 1 }
-                    while k < 0 { v /= 10.0; k += 1 }
+                    while k > 0 {
+                        v *= 10.0;
+                        k -= 1;
+                    }
+                    while k < 0 {
+                        v /= 10.0;
+                        k += 1;
+                    }
                 }
                 return (v, p);
             }
@@ -400,7 +406,11 @@ Machine := struct {
     scalars: [MAX_REGIONS]f32 = undefined,  // the regions' scalars of the item variation data in use
     regions: usize = 0,
     scalars_for: u32 = 0xffffffff,          // which item variation data they are of
+    steps: usize = 0,                       // numbers and operators run, subroutines' too
 };
+
+// (subroutines that call others many times each could go on for ever)
+MOST_RUN := 4_000_000;
 
 // The scalars of the regions item variation data `vsindex` blends with.
 Machine.region_scalars := proc(this: *mut Self) -> Result(TextError) {
@@ -503,6 +513,8 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
     s := this*.stack mut&;
     p := start;
     while p < end {
+        this*.steps += 1;
+        if this*.steps > MOST_RUN { return corrupt("a charstring that doesn't end"&) }
         b0 := u32.from(b[p]*);
         p += 1;
         // numbers
@@ -533,37 +545,37 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
         n := this*.n;
         i: usize = 0;
         switch b0 {
-            1, 3, 18, 23 do {          // hstem, vstem, hstemhm, vstemhm
+            1, 3, 18, 23 do { // hstem, vstem, hstemhm, vstemhm
                 i = this.skip_width(n % 2 == 1);
                 this*.stems += u32.from((n - i) / 2);
             }
-            19, 20 do {                // hintmask, cntrmask: (vstems first, then) the mask
+            19, 20 do { // hintmask, cntrmask: (vstems first, then) the mask
                 i = this.skip_width(n % 2 == 1);
                 this*.stems += u32.from((n - i) / 2);
                 p += usize.from((this*.stems + 7) / 8);
             }
-            21 do {                    // rmoveto
+            21 do { // rmoveto
                 i = this.skip_width(n > 2);
                 if n - i < 2 { return corrupt("rmoveto without its operands"&) }
                 try this.move(s[i]*, s[i + 1]*);
             }
-            22 do {                    // hmoveto
+            22 do { // hmoveto
                 i = this.skip_width(n > 1);
                 if n - i < 1 { return corrupt("hmoveto without its operand"&) }
                 try this.move(s[i]*, 0.0);
             }
-            4 do {                     // vmoveto
+            4 do { // vmoveto
                 i = this.skip_width(n > 1);
                 if n - i < 1 { return corrupt("vmoveto without its operand"&) }
                 try this.move(0.0, s[i]*);
             }
-            5 do {                     // rlineto
+            5 do { // rlineto
                 while i + 1 < n {
                     try this.line(s[i]*, s[i + 1]*);
                     i += 2;
                 }
             }
-            6, 7 do {                  // hlineto, vlineto: alternating
+            6, 7 do { // hlineto, vlineto: alternating
                 horizontal := b0 == 6;
                 while i < n {
                     if horizontal { try this.line(s[i]*, 0.0) } else { try this.line(0.0, s[i]*) }
@@ -571,27 +583,27 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
                     i += 1;
                 }
             }
-            8 do {                     // rrcurveto
+            8 do { // rrcurveto
                 while i + 5 < n {
                     try this.curve(s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, s[i + 4]*, s[i + 5]*);
                     i += 6;
                 }
             }
-            24 do {                    // rcurveline
+            24 do { // rcurveline
                 while i + 8 <= n {
                     try this.curve(s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, s[i + 4]*, s[i + 5]*);
                     i += 6;
                 }
                 if i + 2 <= n { try this.line(s[i]*, s[i + 1]*) }
             }
-            25 do {                    // rlinecurve
+            25 do { // rlinecurve
                 while i + 8 <= n {
                     try this.line(s[i]*, s[i + 1]*);
                     i += 2;
                 }
                 if i + 6 <= n { try this.curve(s[i]*, s[i + 1]*, s[i + 2]*, s[i + 3]*, s[i + 4]*, s[i + 5]*) }
             }
-            26, 27 do {                // vvcurveto, hhcurveto
+            26, 27 do { // vvcurveto, hhcurveto
                 f: f32 = 0.0;
                 if n % 2 == 1 {
                     f = s[0]*;
@@ -607,7 +619,7 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
                     i += 4;
                 }
             }
-            30, 31 do {                // vhcurveto, hvcurveto: alternating
+            30, 31 do { // vhcurveto, hvcurveto: alternating
                 horizontal := b0 == 31;
                 while i + 3 < n {
                     last: f32 = s[i + 4]* if n - i == 5 else 0.0;
@@ -620,56 +632,55 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
                     i += 4;
                 }
             }
-            15 do {                    // vsindex (CFF2)
+            15 do { // vsindex (CFF2)
                 if !this*.cff2 or n < 1 { return corrupt("vsindex outside CFF2, or without its operand"&) }
-                this*.vsindex = u32.from(s[n - 1]*) if s[n - 1]* >= 0.0 else 0;
+                this*.vsindex = whole(s[n - 1]*)? orelse 0;
             }
-            16 do {                    // blend (CFF2): the values stay on the stack
+            16 do { // blend (CFF2): the values stay on the stack
                 if !this*.cff2 { return corrupt("blend outside CFF2"&) }
                 try this.blend();
                 continue;
             }
-            10, 29 do {                // callsubr, callgsubr
+            10, 29 do { // callsubr, callgsubr
                 if n < 1 { return corrupt("a subroutine call without its number"&) }
                 subrs := this*.local if b0 == 10 else this*.global;
-                k := i32.from(s[n - 1]*) + subrs.bias();
+                k := whole(s[n - 1]* + f32.from(subrs.bias()))? orelse return corrupt("a subroutine number that can't be one"&);
                 this*.n = n - 1;
-                if k < 0 { return corrupt("a subroutine number below 0"&) }
-                (from:, to:) = try subrs.item(b, u32.from(k));
+                (from:, to:) = try subrs.item(b, k);
                 if try this.run(from, to, depth + 1) { return true }
                 continue;       // the stack is the subroutine's now
             }
-            11 do {                    // return
+            11 do { // return
                 return false;
             }
-            14 do {                    // endchar
+            14 do { // endchar
                 i = this.skip_width(n == 1 or n == 5);
                 if n - i >= 4 { return .{ .unsupported = "accented glyphs made by endchar (seac)"& } }
                 try this.close();
                 this*.n = 0;
                 return true;
             }
-            12 do {                    // two-byte operators: the flexes
+            12 do { // two-byte operators: the flexes
                 if p >= end { return .truncated }
                 b1 := b[p]*;
                 p += 1;
                 switch b1 {
-                    35 do {            // flex
+                    35 do { // flex
                         if n < 13 { return corrupt("flex without its operands"&) }
                         try this.curve(s[0]*, s[1]*, s[2]*, s[3]*, s[4]*, s[5]*);
                         try this.curve(s[6]*, s[7]*, s[8]*, s[9]*, s[10]*, s[11]*);
                     }
-                    34 do {            // hflex
+                    34 do { // hflex
                         if n < 7 { return corrupt("hflex without its operands"&) }
                         try this.curve(s[0]*, 0.0, s[1]*, s[2]*, s[3]*, 0.0);
                         try this.curve(s[4]*, 0.0, s[5]*, -s[2]*, s[6]*, 0.0);
                     }
-                    36 do {            // hflex1
+                    36 do { // hflex1
                         if n < 9 { return corrupt("hflex1 without its operands"&) }
                         try this.curve(s[0]*, s[1]*, s[2]*, s[3]*, s[4]*, 0.0);
                         try this.curve(s[5]*, 0.0, s[6]*, s[7]*, s[8]*, -(s[1]* + s[3]* + s[7]*));
                     }
-                    37 do {            // flex1
+                    37 do { // flex1
                         if n < 11 { return corrupt("flex1 without its operands"&) }
                         dx := s[0]* + s[2]* + s[4]* + s[6]* + s[8]*;
                         dy := s[1]* + s[3]* + s[5]* + s[7]* + s[9]*;
@@ -692,6 +703,13 @@ Machine.run := proc(this: *mut Self, start: usize, end: usize, depth: u32) -> Re
         this*.n = 0;
     }
     return false;
+};
+
+// A number from the stack as a count or an index: null for one below 0 or
+// too large (blends can make any).
+whole := proc(v: f32) -> ?u32 {
+    if !(v >= 0.0 and v < 16777216.0) { return null }
+    return u32.from(v);
 };
 
 absf := proc(v: f32) -> f32 {

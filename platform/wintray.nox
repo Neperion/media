@@ -345,7 +345,9 @@ TrayIcon.build := proc(this: *Self, parent: u32) -> ?Handle {
         }
         flags: u32 = 0;
         if !e*.enabled { flags |= MF_GRAYED }
-        if e*.checked? => on: { if on { flags |= MF_CHECKED } }
+        if e*.checked? => on: {
+            if on { flags |= MF_CHECKED }
+        }
         has_children := false;
         if e*.id != 0 {
             for c: in this*.entries.elems { has_children = has_children or c*.parent == e*.id }

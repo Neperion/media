@@ -57,7 +57,9 @@ Window.open := proc(options: WindowOptions) -> Result(MediaError, Self) {
     if !choice.eq("x11"&) and (choice.eq("wayland"&) or wayland.available()) {
         switch wayland.Window.open(options) {
             .ok => w: do { return Self{ .b = .{ .wayland = w } } }
-            .err => e: do { if choice.eq("wayland"&) { return e } }
+            .err => e: do {
+                if choice.eq("wayland"&) { return e }
+            }
         }
     }
     if choice.eq("kms"&) {
@@ -168,7 +170,9 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
 // Closes the window, with what it holds of the system.
 Window.close := proc(this: *mut Self) {
     switch this*.b {
-        .x11 mut& => w: do { w.close(); }
+        .x11 mut& => w: do {
+            w.close();
+        }
         .wayland mut& => w: do { w.close() }
         .kms mut& => w: do { w.close() }
     }
@@ -196,7 +200,9 @@ Window.files := proc(this: *mut Self) -> types.Files {
 // window has the focus), when it doesn't have it.
 Window.flash := proc(this: *mut Self) {
     switch this*.b {
-        .x11 mut& => w: do { w.flash(); }
+        .x11 mut& => w: do {
+            w.flash();
+        }
         .wayland mut& => w: do { w.flash() }
         .kms mut& => w: do { w.flash() }
     }
@@ -255,7 +261,9 @@ Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
 // listen on D-Bus for this aren't told yet).
 Window.keep_awake := proc(this: *mut Self, on: bool) {
     switch this*.b {
-        .x11 mut& => w: do { w.keep_awake(on); }
+        .x11 mut& => w: do {
+            w.keep_awake(on);
+        }
         .wayland mut& => w: do { w.keep_awake(on) }
         .kms mut& => w: do { w.keep_awake(on) }
     }
@@ -265,7 +273,9 @@ Window.keep_awake := proc(this: *mut Self, on: bool) {
 // brings it back.
 Window.maximize := proc(this: *mut Self) {
     switch this*.b {
-        .x11 mut& => w: do { w.maximize(); }
+        .x11 mut& => w: do {
+            w.maximize();
+        }
         .wayland mut& => w: do { w.maximize() }
         .kms mut& => w: do { w.maximize() }
     }
@@ -274,7 +284,9 @@ Window.maximize := proc(this: *mut Self) {
 // Minimizes (ICCCM's WM_CHANGE_STATE to IconicState).
 Window.minimize := proc(this: *mut Self) {
     switch this*.b {
-        .x11 mut& => w: do { w.minimize(); }
+        .x11 mut& => w: do {
+            w.minimize();
+        }
         .wayland mut& => w: do { w.minimize() }
         .kms mut& => w: do { w.minimize() }
     }
@@ -283,7 +295,9 @@ Window.minimize := proc(this: *mut Self) {
 // Moves the window so that its drawable area's top left is at `x`, `y`.
 Window.move_to := proc(this: *mut Self, x: i32, y: i32) {
     switch this*.b {
-        .x11 mut& => w: do { w.move_to(x, y); }
+        .x11 mut& => w: do {
+            w.move_to(x, y);
+        }
         .wayland mut& => w: do { w.move_to(x, y) }
         .kms mut& => w: do { w.move_to(x, y) }
     }
@@ -343,10 +357,13 @@ Window.position := proc(this: *Self) -> [2]i32 {
 // Shows a picture made on the processor: `pixels` holds `width` x
 // `height` colours, rows from the top, each 0xRRGGBB (the top byte is
 // ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
-// premultiplied). It goes at the window's top left corner.
+// premultiplied). It fills the window: a picture of another size is
+// stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     switch this*.b {
-        .x11 mut& => w: do { w.present(pixels, width, height); }
+        .x11 mut& => w: do {
+            w.present(pixels, width, height);
+        }
         .wayland mut& => w: do { w.present(pixels, width, height) }
         .kms mut& => w: do { w.present(pixels, width, height) }
     }
@@ -365,7 +382,9 @@ Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Res
 // `scaled` window; a `.resized` follows).
 Window.resize := proc(this: *mut Self, width: u32, height: u32) {
     switch this*.b {
-        .x11 mut& => w: do { w.resize(width, height); }
+        .x11 mut& => w: do {
+            w.resize(width, height);
+        }
         .wayland mut& => w: do { w.resize(width, height) }
         .kms mut& => w: do { w.resize(width, height) }
     }
@@ -374,7 +393,9 @@ Window.resize := proc(this: *mut Self, width: u32, height: u32) {
 // Back from minimized or maximized.
 Window.restore := proc(this: *mut Self) {
     switch this*.b {
-        .x11 mut& => w: do { w.restore(); }
+        .x11 mut& => w: do {
+            w.restore();
+        }
         .wayland mut& => w: do { w.restore() }
         .kms mut& => w: do { w.restore() }
     }
@@ -439,7 +460,9 @@ Window.screens := proc(this: *mut Self, out: *mut []types.Screen) -> *mut []type
 // hints, which window managers still read).
 Window.set_borderless := proc(this: *mut Self, on: bool) {
     switch this*.b {
-        .x11 mut& => w: do { w.set_borderless(on); }
+        .x11 mut& => w: do {
+            w.set_borderless(on);
+        }
         .wayland mut& => w: do { w.set_borderless(on) }
         .kms mut& => w: do { w.set_borderless(on) }
     }
@@ -458,7 +481,9 @@ Window.set_clipboard := proc(this: *mut Self, text: *str) -> Result(MediaError) 
 // How the pointer looks over the window (while it isn't captured).
 Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
     switch this*.b {
-        .x11 mut& => w: do { w.set_cursor(shape); }
+        .x11 mut& => w: do {
+            w.set_cursor(shape);
+        }
         .wayland mut& => w: do { w.set_cursor(shape) }
         .kms mut& => w: do { w.set_cursor(shape) }
     }
@@ -469,7 +494,9 @@ Window.set_cursor := proc(this: *mut Self, shape: types.Cursor) {
 // (not premultiplied): _NET_WM_ICON.
 Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     switch this*.b {
-        .x11 mut& => w: do { w.set_icon(pixels, width, height); }
+        .x11 mut& => w: do {
+            w.set_icon(pixels, width, height);
+        }
         .wayland mut& => w: do { w.set_icon(pixels, width, height) }
         .kms mut& => w: do { w.set_icon(pixels, width, height) }
     }
@@ -478,7 +505,9 @@ Window.set_icon := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32
 // Above other windows (true), or among them again.
 Window.set_on_top := proc(this: *mut Self, on: bool) {
     switch this*.b {
-        .x11 mut& => w: do { w.set_on_top(on); }
+        .x11 mut& => w: do {
+            w.set_on_top(on);
+        }
         .wayland mut& => w: do { w.set_on_top(on) }
         .kms mut& => w: do { w.set_on_top(on) }
     }
@@ -488,7 +517,9 @@ Window.set_on_top := proc(this: *mut Self, on: bool) {
 // limit; normal pixels for a `scaled` window).
 Window.set_size_limits := proc(this: *mut Self, min: [2]u32, max: [2]u32) {
     switch this*.b {
-        .x11 mut& => w: do { w.set_size_limits(min, max); }
+        .x11 mut& => w: do {
+            w.set_size_limits(min, max);
+        }
         .wayland mut& => w: do { w.set_size_limits(min, max) }
         .kms mut& => w: do { w.set_size_limits(min, max) }
     }
@@ -518,7 +549,9 @@ Window.size := proc(this: *Self) -> [2]u32 {
 // input on. Without one, text comes from the keys and the layout.
 Window.text_input := proc(this: *mut Self, input: ?types.TextInput) {
     switch this*.b {
-        .x11 mut& => w: do { w.text_input(input); }
+        .x11 mut& => w: do {
+            w.text_input(input);
+        }
         .wayland mut& => w: do { w.text_input(input) }
         .kms mut& => w: do { w.text_input(input) }
     }

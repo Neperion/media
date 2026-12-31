@@ -1,0 +1,60 @@
+// The program that tests/page/window.mjs plays in a page: a picture of
+// two by two pixels over the whole window, its events printed, and a tone
+// after the first click.
+std := import("std.nox");
+using std.prelude;
+media := import("../../media.nox");
+
+App := struct {
+    win: media.Window,
+    speakers: ?media.Speakers = null,
+    volume: f32 = 0.1,
+};
+
+static app: App = undefined;
+
+App.step := proc(this: *mut Self) -> bool {
+    events: [32]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        println(f"{e*}");
+        switch e* {
+            .key => k: do {
+                if k.down and k.key == .c and k.mods.ctrl { _ = this*.win mut&.set_clipboard("copied ünï"&) }
+                if k.down and k.key == .v and k.mods.ctrl { this.paste() }
+                if k.down and k.key == .t { this*.win&.set_title("Größe"&) }
+                if k.down and k.key == .w { this*.win&.wake() }
+            }
+            .button => b: do {
+                if b.down and this*.speakers == null {
+                    this*.speakers = media.Speakers.open(.{ }, this*.volume mut&, proc(volume: *mut f32, block: *mut []f32) {
+                        for s: in block { s* = volume* }
+                    }).ok;
+                }
+            }
+            else { }
+        }
+    }
+    this*.win mut&.present([u32.from(0xff0000), 0x00ff00, 0x0000ff, 0xffffff]&, 2, 2);
+    return true;
+};
+
+App.paste := proc(this: *mut Self) {
+    if this*.win mut&.clipboard(std.heap.allocator).ok => got: {
+        if got? => text: {
+            println(f"pasted: {text}");
+            std.heap.allocator.free(text);
+        }
+    }
+};
+
+main := proc() -> i32 {
+    switch media.Window.open(.{ .title = "media in a page"& }) {
+        .ok => win: do { app = .{ .win = win } }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

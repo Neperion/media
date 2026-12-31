@@ -1,0 +1,54 @@
+// The program of the README's Getting started, built and run as a reader
+// would: in a folder of its own, with a build.nox that names media. It
+// runs until its window is closed, so it is stopped after some seconds;
+// without a screen it is only built. Runs `nox`, or the compiler named as
+// the first argument, in media's folder.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+
+SECONDS := 5;
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    nox: *[]u8 = "nox"&;
+    args := std.process.args();
+    if args.len > 1 {
+        nox = args[1]*;
+    }
+    page := try (*str).parse(try std.fs.read_file(s, a, "README.md"&));
+    from := page.index_of("```nox\nstd :="&)? orelse std.panic("README.md has no whole program");
+    rest := page[from + 7..];
+    program := rest[0..rest.index_of("```"&)? orelse rest.len];
+
+    buffer: [std.os.path_max + 1]u8 = undefined;
+    here := try std.os.current_dir(buffer mut&);
+    tmp := try std.fs.TempDir.create(s, a, "media-readme-"&);
+    defer tmp mut&.drop(s, a);
+    file := try tmp&.join(a, "follow.nox"&);
+    try std.fs.write_file(s, file, program);
+    path := try f"{here#s}".allocate(a);
+    for c: in path.bytes_unchecked() {
+        c* = '/' if c* == '\\' else c*;               // (Windows)
+    }
+    try std.fs.write_file(s, try tmp&.join(a, "build.nox"&), try f"deps := .\{ .media = .\{ .path = \"{path}\" \} \};\n".allocate(a));
+
+    out := try tmp&.join(a, "follow.exe"&);
+    built := try std.process.run(s, a, [nox, "build"&, file, "-o"&, out]&, .{ });
+    if built.term != .{ .exited = 0 } {
+        eprintln(f"README.md's program doesn't build:\n{built.stderr#s}");
+        std.process.exit(1);
+    }
+    if builtin.target.os == .linux and std.os.getenv("DISPLAY"&) == null and std.os.getenv("WAYLAND_DISPLAY"&) == null {
+        println("README.md's program builds (no screen to run it on)");
+        return .ok;
+    }
+    r := try std.process.run(s, a, [out]&, .{ .timeout = SECONDS * std.time.ns_per_s });
+    if !r.timed_out or r.stderr.len > 0 {
+        eprintln(f"README.md's program ended by itself:\n{r.stdout#s}{r.stderr#s}");
+        std.process.exit(1);
+    }
+    println(f"README.md's program builds, and its window stays open");
+    return .ok;
+};

@@ -279,9 +279,27 @@ axis_named := proc(name: *[]u8) -> ?u8 {
 // SDL's button names, as PadButton's numbers.
 button_named := proc(name: *[]u8) -> ?u8 {
     names := [
-        "a"&, "b"&, "x"&, "y"&, "back"&, "guide"&, "start"&, "leftstick"&, "rightstick"&,
-        "leftshoulder"&, "rightshoulder"&, "dpup"&, "dpdown"&, "dpleft"&, "dpright"&,
-        "misc1"&, "touchpad"&, "paddle2"&, "paddle1"&, "paddle4"&, "paddle3"&,
+        "a"&,
+        "b"&,
+        "x"&,
+        "y"&,
+        "back"&,
+        "guide"&,
+        "start"&,
+        "leftstick"&,
+        "rightstick"&,
+        "leftshoulder"&,
+        "rightshoulder"&,
+        "dpup"&,
+        "dpdown"&,
+        "dpleft"&,
+        "dpright"&,
+        "misc1"&,
+        "touchpad"&,
+        "paddle2"&,
+        "paddle1"&,
+        "paddle4"&,
+        "paddle3"&,
     ];
     for n: in names&, i: in 0.. {
         if name.eq(n*) { return u8.truncate(i) }

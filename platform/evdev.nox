@@ -160,8 +160,7 @@ Caps.is_joystick := proc(this: *Self) -> bool {
     if has(this*.props&[..], 6) { return false }            // INPUT_PROP_ACCELEROMETER
     if !this.abs(0) or !this.abs(1) { return false }
     if this.key(0x14b) or this.key(0x140) or this.key(0x145) or this.key(0x110) { return false }   // stylus, pen, finger, mouse
-    return this.key(0x120) or this.key(0x130) or this.key(0x101) or this.abs(3) or this.abs(4) or this.abs(5)
-        or this.abs(6) or this.abs(7) or this.abs(8) or this.abs(9) or this.abs(10);
+    return this.key(0x120) or this.key(0x130) or this.key(0x101) or this.abs(3) or this.abs(4) or this.abs(5) or this.abs(6) or this.abs(7) or this.abs(8) or this.abs(9) or this.abs(10);
 };
 
 Device := struct {
@@ -498,9 +497,15 @@ Evdev.try_open := proc(this: *mut Self, p: *mut pads.Pads, n: u32, claimed: *mut
     auto: [480]u8 = undefined;
     name := caps.name&[0..caps.name_len];
     info := pads.StickInfo{
-        .name = name, .bus = caps.ident[0], .vendor = caps.ident[1], .product = caps.ident[2], .version = caps.ident[3],
+        .name = name,
+        .bus = caps.ident[0],
+        .vendor = caps.ident[1],
+        .product = caps.ident[2],
+        .version = caps.ident[3],
         .guid = mapping.make_guid(caps.ident[0], caps.ident[1], caps.ident[2], caps.ident[3], name, 0, 0),
-        .buttons = d*.buttons, .axes = d*.axes, .hats = d*.hats,
+        .buttons = d*.buttons,
+        .axes = d*.axes,
+        .hats = d*.hats,
         .kind = types.joystick_kind(name, caps&.abs(8), caps&.abs(6) or caps&.abs(7)),
         .auto = d.auto_mapping(caps&, auto mut&[..]),
         .rumble = d*.rumbles,
@@ -695,8 +700,14 @@ Evdev.rumble := proc(this: *mut Self, p: *pads.Pads, pad: PadId, low: f32, high:
         if stick == 0 or d*.stick != stick { continue }
         if !d*.rumbles { return false }
         effect := Effect{
-            .kind = FF_RUMBLE, .id = d*.effect, .direction = 0, .trigger_button = 0, .trigger_interval = 0,
-            .length = u16.from(std.math.clamp(duration, 0.0, 65.0) * 1000.0), .delay = 0, .pad0 = 0,
+            .kind = FF_RUMBLE,
+            .id = d*.effect,
+            .direction = 0,
+            .trigger_button = 0,
+            .trigger_interval = 0,
+            .length = u16.from(std.math.clamp(duration, 0.0, 65.0) * 1000.0),
+            .delay = 0,
+            .pad0 = 0,
             .strong = u16.from(std.math.clamp(low, 0.0, 1.0) * 65535.0),
             .weak = u16.from(std.math.clamp(high, 0.0, 1.0) * 65535.0),
             .rest = [0].repeat(28),
@@ -760,8 +771,17 @@ set_force := proc(d: *mut Device, k: usize, kind: u16, on: bool, strength: f32, 
     }
     if !has(d*.ffs&[..], usize.from(kind)) { return false }
     e := Effect{
-        .kind = kind, .id = d*.forces[k], .direction = 0x4000, .trigger_button = 0, .trigger_interval = 0,
-        .length = 0, .delay = 0, .pad0 = 0, .strong = 0, .weak = 0, .rest = [0].repeat(28),
+        .kind = kind,
+        .id = d*.forces[k],
+        .direction = 0x4000,
+        .trigger_button = 0,
+        .trigger_interval = 0,
+        .length = 0,
+        .delay = 0,
+        .pad0 = 0,
+        .strong = 0,
+        .weak = 0,
+        .rest = [0].repeat(28),
     };
     // (the union after the header: `strong` and `weak` are its first 4 bytes)
     u: [32]u8 = [0].repeat(32);

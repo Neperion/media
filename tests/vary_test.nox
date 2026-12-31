@@ -188,8 +188,7 @@ vary_set := proc(a: Allocator, s: std.Stream, name: *str, ext: *str) -> Result(E
                 check(font.coords[i] == want, f"{name*} {place#s}: axis {i} normalized {font.coords[i]}, HarfBuzz {want}");
             }
         } else if kind == '^' {
-            check(f64.from(font.ascent) == number(w.elems[1]*) and f64.from(-font.descent) == number(w.elems[2]*) and f64.from(font.line_gap) == number(w.elems[3]*),
-                f"{name*} {place#s}: line spacing {font.ascent} {font.descent} {font.line_gap}, HarfBuzz {line#s}");
+            check(f64.from(font.ascent) == number(w.elems[1]*) and f64.from(-font.descent) == number(w.elems[2]*) and f64.from(font.line_gap) == number(w.elems[3]*), f"{name*} {place#s}: line spacing {font.ascent} {font.descent} {font.line_gap}, HarfBuzz {line#s}");
         } else if kind == 'g' {
             g := u32.from(number(w.elems[1]*));
             advance := font&.advance(g);
@@ -203,11 +202,9 @@ vary_set := proc(a: Allocator, s: std.Stream, name: *str, ext: *str) -> Result(E
             defer o mut&.drop(a);
             area := area_of(o&);
             want_area := number(w.elems[3]*);
-            check(near(area, want_area, 0.05 + 0.000001 * (want_area if want_area > 0.0 else -want_area)),
-                f"{name*} {place#s}: glyph {g}'s area {area}, HarfBuzz {want_area}");
+            check(near(area, want_area, 0.05 + 0.000001 * (want_area if want_area > 0.0 else -want_area)), f"{name*} {place#s}: glyph {g}'s area {area}, HarfBuzz {want_area}");
             if o.cmds.len > 0 {
-                box_ok := near(f64.from(o.x_min), number(w.elems[4]*), 0.01) and near(f64.from(o.y_min), number(w.elems[5]*), 0.01)
-                    and near(f64.from(o.x_max), number(w.elems[6]*), 0.01) and near(f64.from(o.y_max), number(w.elems[7]*), 0.01);
+                box_ok := near(f64.from(o.x_min), number(w.elems[4]*), 0.01) and near(f64.from(o.y_min), number(w.elems[5]*), 0.01) and near(f64.from(o.x_max), number(w.elems[6]*), 0.01) and near(f64.from(o.y_max), number(w.elems[7]*), 0.01);
                 check(box_ok, f"{name*} {place#s}: glyph {g}'s box {o.x_min} {o.y_min} {o.x_max} {o.y_max}, HarfBuzz {w.elems[4]*#s} {w.elems[5]*#s} {w.elems[6]*#s} {w.elems[7]*#s}");
             }
             if w.elems.len > 8 {

@@ -1,0 +1,79 @@
+// A picture of another size than the window fills it, on every system the
+// same: what the window shows is read back, on X11 (xcb_get_image) and
+// Windows (GetPixel). (The bare screen: kms_test.nox. A page:
+// page-test.mjs.)
+//
+//     nox run tests/stretch_test.nox
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+builtin := import("builtin");
+media := import("../media.nox");
+
+windows := builtin.target.os == .windows;
+linux := builtin.target.os == .linux;
+
+ImageCookie := struct.ordered { sequence: c.uint };
+ImageReply := struct.ordered { response_type: u8, depth: u8, sequence: u16, length: u32, visual: u32, _pad: [20]u8 };
+
+extern "xcb" xcb_get_image: proc(connection: [*mut]u8, format: u8, drawable: u32, x: i16, y: i16, width: u16, height: u16, planes: u32) -> ImageCookie;
+extern "xcb" xcb_get_image_reply: proc(connection: [*mut]u8, cookie: ImageCookie, failed: ?*mut ?[*mut]u8) -> ?*mut ImageReply;
+extern "xcb" xcb_get_image_data: proc(reply: *ImageReply) -> [*]u32;
+extern free: proc(p: ?[*mut]u8);
+extern "user32" GetDC: proc.callconv(.winapi)(window: ?[*mut]u8) -> ?[*mut]u8;
+extern "user32" ReleaseDC: proc.callconv(.winapi)(window: ?[*mut]u8, dc: ?[*mut]u8) -> i32;
+extern "gdi32" GetPixel: proc.callconv(.winapi)(dc: ?[*mut]u8, x: i32, y: i32) -> u32;
+
+// The colour at a point of the window, 0xRRGGBB; null: can't be read here.
+shown := proc(win: *media.Window, x: u32, y: u32) -> ?u32 {
+    switch win.handle() {
+        .xcb => h: do {
+            if linux {
+                reply := xcb_get_image_reply(h.connection, xcb_get_image(h.connection, 2, h.window, i16.from(x), i16.from(y), 1, 1, 0xffffffff), null)? orelse return null;
+                defer free(([*mut]u8).from(reply));
+                return xcb_get_image_data(reply)[0]* & 0xffffff;
+            }
+        }
+        .win32 => h: do {
+            if windows {
+                dc := GetDC(h.hwnd);
+                defer _ = ReleaseDC(h.hwnd, dc);
+                p := GetPixel(dc, i32.from(x), i32.from(y));            // 0x00BBGGRR
+                return (p & 0xff) << 16 | p & 0xff00 | p >> 16 & 0xff;
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+main := proc() -> Result(std.Error) {
+    win := media.Window.open(.{ .title = "stretch"&, .size = [320, 200] }).ok orelse std.panic("no window");
+    defer win mut&.close();
+    events: [32]media.Event = undefined;
+    // (until the desktop has shown it)
+    for _ in 0..50 {
+        _ = win mut&.poll(events mut&[..]);
+        win mut&.present([u32.from(0)]&, 1, 1);
+        try std.Stream.blocking().sleep(5_000_000);
+    }
+    // two by two: each colour a quarter of the window
+    colours := [u32.from(0xff0000), 0x00ff00, 0x0000ff, 0xffffff];
+    win mut&.present(colours&, 2, 2);
+    failed := 0;
+    for (x:, y:) in [([u32.from(5), 5]), ([u32.from(150), 90]), ([u32.from(315), 5]), ([u32.from(170), 90]), ([u32.from(5), 195]), ([u32.from(150), 110]), ([u32.from(315), 195])] {
+        want := colours[usize.from(x / 160 + y / 100 * 2)];
+        got := shown(win&, x, y);
+        if got == null {
+            println("stretch_test: this window can't be read back");
+            return .ok;
+        }
+        if got? != want {
+            println(f"FAILED: at {x}, {y}: {got?#06x}, not {want#06x}");
+            failed += 1;
+        }
+    }
+    if failed > 0 { std.process.exit(1) }
+    println("stretch_test: the picture fills the window");
+    return .ok;
+};

@@ -75,6 +75,7 @@ Pads := struct {
 };
 
 Pads.push := proc(this: *mut Self, e: Event) {
+    if types.joined(this*.queue mut&[..], this*.head, this*.queued, e) { return }
     if this*.queued == QUEUE {
         return;                 // full: the program hasn't polled for long
     }

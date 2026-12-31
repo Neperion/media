@@ -18,7 +18,7 @@ Game := struct {
 //# step
 // One frame of the game. False ends it.
 Game.step := proc(this: *mut Self) -> bool {
-//# events
+    //# events
     events: [64]media.Event = undefined;
     for e: in this*.win mut&.poll(events mut&[..]) {
         switch e* {
@@ -29,9 +29,9 @@ Game.step := proc(this: *mut Self) -> bool {
             else { }
         }
     }
-//#
+    //#
 
-//# draw
+    //# draw
     // the sky, darker at the top
     for y: in 0..HEIGHT {
         shade := u32.from(y * 60 / HEIGHT);
@@ -40,7 +40,7 @@ Game.step := proc(this: *mut Self) -> bool {
         }
     }
     this*.win mut&.present(pixels&[..], u32.from(WIDTH), u32.from(HEIGHT));
-//#
+    //#
     return true;
 };
 //#

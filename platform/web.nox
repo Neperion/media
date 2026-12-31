@@ -401,6 +401,11 @@ Window.handle := proc(this: *Self) -> WindowHandle {
     return .{ .canvas = this*.id };
 };
 
+// Shows a picture made on the processor: `pixels` holds `width` x
+// `height` colours, rows from the top, each 0xRRGGBB (the top byte is
+// ignored, but for a WindowOptions.transparent window: then 0xAARRGGBB,
+// premultiplied). It fills the window: a picture of another size is
+// stretched to it.
 Window.present := proc(this: *mut Self, pixels: *[]u32, width: u32, height: u32) {
     std.assert(u64.from(pixels.len) >= u64.from(width) * u64.from(height));
     media_window_present(this*.id, pixels.ptr, width, height);
@@ -476,8 +481,11 @@ Window.read_pads := proc(this: *mut Self) {
                 text := name&[0..usize.from(len)];
                 standard := media_pad_standard(u32.from(index));
                 info := pads.StickInfo{
-                    .name = text, .vendor = u16.from(ids >> 16), .product = u16.from(ids & 0xffff),
-                    .buttons = usize.from(r[2]), .axes = usize.from(r[3]),
+                    .name = text,
+                    .vendor = u16.from(ids >> 16),
+                    .product = u16.from(ids & 0xffff),
+                    .buttons = usize.from(r[2]),
+                    .axes = usize.from(r[3]),
                     .kind = .gamepad if standard else types.joystick_kind(text, false, false),
                     .rumble = media_pad_can_rumble(u32.from(index)),
                 };
@@ -509,12 +517,17 @@ Window.joysticks := proc(this: *Self) -> *[]types.Joystick {
 
 // Force feedback: not on a page (the Gamepad API has none).
 Window.force := proc(this: *mut Self, joystick: types.JoystickId, force: types.Force) -> bool {
-    _ = this; _ = joystick; _ = force;
+    _ = this;
+    _ = joystick;
+    _ = force;
     return false;
 };
 
 Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength: f32, gain: f32) -> bool {
-    _ = this; _ = joystick; _ = strength; _ = gain;
+    _ = this;
+    _ = joystick;
+    _ = strength;
+    _ = gain;
     return false;
 };
 
@@ -522,7 +535,8 @@ Window.autocenter := proc(this: *mut Self, joystick: types.JoystickId, strength:
 // them with, so none are taken; the browser's standard layout makes the
 // gamepads.
 Window.add_mappings := proc(this: *mut Self, text: *[]u8) -> usize {
-    _ = this; _ = text;
+    _ = this;
+    _ = text;
     return 0;
 };
 
@@ -550,22 +564,35 @@ Window.rumble_triggers := proc(this: *mut Self, pad: types.PadId, left: f32, rig
 
 // Not in a page yet (the Gamepad API has no such thing; WebHID could).
 Window.rumble_hd := proc(this: *mut Self, pad: types.PadId, side: u32, bands: [4]f32, duration: f32) -> bool {
-    _ = this; _ = pad; _ = side; _ = bands; _ = duration;
+    _ = this;
+    _ = pad;
+    _ = side;
+    _ = bands;
+    _ = duration;
     return false;
 };
 
 Window.pad_light := proc(this: *mut Self, pad: types.PadId, r: u8, g: u8, b: u8) -> bool {
-    _ = this; _ = pad; _ = r; _ = g; _ = b;
+    _ = this;
+    _ = pad;
+    _ = r;
+    _ = g;
+    _ = b;
     return false;
 };
 
 Window.pad_player := proc(this: *mut Self, pad: types.PadId, n: u8) -> bool {
-    _ = this; _ = pad; _ = n;
+    _ = this;
+    _ = pad;
+    _ = n;
     return false;
 };
 
 Window.trigger_effect := proc(this: *mut Self, pad: types.PadId, which: usize, effect: types.TriggerEffect) -> bool {
-    _ = this; _ = pad; _ = which; _ = effect;
+    _ = this;
+    _ = pad;
+    _ = which;
+    _ = effect;
     return false;
 };
 
@@ -721,8 +748,7 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
 // (`flags`: 1 high contrast, 2 reduce motion)
 look_of := proc(known: f64, dark: f64, accent: f64, flags: f64, text_scale: f64) -> types.Appearance {
     bits := u32.from(std.math.clamp(flags, 0.0, 3.0));
-    return .{ .known = known != 0.0, .dark = dark != 0.0, .accent = null if accent < 0.0 else u32.from(accent), .high_contrast = bits & 1 != 0,
-        .reduce_motion = bits & 2 != 0, .text_scale = f32.from(std.math.clamp(text_scale, 0.5, 4.0)) };
+    return .{ .known = known != 0.0, .dark = dark != 0.0, .accent = null if accent < 0.0 else u32.from(accent), .high_contrast = bits & 1 != 0, .reduce_motion = bits & 2 != 0, .text_scale = f32.from(std.math.clamp(text_scale, 0.5, 4.0)) };
 };
 
 // How the page should look (CSS's prefers-color-scheme and
@@ -789,7 +815,9 @@ Window.wake := proc(this: *Self) {
 
 // A page has no files to watch: false.
 Window.watch_fd := proc(this: *mut Self, fd: i32, on: bool) -> bool {
-    _ = this; _ = fd; _ = on;
+    _ = this;
+    _ = fd;
+    _ = on;
     return false;
 };
 
@@ -845,9 +873,14 @@ decode := proc(r: *[10]f64) -> ?Event {
             flags := u8.from(std.math.clamp(r*[8], 0.0, 7.0));
             return Event{ .pen = .{
                 .phase = phases[usize.from(std.math.clamp(r*[1], 0.0, 5.0))],
-                .x = f32.from(r*[2]), .y = f32.from(r*[3]), .pressure = f32.from(r*[4]),
-                .tilt = [f32.from(r*[5]), f32.from(r*[6])], .twist = f32.from(r*[7]),
-                .eraser = flags & 1 != 0, .buttons = flags >> 1, .id = u32.from(std.math.max(r*[9], 0.0)),
+                .x = f32.from(r*[2]),
+                .y = f32.from(r*[3]),
+                .pressure = f32.from(r*[4]),
+                .tilt = [f32.from(r*[5]), f32.from(r*[6])],
+                .twist = f32.from(r*[7]),
+                .eraser = flags & 1 != 0,
+                .buttons = flags >> 1,
+                .id = u32.from(std.math.max(r*[9], 0.0)),
             } };
         }
         else { return null }

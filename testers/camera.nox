@@ -232,8 +232,7 @@ App.show := proc(this: *Self, c: *Canvas, x0: f32, y0: f32, z: f32) {
             if this*.mirrored { sx = iw - 1 - sx }
             sx2 := std.math.min(sx + 1, iw - 1);
             // the mean of four, channel by channel in one go
-            m := ((a[usize.from(sx)]* >> 2) & 0x3f3f3f) + ((a[usize.from(sx2)]* >> 2) & 0x3f3f3f)
-                + ((b[usize.from(sx)]* >> 2) & 0x3f3f3f) + ((b[usize.from(sx2)]* >> 2) & 0x3f3f3f);
+            m := ((a[usize.from(sx)]* >> 2) & 0x3f3f3f) + ((a[usize.from(sx2)]* >> 2) & 0x3f3f3f) + ((b[usize.from(sx)]* >> 2) & 0x3f3f3f) + ((b[usize.from(sx2)]* >> 2) & 0x3f3f3f);
             line[usize.from(x)]* = m;
         }
     }

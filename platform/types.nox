@@ -5,6 +5,8 @@ std := import("std.nox");
 using std.prelude;
 
 export {
+    stretch,
+    joined,
     Key,
     Button,
     Mods,
@@ -110,30 +112,124 @@ export {
 // `Key.from(n)`, and a `switch` on a key needs an `else`.
 Key := union.open(u16) {
     unknown: = 0,
-    a: = 4, b: = 5, c: = 6, d: = 7, e: = 8, f: = 9, g: = 10, h: = 11,
-    i: = 12, j: = 13, k: = 14, l: = 15, m: = 16, n: = 17, o: = 18, p: = 19,
-    q: = 20, r: = 21, s: = 22, t: = 23, u: = 24, v: = 25, w: = 26, x: = 27,
-    y: = 28, z: = 29,
-    n1: = 30, n2: = 31, n3: = 32, n4: = 33, n5: = 34, n6: = 35, n7: = 36,
-    n8: = 37, n9: = 38, n0: = 39,
-    enter: = 40, escape: = 41, backspace: = 42, tab: = 43, space: = 44,
-    minus: = 45, equals: = 46, left_bracket: = 47, right_bracket: = 48,
-    backslash: = 49, semicolon: = 51, apostrophe: = 52, grave: = 53,
-    comma: = 54, period: = 55, slash: = 56, caps_lock: = 57,
-    f1: = 58, f2: = 59, f3: = 60, f4: = 61, f5: = 62, f6: = 63, f7: = 64,
-    f8: = 65, f9: = 66, f10: = 67, f11: = 68, f12: = 69,
-    print_screen: = 70, scroll_lock: = 71, pause: = 72, insert: = 73,
-    home: = 74, page_up: = 75, delete: = 76, end: = 77, page_down: = 78,
-    right: = 79, left: = 80, down: = 81, up: = 82,
-    num_lock: = 83, kp_divide: = 84, kp_multiply: = 85, kp_minus: = 86,
-    kp_plus: = 87, kp_enter: = 88, kp_1: = 89, kp_2: = 90, kp_3: = 91,
-    kp_4: = 92, kp_5: = 93, kp_6: = 94, kp_7: = 95, kp_8: = 96, kp_9: = 97,
-    kp_0: = 98, kp_period: = 99, non_us_backslash: = 100, menu: = 101,
+    a: = 4,
+    b: = 5,
+    c: = 6,
+    d: = 7,
+    e: = 8,
+    f: = 9,
+    g: = 10,
+    h: = 11,
+    i: = 12,
+    j: = 13,
+    k: = 14,
+    l: = 15,
+    m: = 16,
+    n: = 17,
+    o: = 18,
+    p: = 19,
+    q: = 20,
+    r: = 21,
+    s: = 22,
+    t: = 23,
+    u: = 24,
+    v: = 25,
+    w: = 26,
+    x: = 27,
+    y: = 28,
+    z: = 29,
+    n1: = 30,
+    n2: = 31,
+    n3: = 32,
+    n4: = 33,
+    n5: = 34,
+    n6: = 35,
+    n7: = 36,
+    n8: = 37,
+    n9: = 38,
+    n0: = 39,
+    enter: = 40,
+    escape: = 41,
+    backspace: = 42,
+    tab: = 43,
+    space: = 44,
+    minus: = 45,
+    equals: = 46,
+    left_bracket: = 47,
+    right_bracket: = 48,
+    backslash: = 49,
+    semicolon: = 51,
+    apostrophe: = 52,
+    grave: = 53,
+    comma: = 54,
+    period: = 55,
+    slash: = 56,
+    caps_lock: = 57,
+    f1: = 58,
+    f2: = 59,
+    f3: = 60,
+    f4: = 61,
+    f5: = 62,
+    f6: = 63,
+    f7: = 64,
+    f8: = 65,
+    f9: = 66,
+    f10: = 67,
+    f11: = 68,
+    f12: = 69,
+    print_screen: = 70,
+    scroll_lock: = 71,
+    pause: = 72,
+    insert: = 73,
+    home: = 74,
+    page_up: = 75,
+    delete: = 76,
+    end: = 77,
+    page_down: = 78,
+    right: = 79,
+    left: = 80,
+    down: = 81,
+    up: = 82,
+    num_lock: = 83,
+    kp_divide: = 84,
+    kp_multiply: = 85,
+    kp_minus: = 86,
+    kp_plus: = 87,
+    kp_enter: = 88,
+    kp_1: = 89,
+    kp_2: = 90,
+    kp_3: = 91,
+    kp_4: = 92,
+    kp_5: = 93,
+    kp_6: = 94,
+    kp_7: = 95,
+    kp_8: = 96,
+    kp_9: = 97,
+    kp_0: = 98,
+    kp_period: = 99,
+    non_us_backslash: = 100,
+    menu: = 101,
     kp_equals: = 103,
-    f13: = 104, f14: = 105, f15: = 106, f16: = 107, f17: = 108, f18: = 109,
-    f19: = 110, f20: = 111, f21: = 112, f22: = 113, f23: = 114, f24: = 115,
-    left_ctrl: = 224, left_shift: = 225, left_alt: = 226, left_super: = 227,
-    right_ctrl: = 228, right_shift: = 229, right_alt: = 230, right_super: = 231,
+    f13: = 104,
+    f14: = 105,
+    f15: = 106,
+    f16: = 107,
+    f17: = 108,
+    f18: = 109,
+    f19: = 110,
+    f20: = 111,
+    f21: = 112,
+    f22: = 113,
+    f23: = 114,
+    f24: = 115,
+    left_ctrl: = 224,
+    left_shift: = 225,
+    left_alt: = 226,
+    left_super: = 227,
+    right_ctrl: = 228,
+    right_shift: = 229,
+    right_alt: = 230,
+    right_super: = 231,
 };
 
 // Mouse buttons (SDL's numbers).
@@ -273,11 +369,21 @@ PadId := u32;
 // the bottom face button (Xbox A, PlayStation cross, Nintendo B), `.east`
 // the right one, and so on.
 PadButton := union.open(u8) {
-    south: = 0, east: = 1, west: = 2, north: = 3,
-    back: = 4, guide: = 5, start: = 6,
-    left_stick: = 7, right_stick: = 8,
-    left_shoulder: = 9, right_shoulder: = 10,
-    dpad_up: = 11, dpad_down: = 12, dpad_left: = 13, dpad_right: = 14,
+    south: = 0,
+    east: = 1,
+    west: = 2,
+    north: = 3,
+    back: = 4,
+    guide: = 5,
+    start: = 6,
+    left_stick: = 7,
+    right_stick: = 8,
+    left_shoulder: = 9,
+    right_shoulder: = 10,
+    dpad_up: = 11,
+    dpad_down: = 12,
+    dpad_left: = 13,
+    dpad_right: = 14,
     misc: = 15,             // Xbox share, Nintendo capture, DualSense mute
     touchpad: = 16,         // a PlayStation pad's touchpad, pressed
     left_paddle: = 17,      // the back buttons (Xbox Elite P3 and P1,
@@ -289,8 +395,12 @@ PAD_BUTTONS := 21;
 
 // Sticks from -1 to 1 (x to the right, y down), triggers from 0 to 1.
 PadAxis := union.open(u8) {
-    left_x: = 0, left_y: = 1, right_x: = 2, right_y: = 3,
-    left_trigger: = 4, right_trigger: = 5,
+    left_x: = 0,
+    left_y: = 1,
+    right_x: = 2,
+    right_y: = 3,
+    left_trigger: = 4,
+    right_trigger: = 5,
 };
 PAD_AXES := 6;
 
@@ -472,20 +582,20 @@ label_of := proc(kind: PadKind, button: PadButton) -> *str {
 // name (a system that gives neither: `.other`).
 pad_kind := proc(vendor: u16, product: u16, name: *[]u8) -> PadKind {
     switch vendor {
-        0x045e do {                     // Microsoft
+        0x045e do { // Microsoft
             switch product {
                 0x028e, 0x028f, 0x0291, 0x02a0, 0x02a1, 0x0719 do { return .xbox_360 }
                 else { return .xbox }
             }
         }
-        0x054c do {                     // Sony
+        0x054c do { // Sony
             switch product {
                 0x0268 do { return .ps3 }
                 0x0ce6, 0x0df2 do { return .ps5 }
                 else { return .ps4 }
             }
         }
-        0x057e do {                     // Nintendo
+        0x057e do { // Nintendo
             switch product {
                 0x2006 do { return .joycon_left }
                 0x2007 do { return .joycon_right }
@@ -760,6 +870,80 @@ Event := union {
     pen: PenEvent,          // a pen came near, touched, moved, pressed a button, or left
 };
 
+// `pixels` (`width` x `height`) stretched over `to` (`w` x `h`): the nearest
+// pixel for each.
+// Internal.
+stretch := proc(pixels: *[]u32, width: u32, height: u32, to: *mut []u32, w: u32, h: u32) {
+    for y: in 0..usize.from(h) {
+        from := y * usize.from(height) / usize.from(h) * usize.from(width);
+        row := to[y * usize.from(w)..(y + 1) * usize.from(w)];
+        for p: in row, x: in 0.. { p* = pixels[from + x * usize.from(width) / usize.from(w)]* }
+    }
+};
+
+// Whether `e` went into an event that a program hasn't looked at yet, when
+// a queue of them (`count` from `first` on, going round) is half full: one
+// more move of the same pointer, finger, pen, stick or trigger is added to
+// the last one. A program that stalls (loading, say) then finds where they
+// went, and room is left for the presses and releases. Called by each
+// backend before it queues an event.
+// Internal.
+joined := proc(queue: *mut []Event, first: usize, count: usize, e: Event) -> bool {
+    if count <= queue.len / 2 { return false }
+    // (fingers and sticks take turns, so not only the last one)
+    for back: in 1..std.math.min(count, 16) + 1 {
+        was := queue[(first + count - back) % queue.len];
+        switch e {
+            .motion => m: do {
+                if was*.motion mut& => w: {
+                    if w*.source == m.source {
+                        w* = .{ .x = m.x, .y = m.y, .dx = w*.dx + m.dx, .dy = w*.dy + m.dy, .source = m.source };
+                        return true;
+                    }
+                }
+            }
+            .finger => f: do {
+                if was*.finger mut& => w: {
+                    if w*.id == f.id {
+                        if w*.phase != .moved or f.phase != .moved { return false }
+                        w* = f;
+                        return true;
+                    }
+                }
+            }
+            .pen => p: do {
+                if was*.pen mut& => w: {
+                    if w*.id == p.id {
+                        if w*.phase != .moved or p.phase != .moved { return false }
+                        w* = p;
+                        return true;
+                    }
+                }
+            }
+            .pad_axis => a: do {
+                if was*.pad_axis mut& => w: {
+                    if w*.pad == a.pad and w*.axis == a.axis {
+                        w*.value = a.value;
+                        return true;
+                    }
+                }
+            }
+            .joystick_axis => a: do {
+                if was*.joystick_axis mut& => w: {
+                    if w*.joystick == a.joystick and w*.axis == a.axis {
+                        w*.value = a.value;
+                        return true;
+                    }
+                }
+            }
+            else { return false }
+        }
+        // (a press is where the pointer was: nothing moves past it)
+        if was* == .button or was* == .key or was* == .pad_button or was* == .joystick_button { return false }
+    }
+    return false;
+};
+
 // A part of a window that acts as a frame would (`Window.set_drag_areas`):
 // a press there moves the window (`edges` 0; a double click maximizes
 // it), or resizes it by those edges (`EDGE_TOP | EDGE_LEFT`: the top
@@ -816,8 +1000,7 @@ Appearance := struct {
 // Whether two looks are the same in all they say.
 Appearance.same := proc(this: *Self, other: Self) -> bool {
     o := other;
-    return this*.dark == o.dark and this*.known == o.known and this*.accent == o.accent and this*.high_contrast == o.high_contrast and
-        this*.reduce_motion == o.reduce_motion and this*.text_scale == o.text_scale;
+    return this*.dark == o.dark and this*.known == o.known and this*.accent == o.accent and this*.high_contrast == o.high_contrast and this*.reduce_motion == o.reduce_motion and this*.text_scale == o.text_scale;
 };
 
 // Where the computer's power comes from: `media.power()`.
@@ -1004,7 +1187,12 @@ key_name := proc(key: Key, typed: ?u32, out: *mut [32]u8) -> *str {
         else { }
     }
     if special? => text: {
-        for b: in text { if n < out*.len { out*[n] = b*; n += 1 } }
+        for b: in text {
+            if n < out*.len {
+                out*[n] = b*;
+                n += 1;
+            }
+        }
         return (*str).from_unchecked(out[0..n]);
     }
     if name.len == 0 {
@@ -1017,7 +1205,10 @@ key_name := proc(key: Key, typed: ?u32, out: *mut [32]u8) -> *str {
     // "left_shift" -> "Left Shift", "kp_enter" -> "Keypad Enter"
     from: usize = 0;
     if name.len > 3 and name[0..3].eq("kp_"&) {
-        for b: in "Keypad "& { out*[n] = b*; n += 1 }
+        for b: in "Keypad "& {
+            out*[n] = b*;
+            n += 1;
+        }
         from = 3;
     }
     start := true;

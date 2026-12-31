@@ -704,10 +704,18 @@ main := proc() -> i32 {
             app.langs[app.langs_len + 1] = ' ';
             app.langs_len += 2;
         }
-        for b: in tag { if app.langs_len < app.langs.len { app.langs[app.langs_len] = b*; app.langs_len += 1 } }
+        for b: in tag {
+            if app.langs_len < app.langs.len {
+                app.langs[app.langs_len] = b*;
+                app.langs_len += 1;
+            }
+        }
     }
     if app.langs_len == 0 {
-        for b: in "not said"& { app.langs[app.langs_len] = b*; app.langs_len += 1 }
+        for b: in "not said"& {
+            app.langs[app.langs_len] = b*;
+            app.langs_len += 1;
+        }
     }
     media.run(app mut&, App.step);
     return 0;

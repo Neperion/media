@@ -182,7 +182,7 @@ Fonts.choose := proc(this: *mut Self, f: Font, code: u32) -> Chosen {
 Other.read := proc(this: *mut Self, a: Allocator) -> ?*text.Font {
     if !this*.tried {
         this*.tried = true;
-        if builtin.target.arch != .wasm32 {     // (a page has no system fonts)
+        if builtin.target.arch != .wasm32 { // (a page has no system fonts)
             s := std.Stream.blocking();
             file := std.fs.File.open(s, this*.path).ok orelse return null;
             defer file.close(s);
@@ -516,8 +516,7 @@ Canvas.line := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32,
 };
 
 Canvas.triangle := proc(this: *Self, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, color: Color) {
-    this.shape(minf(x0, minf(x1, x2)), minf(y0, minf(y1, y2)), maxf(x0, maxf(x1, x2)), maxf(y0, maxf(y1, y2)),
-        proc(x: f32, y: f32) -> f32 { return sd_triangle(x, y, x0, y0, x1, y1, x2, y2) }, color);
+    this.shape(minf(x0, minf(x1, x2)), minf(y0, minf(y1, y2)), maxf(x0, maxf(x1, x2)), maxf(y0, maxf(y1, y2)), proc(x: f32, y: f32) -> f32 { return sd_triangle(x, y, x0, y0, x1, y1, x2, y2) }, color);
 };
 
 // An arc of a circle, `width` wide, from angle a0 to a1 (radians, 0 to the
@@ -572,7 +571,9 @@ Canvas.measure := proc(this: *Self, size: f32, font: Font, s: *[]u8) -> f32 {
         (code:, n:) = text.next_char(s, i);
         i += n;
         c := this*.fonts.choose(font, code);
-        if last? => l: { if l.id == c.id { total += c.font.kerning(l.gid, c.gid) * c.font.scale(size) } }
+        if last? => l: {
+            if l.id == c.id { total += c.font.kerning(l.gid, c.gid) * c.font.scale(size) }
+        }
         total += c.font.advance(c.gid) * c.font.scale(size);
         last = c;
     }
@@ -593,7 +594,9 @@ Canvas.bytes := proc(this: *Self, x: f32, baseline: f32, size: f32, font: Font, 
         i += n;
         c := fonts.choose(font, code);
         sc := c.font.scale(px);
-        if last? => l: { if l.id == c.id { pen += c.font.kerning(l.gid, c.gid) * sc } }
+        if last? => l: {
+            if l.id == c.id { pen += c.font.kerning(l.gid, c.gid) * sc }
+        }
         last = c;
         if !c.color or !this.emoji(c, px, pen, base, color) { this.outline(c, px, pen, base, color) }
         pen += c.font.advance(c.gid) * sc;
@@ -605,8 +608,10 @@ Canvas.bytes := proc(this: *Self, x: f32, baseline: f32, size: f32, font: Font, 
 Canvas.covered := proc(this: *Self, gx: i32, gy: i32, w: u16, h: u16) -> Area {
     clip := this*.clip;
     return .{
-        .x0 = std.math.max(gx, clip.x0), .y0 = std.math.max(gy, clip.y0),
-        .x1 = std.math.min(gx + i32.from(w), clip.x1), .y1 = std.math.min(gy + i32.from(h), clip.y1),
+        .x0 = std.math.max(gx, clip.x0),
+        .y0 = std.math.max(gy, clip.y0),
+        .x1 = std.math.min(gx + i32.from(w), clip.x1),
+        .y1 = std.math.min(gy + i32.from(h), clip.y1),
     };
 };
 

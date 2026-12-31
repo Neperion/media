@@ -44,8 +44,7 @@ conversions := proc() {
     check(frames.rgb_of(81, 90, 240) == 0xffff0000, f"red");
     check(frames.rgb_of(0, 128, 128) == 0xff000000 and frames.rgb_of(255, 128, 128) == 0xffffffff, "clamped");
     // YUYV: two pixels share U and V; rows `stride` apart
-    src: [24]u8 = [16, 128, 235, 128, 81, 90, 81, 240, 0, 0, 0, 0,
-                   235, 128, 16, 128, 126, 128, 126, 128, 9, 9, 9, 9];
+    src: [24]u8 = [16, 128, 235, 128, 81, 90, 81, 240, 0, 0, 0, 0, 235, 128, 16, 128, 126, 128, 126, 128, 9, 9, 9, 9];
     out: [8]u32 = [0].repeat(8);
     check(frames.yuyv(src&[0..], 4, 2, 12, out mut&[0..]), "yuyv");
     check(out[0] == 0xff000000 and out[1] == 0xffffffff, "yuyv pair");

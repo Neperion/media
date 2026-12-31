@@ -157,7 +157,7 @@ input := proc(d: *mut Device, report: *[]u8, now: f64, into: *mut Reading) -> bo
 state := proc(d: *Device, r: *[]u8, into: *mut Reading) {
     battery := r[2]*;
     into*.has_battery = true;
-    into*.battery = f32.from(battery >> 5) / 4.0;
+    into*.battery = std.math.min(f32.from(battery >> 5) / 4.0, 1.0);
     into*.charging = battery & 0x10 != 0;
     right := r[3]*;
     shared := r[4]*;

@@ -105,23 +105,41 @@ tag := proc(s: *str) -> u32 {
 Want := struct { name: *str, mask: u32, whole: bool = false };    // whole: (Indic) reaching past syllables
 
 SUBSTITUTIONS := [
-    Want{ .name = "ccmp"&, .mask = GLOBAL }, Want{ .name = "locl"&, .mask = GLOBAL },
-    Want{ .name = "isol"&, .mask = ISOL }, Want{ .name = "fina"&, .mask = FINA }, Want{ .name = "fin2"&, .mask = FINA },
-    Want{ .name = "fin3"&, .mask = FINA }, Want{ .name = "medi"&, .mask = MEDI }, Want{ .name = "med2"&, .mask = MEDI },
+    Want{ .name = "ccmp"&, .mask = GLOBAL },
+    Want{ .name = "locl"&, .mask = GLOBAL },
+    Want{ .name = "isol"&, .mask = ISOL },
+    Want{ .name = "fina"&, .mask = FINA },
+    Want{ .name = "fin2"&, .mask = FINA },
+    Want{ .name = "fin3"&, .mask = FINA },
+    Want{ .name = "medi"&, .mask = MEDI },
+    Want{ .name = "med2"&, .mask = MEDI },
     Want{ .name = "init"&, .mask = INIT },
-    Want{ .name = "nukt"&, .mask = GLOBAL }, Want{ .name = "akhn"&, .mask = GLOBAL }, Want{ .name = "rphf"&, .mask = GLOBAL },
-    Want{ .name = "blwf"&, .mask = GLOBAL }, Want{ .name = "half"&, .mask = GLOBAL }, Want{ .name = "pstf"&, .mask = GLOBAL },
-    Want{ .name = "vatu"&, .mask = GLOBAL }, Want{ .name = "cjct"&, .mask = GLOBAL }, Want{ .name = "pres"&, .mask = GLOBAL },
-    Want{ .name = "abvs"&, .mask = GLOBAL }, Want{ .name = "blws"&, .mask = GLOBAL }, Want{ .name = "psts"&, .mask = GLOBAL },
+    Want{ .name = "nukt"&, .mask = GLOBAL },
+    Want{ .name = "akhn"&, .mask = GLOBAL },
+    Want{ .name = "rphf"&, .mask = GLOBAL },
+    Want{ .name = "blwf"&, .mask = GLOBAL },
+    Want{ .name = "half"&, .mask = GLOBAL },
+    Want{ .name = "pstf"&, .mask = GLOBAL },
+    Want{ .name = "vatu"&, .mask = GLOBAL },
+    Want{ .name = "cjct"&, .mask = GLOBAL },
+    Want{ .name = "pres"&, .mask = GLOBAL },
+    Want{ .name = "abvs"&, .mask = GLOBAL },
+    Want{ .name = "blws"&, .mask = GLOBAL },
+    Want{ .name = "psts"&, .mask = GLOBAL },
     Want{ .name = "haln"&, .mask = GLOBAL },
-    Want{ .name = "rlig"&, .mask = GLOBAL }, Want{ .name = "rclt"&, .mask = GLOBAL }, Want{ .name = "calt"&, .mask = GLOBAL },
+    Want{ .name = "rlig"&, .mask = GLOBAL },
+    Want{ .name = "rclt"&, .mask = GLOBAL },
+    Want{ .name = "calt"&, .mask = GLOBAL },
     Want{ .name = "mset"&, .mask = GLOBAL },
 ];
 LIGATURES := [Want{ .name = "liga"&, .mask = GLOBAL }, Want{ .name = "clig"&, .mask = GLOBAL }];
 POSITIONS := [
-    Want{ .name = "curs"&, .mask = GLOBAL }, Want{ .name = "dist"&, .mask = GLOBAL },
-    Want{ .name = "abvm"&, .mask = GLOBAL }, Want{ .name = "blwm"&, .mask = GLOBAL },
-    Want{ .name = "mark"&, .mask = GLOBAL }, Want{ .name = "mkmk"&, .mask = GLOBAL },
+    Want{ .name = "curs"&, .mask = GLOBAL },
+    Want{ .name = "dist"&, .mask = GLOBAL },
+    Want{ .name = "abvm"&, .mask = GLOBAL },
+    Want{ .name = "blwm"&, .mask = GLOBAL },
+    Want{ .name = "mark"&, .mask = GLOBAL },
+    Want{ .name = "mkmk"&, .mask = GLOBAL },
 ];
 KERNING := [Want{ .name = "kern"&, .mask = GLOBAL }];
 VARIANTS := [Want{ .name = "rvrn"&, .mask = GLOBAL }];      // a variable font's glyphs for where it is, before all else
@@ -192,7 +210,9 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
         }
         c := code;
         if options.rtl {
-            if mirror_of(code)? => m: { if font.glyph_index(m) != 0 { c = m } }
+            if mirror_of(code)? => m: {
+                if font.glyph_index(m) != 0 { c = m }
+            }
         }
         if s.glyphs mut&.append(a, .{ .glyph = font.glyph_index(c), .cluster = u32.truncate(u64.from(cluster)), .code = code }) == .err { return .out_of_memory }
         i += n;
@@ -369,8 +389,7 @@ Shaper.join := proc(this: *mut Self) {
     for g: in this*.glyphs.elems, k: usize in 0.. {
         kind := joining_of(g*.code);
         if kind == .transparent or kind == .none and g*.class == 3 { continue }
-        joins := prev >= 0 and (prev_kind == .dual or prev_kind == .left or prev_kind == .causing)
-            and (kind == .right or kind == .dual or kind == .causing);
+        joins := prev >= 0 and (prev_kind == .dual or prev_kind == .left or prev_kind == .causing) and (kind == .right or kind == .dual or kind == .causing);
         if joins {
             p := this*.glyphs.elems[usize.from(prev)];
             if p*.mask & ISOL != 0 { p*.mask = GLOBAL | INIT } else if p*.mask & FINA != 0 { p*.mask = GLOBAL | MEDI }
@@ -402,7 +421,12 @@ Shaper.collect := proc(this: *mut Self, table: usize, script: u32, language: u32
         name := u32_at(b, rec);
         mask: u32 = 0;
         whole := true;
-        for w: in want { if tag(w*.name) == name { mask = w*.mask; whole = w*.whole } }
+        for w: in want {
+            if tag(w*.name) == name {
+                mask = w*.mask;
+                whole = w*.whole;
+            }
+        }
         if k == count and mask == 0 and this*.required { mask = GLOBAL }
         if mask == 0 { continue }
         feature := features + usize.from(u16_at(b, rec + 4));
@@ -419,7 +443,9 @@ Shaper.collect := proc(this: *mut Self, table: usize, script: u32, language: u32
                     merged = true;
                 }
             }
-            if !merged { if out.append(this*.a, .{ .index = lookup, .mask = mask, .whole = whole }) == .err { return .out_of_memory } }
+            if !merged {
+                if out.append(this*.a, .{ .index = lookup, .mask = mask, .whole = whole }) == .err { return .out_of_memory }
+            }
         }
     }
     return .ok;
@@ -707,14 +733,19 @@ Shaper.substitute := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i:
             ok := true;
             for p: in 1..parts {
                 got := this.seek(lookup, at[p - 1], false, false, .{ .how = 1, .glyph = u16_at(b, lig + 4 + (p - 1) * 2) });
-                if got == null { ok = false; break }
+                if got == null {
+                    ok = false;
+                    break;
+                }
                 at[p] = got?;
             }
             if !ok { continue }
             // marks made one, or a base and its marks, keep the ligature
             // they are in; anything else made one is a new one
             all_marks := true;
-            for p: in 1..parts { if this*.glyphs.elems[at[p]]*.class != 3 { all_marks = false } }
+            for p: in 1..parts {
+                if this*.glyphs.elems[at[p]]*.class != 3 { all_marks = false }
+            }
             new_lig := !(all_marks and (g*.class == 3 or g*.class == 1));
             g*.glyph = u16_at(b, lig);
             this.set_class(g);
@@ -744,7 +775,10 @@ Shaper.substitute := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i:
                     continue;
                 }
                 one := this*.glyphs.elems[m];
-                if new_lig { one*.lig = id; one*.part = u32.truncate(u64.from(p - 1)) }
+                if new_lig {
+                    one*.lig = id;
+                    one*.part = u32.truncate(u64.from(p - 1));
+                }
             }
             q := parts;
             while q > 1 {
@@ -830,7 +864,10 @@ Shaper.position := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: u
                 if other*.class == 3 { found = true }
                 break;
             }
-            if other*.class != 3 and !(t == 4 and this.later_part(j)) { found = true; break }
+            if other*.class != 3 and !(t == 4 and this.later_part(j)) {
+                found = true;
+                break;
+            }
         }
         if !found { return null }
         base := this*.glyphs.elems[j];
@@ -981,7 +1018,9 @@ Shaper.later_part := proc(this: *Self, j: usize) -> bool {
 
 value_size := proc(format: u32) -> usize {
     n: usize = 0;
-    for k: in 0..8 { if format >> u32.truncate(u64.from(k)) & 1 != 0 { n += 2 } }
+    for k: in 0..8 {
+        if format >> u32.truncate(u64.from(k)) & 1 != 0 { n += 2 }
+    }
     return n;
 };
 
@@ -991,9 +1030,18 @@ Shaper.add_value := proc(this: *mut Self, i: usize, format: u32, at: usize, base
     b := this*.b;
     g := this*.glyphs.elems[i];
     p := at;
-    if format & 1 != 0 { g*.x += f32.from(i16_at(b, p)); p += 2 }
-    if format & 2 != 0 { g*.y += f32.from(i16_at(b, p)); p += 2 }
-    if format & 4 != 0 { g*.advance += f32.from(i16_at(b, p)); p += 2 }
+    if format & 1 != 0 {
+        g*.x += f32.from(i16_at(b, p));
+        p += 2;
+    }
+    if format & 2 != 0 {
+        g*.y += f32.from(i16_at(b, p));
+        p += 2;
+    }
+    if format & 4 != 0 {
+        g*.advance += f32.from(i16_at(b, p));
+        p += 2;
+    }
     if format & 8 != 0 { p += 2 }
     if format & 0xf0 == 0 or !this*.font*.varied { return }
     device := proc(k: usize) -> f32 {
@@ -1001,9 +1049,18 @@ Shaper.add_value := proc(this: *mut Self, i: usize, format: u32, at: usize, base
         return this*.font.device_delta(base + off if off != 0 else 0);
     };
     k: usize = 0;
-    if format & 0x10 != 0 { g*.x += device(k); k += 1 }
-    if format & 0x20 != 0 { g*.y += device(k); k += 1 }
-    if format & 0x40 != 0 { g*.advance += device(k); k += 1 }
+    if format & 0x10 != 0 {
+        g*.x += device(k);
+        k += 1;
+    }
+    if format & 0x20 != 0 {
+        g*.y += device(k);
+        k += 1;
+    }
+    if format & 0x40 != 0 {
+        g*.advance += device(k);
+        k += 1;
+    }
 };
 
 // An anchor's point (format 3: moved by its device tables in a variable font).
@@ -1135,8 +1192,7 @@ Shaper.context := proc(this: *mut Self, lookup: usize, t: u32, sub: usize, i: us
 
 // One rule: backtrack, input (from its `first`th value: 1 when the table
 // lists the first glyph too), lookahead; then its lookup records.
-Shaper.rule := proc(this: *mut Self, lookup: usize, i: usize, back: Match, back_n: usize, input: Match, in_n: usize, first: usize,
-        ahead: Match, ahead_n: usize, records: usize, records_n: usize) -> Result(TextError, ?usize) {
+Shaper.rule := proc(this: *mut Self, lookup: usize, i: usize, back: Match, back_n: usize, input: Match, in_n: usize, first: usize, ahead: Match, ahead_n: usize, records: usize, records_n: usize) -> Result(TextError, ?usize) {
     b := this*.b;
     at: [32]usize = undefined;
     if in_n > 32 { return null }
@@ -1195,12 +1251,7 @@ is_selector := proc(code: u32) -> bool {
 
 // Unicode's default ignorable characters: drawn as nothing.
 ignorable := proc(code: u32) -> bool {
-    return code == 0x00ad or code == 0x034f or code == 0x061c or code >= 0x115f and code <= 0x1160
-        or code >= 0x17b4 and code <= 0x17b5 or code >= 0x180b and code <= 0x180f
-        or code >= 0x200b and code <= 0x200f or code >= 0x202a and code <= 0x202e
-        or code >= 0x2060 and code <= 0x206f or code == 0x3164 or code >= 0xfe00 and code <= 0xfe0f
-        or code == 0xfeff or code == 0xffa0 or code >= 0x1bca0 and code <= 0x1bca3
-        or code >= 0x1d173 and code <= 0x1d17a or code >= 0xe0000 and code <= 0xe0fff;
+    return code == 0x00ad or code == 0x034f or code == 0x061c or code >= 0x115f and code <= 0x1160 or code >= 0x17b4 and code <= 0x17b5 or code >= 0x180b and code <= 0x180f or code >= 0x200b and code <= 0x200f or code >= 0x202a and code <= 0x202e or code >= 0x2060 and code <= 0x206f or code == 0x3164 or code >= 0xfe00 and code <= 0xfe0f or code == 0xfeff or code == 0xffa0 or code >= 0x1bca0 and code <= 0x1bca3 or code >= 0x1d173 and code <= 0x1d17a or code >= 0xe0000 and code <= 0xe0fff;
 };
 
 combining_class := proc(code: u32) -> u32 {
@@ -1254,7 +1305,9 @@ Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
     // (with no marks after the first character, what comes apart stays
     // apart, as HarfBuzz has it)
     simple := true;
-    for g: in this*.glyphs.elems, k: usize in 0.. { if k > 0 and is_mark(g*.code) { simple = false } }
+    for g: in this*.glyphs.elems, k: usize in 0.. {
+        if k > 0 and is_mark(g*.code) { simple = false }
+    }
     // apart, as HarfBuzz takes them apart: a letter alone only when the
     // font hasn't it (Indic: always), a letter with marks all the way
     // (to be put together again below), each only into what the font has
@@ -1271,7 +1324,9 @@ Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
         if i >= n { break }
         end = i + 1;
         while end < n and is_mark(gs[end]*.code) { end += 1 }
-        if end > i + 1 { for k: in i..end { gs[k]*.tmp = 1 } }
+        if end > i + 1 {
+            for k: in i..end { gs[k]*.tmp = 1 }
+        }
         i = end;
     }
     i = 0;
@@ -1334,7 +1389,7 @@ Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
             made: ?u32 = null;
             if this*.indic and st*.code == 0x09af and g*.code == 0x09bc {
                 made = 0x09df;
-            } else if !(this*.indic and is_mark(st*.code)) {   // (Indic: split vowel signs stay split)
+            } else if !(this*.indic and is_mark(st*.code)) { // (Indic: split vowel signs stay split)
                 made = compose(st*.code, g*.code);
             }
             if made? => c: {
@@ -1552,12 +1607,22 @@ Shaper.shape_indic := proc(this: *mut Self, config: IndicConfig, script: u32, op
     old_spec := true;
     if scripts != 0 {
         v2 := script_v2(script);
-        for k: in 0..usize.from(u16_at(b, scripts)) { if u32_at(b, scripts + 2 + k * 6) == v2 { old_spec = false } }
+        for k: in 0..usize.from(u16_at(b, scripts)) {
+            if u32_at(b, scripts + 2 + k * 6) == v2 { old_spec = false }
+        }
     }
     ind := Indic{
-        .config = config, .old_spec = old_spec, .virama = font.glyph_index(config.virama),
-        .rphf = .{ }, .pref = .{ }, .blwf = .{ }, .pstf = .{ }, .vatu = .{ },
-        .gsub = at, .script = script, .language = options.language,
+        .config = config,
+        .old_spec = old_spec,
+        .virama = font.glyph_index(config.virama),
+        .rphf = .{ },
+        .pref = .{ },
+        .blwf = .{ },
+        .pstf = .{ },
+        .vatu = .{ },
+        .gsub = at,
+        .script = script,
+        .language = options.language,
     };
     defer ind mut&.drop(this*.a);
     try this.feature(ind&, "rphf"&, ind.rphf mut&);
@@ -1588,10 +1653,17 @@ Shaper.shape_indic := proc(this: *mut Self, config: IndicConfig, script: u32, op
     }
     // the basic features, one at a time
     basic := [
-        Want{ .name = "nukt"&, .mask = GLOBAL }, Want{ .name = "akhn"&, .mask = GLOBAL }, Want{ .name = "rphf"&, .mask = RPHF },
-        Want{ .name = "rkrf"&, .mask = GLOBAL }, Want{ .name = "pref"&, .mask = PREF }, Want{ .name = "blwf"&, .mask = BLWF },
-        Want{ .name = "abvf"&, .mask = ABVF }, Want{ .name = "half"&, .mask = HALF }, Want{ .name = "pstf"&, .mask = PSTF },
-        Want{ .name = "vatu"&, .mask = GLOBAL }, Want{ .name = "cjct"&, .mask = GLOBAL },
+        Want{ .name = "nukt"&, .mask = GLOBAL },
+        Want{ .name = "akhn"&, .mask = GLOBAL },
+        Want{ .name = "rphf"&, .mask = RPHF },
+        Want{ .name = "rkrf"&, .mask = GLOBAL },
+        Want{ .name = "pref"&, .mask = PREF },
+        Want{ .name = "blwf"&, .mask = BLWF },
+        Want{ .name = "abvf"&, .mask = ABVF },
+        Want{ .name = "half"&, .mask = HALF },
+        Want{ .name = "pstf"&, .mask = PSTF },
+        Want{ .name = "vatu"&, .mask = GLOBAL },
+        Want{ .name = "cjct"&, .mask = GLOBAL },
     ];
     for w: in basic {
         one := [w];
@@ -1605,9 +1677,14 @@ Shaper.shape_indic := proc(this: *mut Self, config: IndicConfig, script: u32, op
     }
     // the rest, together
     rest := [
-        Want{ .name = "init"&, .mask = INIT }, Want{ .name = "pres"&, .mask = GLOBAL }, Want{ .name = "abvs"&, .mask = GLOBAL },
-        Want{ .name = "blws"&, .mask = GLOBAL }, Want{ .name = "psts"&, .mask = GLOBAL }, Want{ .name = "haln"&, .mask = GLOBAL },
-        Want{ .name = "rlig"&, .mask = GLOBAL, .whole = true }, Want{ .name = "rclt"&, .mask = GLOBAL, .whole = true },
+        Want{ .name = "init"&, .mask = INIT },
+        Want{ .name = "pres"&, .mask = GLOBAL },
+        Want{ .name = "abvs"&, .mask = GLOBAL },
+        Want{ .name = "blws"&, .mask = GLOBAL },
+        Want{ .name = "psts"&, .mask = GLOBAL },
+        Want{ .name = "haln"&, .mask = GLOBAL },
+        Want{ .name = "rlig"&, .mask = GLOBAL, .whole = true },
+        Want{ .name = "rclt"&, .mask = GLOBAL, .whole = true },
         Want{ .name = "calt"&, .mask = GLOBAL, .whole = true },
         Want{ .name = "clig"&, .mask = GLOBAL if options.ligatures else 0, .whole = true },
         Want{ .name = "liga"&, .mask = GLOBAL if options.ligatures else 0, .whole = true },
@@ -1641,8 +1718,7 @@ Shaper.stage := proc(this: *mut Self, ind: *Indic, want: *[]Want) -> Result(Text
 // Whether one of the lookups would change these glyphs, alone.
 Shaper.would := proc(this: *Self, refs: *[]LookupRef, glyphs: *[]u32) -> Result(TextError, bool) {
     if refs.len == 0 { return false }
-    t := Self{ .a = this*.a, .b = this*.b, .font = this*.font, .glyphs = .{ }, .lookups = this*.lookups, .gsub = true,
-        .class_def = this*.class_def, .mark_classes = this*.mark_classes, .mark_sets = this*.mark_sets, .depth = 8 };
+    t := Self{ .a = this*.a, .b = this*.b, .font = this*.font, .glyphs = .{ }, .lookups = this*.lookups, .gsub = true, .class_def = this*.class_def, .mark_classes = this*.mark_classes, .mark_sets = this*.mark_sets, .depth = 8 };
     defer t.glyphs mut&.drop(this*.a);
     for r: in refs {
         lookup := t&.lookup_at(r*.index)? orelse continue;
@@ -1661,8 +1737,7 @@ Shaper.would := proc(this: *Self, refs: *[]LookupRef, glyphs: *[]u32) -> Result(
 Shaper.consonant_position := proc(this: *Self, ind: *Indic, consonant: u32) -> Result(TextError, u32) {
     vc := [ind*.virama, consonant];
     cv := [consonant, ind*.virama];
-    if try this.would(ind*.blwf.elems, vc[..]&) or try this.would(ind*.blwf.elems, cv[..]&)
-        or try this.would(ind*.vatu.elems, vc[..]&) or try this.would(ind*.vatu.elems, cv[..]&) {
+    if try this.would(ind*.blwf.elems, vc[..]&) or try this.would(ind*.blwf.elems, cv[..]&) or try this.would(ind*.vatu.elems, vc[..]&) or try this.would(ind*.vatu.elems, cv[..]&) {
         return P_BELOW_C;
     }
     if try this.would(ind*.pstf.elems, vc[..]&) or try this.would(ind*.pstf.elems, cv[..]&) { return P_POST_C }
@@ -1742,8 +1817,14 @@ Shaper.look_alikes := proc(this: *mut Self) -> Result(TextError) {
         last: usize = 0;
         for r: in indic_tables.LOOK_ALIKE {
             if r[0] != a or r[1] != b { continue }
-            if r[2] == 0 { last = i + 1; break }
-            if i + 2 < gs.len and gs[i + 2]*.code == r[2] { last = i + 2; break }
+            if r[2] == 0 {
+                last = i + 1;
+                break;
+            }
+            if i + 2 < gs.len and gs[i + 2]*.code == r[2] {
+                last = i + 2;
+                break;
+            }
         }
         if last == 0 {
             i += 1;
@@ -1785,8 +1866,12 @@ Shaper.merge_clusters := proc(this: *mut Self, start: usize, end: usize) {
     e := end;
     cluster := gs[s]*.cluster;
     for k: in s + 1..e { cluster = std.math.min(cluster, gs[k]*.cluster) }
-    if cluster != gs[e - 1]*.cluster { while e < gs.len and gs[e - 1]*.cluster == gs[e]*.cluster { e += 1 } }
-    if cluster != gs[s]*.cluster { while s > 0 and gs[s - 1]*.cluster == gs[s]*.cluster { s -= 1 } }
+    if cluster != gs[e - 1]*.cluster {
+        while e < gs.len and gs[e - 1]*.cluster == gs[e]*.cluster { e += 1 }
+    }
+    if cluster != gs[s]*.cluster {
+        while s > 0 and gs[s - 1]*.cluster == gs[s]*.cluster { s -= 1 }
+    }
     for k: in s..e { gs[k]*.cluster = cluster }
 };
 
@@ -1823,8 +1908,7 @@ Shaper.initial_reorder := proc(this: *mut Self, ind: *Indic, start: usize, end: 
     gs := this*.glyphs.elems;
     config := ind*.config;
     // Kannada's Ra, Halant, ZWJ: as Ra, ZWJ, Halant
-    if config.script == tag("knda"&) and start + 3 <= end and this.is_one_of(start, bit(IRA))
-        and this.is_one_of(start + 1, bit(IH)) and this.is_one_of(start + 2, bit(IZWJ)) {
+    if config.script == tag("knda"&) and start + 3 <= end and this.is_one_of(start, bit(IRA)) and this.is_one_of(start + 1, bit(IH)) and this.is_one_of(start + 2, bit(IZWJ)) {
         this.merge_clusters(start + 1, start + 3);
         t := gs[start + 1]*;
         gs[start + 1]* = gs[start + 2]*;
@@ -1835,8 +1919,7 @@ Shaper.initial_reorder := proc(this: *mut Self, ind: *Indic, start: usize, end: 
     base := end;
     has_reph := false;
     limit := start;
-    if ind*.rphf.elems.len > 0 and start + 3 <= end
-        and (config.reph_mode == 0 and !this.is_one_of(start + 2, JOINERS) or config.reph_mode == 1 and gs[start + 2]*.cat == IZWJ) {
+    if ind*.rphf.elems.len > 0 and start + 3 <= end and (config.reph_mode == 0 and !this.is_one_of(start + 2, JOINERS) or config.reph_mode == 1 and gs[start + 2]*.cat == IZWJ) {
         two := [gs[start]*.glyph, gs[start + 1]*.glyph];
         three := [gs[start]*.glyph, gs[start + 1]*.glyph, gs[start + 2]*.glyph];
         if try this.would(ind*.rphf.elems, two[..]&) or config.reph_mode == 1 and try this.would(ind*.rphf.elems, three[..]&) {
@@ -1919,7 +2002,9 @@ Shaper.initial_reorder := proc(this: *mut Self, ind: *Indic, start: usize, end: 
         last := base;
         for i: in base + 1..end {
             if this.is_one_of(i, CONSONANTS) {
-                for j: in last + 1..i { if gs[j]*.pos < P_SMVD { gs[j]*.pos = gs[i]*.pos } }
+                for j: in last + 1..i {
+                    if gs[j]*.pos < P_SMVD { gs[j]*.pos = gs[i]*.pos }
+                }
                 last = i;
             } else if this.is_one_of(i, MATRAS) {
                 last = i;
@@ -2172,7 +2257,9 @@ Shaper.final_reorder := proc(this: *mut Self, ind: *Indic, start: usize, end: us
             new_pos = end - 1;
             while new_pos > start and gs[new_pos]*.pos == P_SMVD { new_pos -= 1 }
             if this.is_one_of(new_pos, bit(IH)) {
-                for i: in base + 1..new_pos { if bit(gs[i]*.cat) & MATRAS != 0 { new_pos -= 1 } }
+                for i: in base + 1..new_pos {
+                    if bit(gs[i]*.cat) & MATRAS != 0 { new_pos -= 1 }
+                }
             }
         }
         this.merge_clusters(start, new_pos + 1);
