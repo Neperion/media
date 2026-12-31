@@ -95,12 +95,14 @@ jobs:
           failed=
           run() { echo "== $*"; "$@" || failed="$failed
           $*"; }
-          if [ "$RUNNER_OS" = Linux ]; then x="xvfb-run -a"; else x=; fi
-          run $x nox run tests/live_test.nox
-          run $x nox run tests/stretch_test.nox
-          run $x nox test -O fast tests/speed_test.nox --bench
-          run $x nox run tests/readme.nox
-          run $x nox run tests/everyday.nox
+          # (a pretend screen; without -noreset it starts again when its last window closes, and drops the
+          # program that opens the next one at that moment)
+          screen() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-noreset -screen 0 1280x1024x24" "$@"; else "$@"; fi; }
+          run screen nox run tests/live_test.nox
+          run screen nox run tests/stretch_test.nox
+          run screen nox test -O fast tests/speed_test.nox --bench
+          run screen nox run tests/readme.nox
+          run screen nox run tests/everyday.nox
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
 
   # What only Linux has, pages, and builds for the other systems

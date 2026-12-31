@@ -107,7 +107,7 @@ main := proc() -> Result(media.MediaError) {
 x86_64-windows` makes a Windows program of it, on any system. The
 [tutorials](https://neperion.github.io/media/tutorials/) go on from here,
 and `examples/hello.nox` has sound, the clipboard and a gamepad in one
-small program. [Everyday tasks](docs/everyday.md) has a whole program for
+small program. [Everyday tasks](https://github.com/Neperion/media/blob/main/docs/everyday.md) has a whole program for
 each thing programs with a window do: a game's loop, typing, copy and
 paste, opening files, pictures with a caption, sounds, a camera.
 
