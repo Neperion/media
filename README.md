@@ -107,7 +107,9 @@ main := proc() -> Result(media.MediaError) {
 x86_64-windows` makes a Windows program of it, on any system. The
 [tutorials](https://neperion.github.io/media/tutorials/) go on from here,
 and `examples/hello.nox` has sound, the clipboard and a gamepad in one
-small program.
+small program. [Everyday tasks](docs/everyday.md) has a whole program for
+each thing programs with a window do: a game's loop, typing, copy and
+paste, opening files, pictures with a caption, sounds, a camera.
 
 ## Use
 
@@ -983,6 +985,9 @@ defer bitmap mut&.drop(a);
 // bitmap.pixels: coverage 0 to 255, its top left at (pen x + bitmap.left, baseline + bitmap.top)
 m := text.metrics(font&, 16.0);                              // ascent, descent, line_height in pixels
 w := text.width(font&, 16.0, "Hello"&);                      // advances and kerning
+title := try text.line(a, font&, 32.0, "Hello"&);            // a whole line as one bitmap: kerned, joined, both directions
+defer title mut&.drop(a);
+title&.draw(pixels, width, [20, 60], 0xffffff);              // into a window's pixels, or an Image's (its Rgba)
 text.break_lines(font&, 16.0, paragraph, 300.0, proc(start: usize, end: usize) { ... });
 ```
 
@@ -1215,7 +1220,7 @@ headless Chrome and keeps a picture of it.
 - `image.nox`: media.image; `sound.nox`: media.sound, with `sound/mixer.nox`.
   Both name what [codec](https://github.com/Neperion/codec) has; `build.nox`
   says which commit of it.
-- `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `variations.nox`, `raster.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
+- `text.nox`, `text/`: media.text (`types.nox`, `truetype.nox`, `cff.nox`, `variations.nox`, `raster.nox`, `line.nox`, `atlas.nox`, `layout.nox`, `color.nox`, `system.nox`, `shape.nox`, `bidi.nox`; Unicode's tables in `tables.nox` and `indic_tables.nox`, made by `tools/make_text_tables.py` and `tools/make_indic_tables.py`).
 - `examples/hello.nox`: a window, its events printed, a tone following the mouse,
   Ctrl+C / Ctrl+V, a gamepad's south button rumbles it.
 - `examples/clipboard.nox`: copy and paste from the command line.
@@ -1322,9 +1327,12 @@ headless Chrome and keeps a picture of it.
 - `tests/no_memory_test.nox`: memory that runs out at each allocation of
   shaping a text, drawing its glyphs and taking in dropped files: always an
   error, nothing kept.
+- `tests/line_test.nox`: a line of text as one picture, and pictures it is
+  drawn into.
 - `tests/speed_test.nox`: the table in Speed below; `tools/against_c.nox`
   does the same jobs with FreeType, HarfBuzz, SDL2 and libjpeg-turbo.
-- `tests/readme.nox`: the program of Getting started, built and run.
+- `tests/readme.nox`: the program of Getting started, built and run;
+  `tests/everyday.nox`: those of `docs/everyday.md`.
 - `tests/page/window.mjs`: `tests/page/window.nox` in headless Chrome: the
   picture, keys, mouse, touch, clipboard, a wake, the title, sizes, sound.
 - `tests/page-camera.mjs`: `examples/camera.nox` in headless Chrome with

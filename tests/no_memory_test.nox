@@ -81,6 +81,16 @@ test_glyphs := proc() -> Result(Error) {
     });
 };
 
+// A line as one picture.
+test_line := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        font := try text.Font.parse(INTER);
+        title := try text.line(a, font&, 24.0, "Hello"&);
+        title mut&.drop(a);
+        return .ok;
+    });
+};
+
 test_colors := proc() -> Result(Error) {
     return each_amount(proc(a: Allocator) -> Result(text.TextError) {
         atlas := try text.ColorAtlas.new(a, 256, 256);

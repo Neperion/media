@@ -20,6 +20,10 @@ which may break code. What does is marked **breaking** here.
   server's reply, and a camera picture without rows no longer stop the
   program.
 - `Outline.drop` frees an outline of any size.
+- `text.line` draws a line of text as one bitmap, and `Bitmap.draw` puts it
+  into the pixels of a window or of an `Image`.
+- [Everyday tasks](docs/everyday.md): eleven programs to copy, for windows,
+  pictures, text, sound and a camera.
 - Text with joined letters, marks or conjuncts is shaped 2 to 3 times
   faster: a line of Arabic in 8 µs instead of 20.
 - `text.shape` says `.out_of_memory` when memory runs out at its last step,

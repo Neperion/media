@@ -1,0 +1,131 @@
+// A line of text as one picture, for a program that draws on the
+// processor: a caption on a photograph, a score in a game's window. A
+// program with much text keeps its glyphs in an `Atlas` instead.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+truetype := import("truetype.nox");
+raster := import("raster.nox");
+shaping := import("shape.nox");
+bidi := import("bidi.nox");
+
+Font := truetype.Font;
+Bitmap := types.Bitmap;
+Outline := types.Outline;
+PathCmd := types.PathCmd;
+TextError := types.TextError;
+
+export { line }
+
+WIDEST := 1 << 15;          // pixels: a line longer than that is an error
+
+// Draws `text` with `font` at `px` pixels to the em: kerned, its letters
+// joined and in the order they are read, whatever the script. What it gives
+// is placed as `rasterize`'s glyph: its top left pixel at (pen x + left,
+// baseline + top). `Bitmap.draw` puts it into a picture.
+//
+//     title := try text.line(a, font&, 32.0, "Hello, world"&);
+//     defer title mut&.drop(a);
+//     title&.draw(pixels, width, [20, 60], 0xffffff);
+line := proc(a: Allocator, font: *Font, px: f32, text: *[]u8) -> Result(TextError, Bitmap) {
+    runs: List(bidi.BidiRun) = .{ };
+    defer runs mut&.drop(a);
+    try bidi.bidi_runs(a, text, null, runs mut&);
+    glyphs: List(shaping.Shaped) = .{ };
+    defer glyphs mut&.drop(a);
+    for run: in runs.elems {
+        part := text[usize.from(run*.start)..usize.from(run*.end)];
+        try shaping.shape(a, font, part, .{ .rtl = run*.level % 2 == 1 }, glyphs mut&);
+    }
+    // the outlines of all its glyphs, one after the other, drawn as one
+    steps: List(PathCmd) = .{ };
+    defer steps mut&.drop(a);
+    whole := Outline{ .cmds = steps.elems, .x_min = 0.0, .y_min = 0.0, .x_max = 0.0, .y_max = 0.0 };
+    pen: f32 = 0.0;
+    for g: in glyphs.elems {
+        one := try font.outline(a, g*.glyph);
+        defer one mut&.drop(a);
+        dx := pen + g*.x;
+        dy := g*.y;
+        pen += g*.advance;
+        if one.cmds.len == 0 { continue }
+        first := steps.elems.len == 0;
+        whole.x_min = one.x_min + dx if first else std.math.min(whole.x_min, one.x_min + dx);
+        whole.x_max = one.x_max + dx if first else std.math.max(whole.x_max, one.x_max + dx);
+        whole.y_min = one.y_min + dy if first else std.math.min(whole.y_min, one.y_min + dy);
+        whole.y_max = one.y_max + dy if first else std.math.max(whole.y_max, one.y_max + dy);
+        if steps mut&.reserve(a, one.cmds.len) == .err { return .out_of_memory }
+        for c: in one.cmds {
+            moved: PathCmd = undefined;
+            switch c* {
+                .move => p: do { moved = .{ .move = [p[0] + dx, p[1] + dy] } }
+                .line => p: do { moved = .{ .line = [p[0] + dx, p[1] + dy] } }
+                .quad => q: do { moved = .{ .quad = [q[0] + dx, q[1] + dy, q[2] + dx, q[3] + dy] } }
+                .cubic => q: do {
+                    moved = .{ .cubic = [q[0] + dx, q[1] + dy, q[2] + dx, q[3] + dy, q[4] + dx, q[5] + dy] };
+                }
+            }
+            if steps mut&.append(a, moved) == .err { return .out_of_memory }
+        }
+    }
+    whole.cmds = steps.elems;
+    return raster.draw_wide(a, whole&, font.scale(px), 0.0, WIDEST);
+};
+
+with P: type {
+    // Draws it into `pixels`, rows of `width` from the top, in `color`: the
+    // pen at `at[0]`, the baseline at `at[1]`. What falls outside is left
+    // out. A pixel is a `u32` as `Window.present` takes it (0xRRGGBB), or an
+    // `image.Rgba`, whose `a` says how much `color` covers.
+    Bitmap.draw := proc(this: *Self, pixels: *mut []P, width: u32, at: [2]i32, color: P) {
+        w := i64.from(width);
+        h := i64.from(pixels.len / std.math.max(usize.from(width), 1));
+        x0 := i64.from(at[0]) + i64.from(this*.left);
+        y0 := i64.from(at[1]) + i64.from(this*.top);
+        from_x := std.math.max(-x0, 0);
+        to_x := std.math.min(i64.from(this*.width), w - x0);
+        from_y := std.math.max(-y0, 0);
+        to_y := std.math.min(i64.from(this*.height), h - y0);
+        if from_x >= to_x { return }
+        n := usize.from(to_x - from_x);
+        y := from_y;
+        while y < to_y {
+            ink := this*.pixels[usize.from(y * i64.from(this*.width) + from_x)..][0..n];
+            out := pixels[usize.from((y0 + y) * w + x0 + from_x)..][0..n];
+            for c: in ink, p: in out {
+                if c* != 0 { p* = over(p*, color, u32.from(c*)) }
+            }
+            y += 1;
+        }
+    };
+}
+
+with P: type {
+    // `color` over `under`, covering `ink` of 255.
+    over := proc(under: P, color: P, ink: u32) -> P {
+        if P == u32 {
+            // (each byte by itself; the top one becomes solid, for a window
+            // that is see-through where nothing is drawn)
+            out: u32 = 0;
+            for shift: u32 in [0, 8, 16, 24] {
+                to := 255 if shift == 24 else color >> shift & 255;
+                out |= mix(under >> shift & 255, to, ink) << shift;
+            }
+            return out;
+        } else {
+            cover := (ink * u32.from(color.a) + 127) / 255;
+            // (what is under shows through the rest, as much as it covers itself)
+            rest := (u32.from(under.a) * (255 - cover) + 127) / 255;
+            a := cover + rest;
+            if a == 0 { return under }
+            part := proc(under: u8, color: u8) -> u8 {
+                return u8.from((u32.from(color) * cover + u32.from(under) * rest + a / 2) / a);
+            };
+            return .{ .r = part(under.r, color.r), .g = part(under.g, color.g), .b = part(under.b, color.b), .a = u8.from(a) };
+        }
+    };
+}
+
+mix := proc(from: u32, to: u32, ink: u32) -> u32 {
+    return (from * (255 - ink) + to * ink + 127) / 255;
+};

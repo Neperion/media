@@ -81,6 +81,7 @@ jobs:
           run nox run tests/mapping_test.nox -- mappings/gamecontrollerdb.txt
           run nox test tests/events_test.nox
           run nox test tests/no_memory_test.nox
+          run nox test tests/line_test.nox
           fuzz=
           if [ "$RUNNER_OS" = Linux ]; then fuzz=--fuzz=5s; fi
           run nox test -O safe tests/endless_test.nox
@@ -99,6 +100,7 @@ jobs:
           run $x nox run tests/stretch_test.nox
           run $x nox test -O fast tests/speed_test.nox --bench
           run $x nox run tests/readme.nox
+          run $x nox run tests/everyday.nox
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
 
   # What only Linux has, pages, and builds for the other systems

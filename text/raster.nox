@@ -13,6 +13,7 @@ Bitmap := types.Bitmap;
 
 export {
     rasterize,
+    draw_wide,
 }
 
 floorf := proc(v: f32) -> f32 {
@@ -158,6 +159,12 @@ FAR: f32 = 1.0e6;
 // Draws an outline at `scale` pixels per font unit, its origin shifted
 // right yb `shift_x` pixels (0 to 1, for placing glyphs between pixels).
 rasterize := proc(a: Allocator, outline: *Outline, scale: f32, shift_x: f32) -> Result(TextError, Bitmap) {
+    return draw_wide(a, outline, scale, shift_x, 4096);
+};
+
+// `rasterize`, `widest` pixels wide at most (a line of text is longer than
+// a glyph).
+draw_wide := proc(a: Allocator, outline: *Outline, scale: f32, shift_x: f32, widest: u32) -> Result(TextError, Bitmap) {
     if outline*.cmds.len == 0 {
         return Bitmap{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = std.mem.empty(u8) };
     }
@@ -166,8 +173,8 @@ rasterize := proc(a: Allocator, outline: *Outline, scale: f32, shift_x: f32) -> 
     y0 := floorf(outline*.y_min * scale);
     y1 := ceilf(outline*.y_max * scale);
     // (written so that a NaN, or a glyph miles away, is refused too)
-    if !(x1 - x0 <= 4094.0 and y1 - y0 <= 4096.0 and x0 > -FAR and x1 < FAR and y0 > -FAR and y1 < FAR) {
-        return .{ .unsupported = "a glyph bigger than 4096 pixels"& };
+    if !(x1 - x0 <= f32.from(widest - 2) and y1 - y0 <= 4096.0 and x0 > -FAR and x1 < FAR and y0 > -FAR and y1 < FAR) {
+        return .{ .unsupported = "a glyph bigger than 4096 pixels"& if widest == 4096 else "a line of text too long to draw"& };
     }
     left := i32.from(x0);
     top := -i32.from(y1);
