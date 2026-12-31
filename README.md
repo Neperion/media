@@ -539,11 +539,12 @@ try win mut&.open_link("https://neperion.github.io/noxlang/"&);                 
   place to save (`.save`, `.name` offered), with `FileFilter`s
   (`.{ .name = "Pictures"&, .patterns = "*.png;*.jpg"& }`). The answer is
   the `.chosen` event (`true` with `files()` filled, `false` when
-  cancelled); the window keeps running meanwhile, except on Windows, where
-  the dialog is modal and `.chosen` comes once it closes. Linux: the
+  cancelled); the program keeps running meanwhile. A second call while the
+  window has one open is an error. Linux: the
   desktop portal (`org.freedesktop.portal.FileChooser`, over D-Bus by
   media itself: GNOME, KDE and others, Flatpak too), else `zenity`, else
-  `kdialog`. Windows: `IFileOpenDialog` / `IFileSaveDialog`. A page: the
+  `kdialog`. Windows: `IFileOpenDialog` / `IFileSaveDialog`. macOS:
+  `NSOpenPanel` / `NSSavePanel`, as a sheet over the window. A page: the
   browser's file picker, opening only (no `.save`, no `.folder`), and only
   shortly after a click or a key.
 - `open_link(url)`: Linux: the portal's `OpenURI`, else `xdg-open`.
@@ -925,6 +926,14 @@ On the desktop `run` calls `step` until it returns false. In a page it
 returns at once and the page calls `step` at each animation frame, so the
 state must outlive `main` (a `static`, or allocated).
 
+A loop of the program's own (`while open { win mut&.poll(...); draw(); }`)
+does as well on the desktop. Neither stops while the person holds the
+window: `poll` returns while it is dragged, resized by an edge or has its
+menu open, with a `.resized` for each size, on Windows and macOS too, whose
+own loops would otherwise keep the program waiting until they let go
+([how](docs/design.md#a-held-window-goes-on-drawing)). On macOS, don't keep
+an autorelease pool of your own open across a `poll`.
+
 `media.seconds()` is a clock for timing frames.
 
 ### Pictures
@@ -1207,6 +1216,7 @@ headless Chrome and keeps a picture of it.
 
 ## Layout
 
+- `docs/design.md`: why it is the way it is, and what other libraries' mistakes taught.
 - `media.nox`: what programs import; picks the backend for the target.
 - `platform/types.nox`: `Key`, `Button`, `Mods`, `Event`, options, `WindowHandle`, `MediaError`.
 - `platform/keymap.nox`: each system's key numbers to `Key`; X keysyms to characters.
@@ -1217,6 +1227,7 @@ headless Chrome and keeps a picture of it.
 - `platform/kms.nox`: the screen with no desktop (Linux).
 - `platform/objc.nox` (the Objective-C runtime and the frameworks), `platform/cocoa.nox`, `platform/mackeys.nox`, `platform/coreaudio.nox`, `platform/avcamera.nox` (cameras): macOS.
 - `platform/utf16.nox`: Windows's and macOS's text as characters and UTF-8.
+- `platform/aside.nox` (`asidewin.nox`, `asidemac.nox`): work on a stack of its own, for the loops that Windows and macOS run while a window is held; `platform/winpump.nox`: Windows' messages, taken there.
 - `platform/win32.nox`, `platform/wasapi.nox`, `platform/xinput.nox`, `platform/winshell.nox` (drops, file dialogs, links), `platform/wintray.nox` (the tray icon, notifications), `platform/wgi.nox` (Xbox pads), `platform/dinputff.nox` (force feedback), `platform/mfcamera.nox` (cameras): Windows.
 - `platform/pads.nox`: gamepads and joysticks as every backend keeps them (events while focused).
 - `platform/mapping.nox`: SDL_GameControllerDB's lines (GUIDs, which line fits a device, a mapping's bindings); `mappings/`: the database and its licence.
@@ -1342,6 +1353,13 @@ headless Chrome and keeps a picture of it.
   `tests/everyday.nox`: those of `docs/everyday.md`.
 - `tests/page/window.mjs`: `tests/page/window.nox` in headless Chrome: the
   picture, keys, mouse, touch, clipboard, a wake, the title, sizes, sound.
+- `tests/aside_test.nox`: work that pauses in the middle and goes on, from a
+  thread and from the tasks of std's `Evented` (Windows, macOS).
+- `tests/drag_test.nox`: a window held with the real mouse, by its title bar,
+  an edge, a button of its frame, with a menu or a file dialog open: the
+  longest time between two frames, the sizes that come, a program that waits,
+  closing it meanwhile (`tests/hands/`: the mouse and keyboard of Windows and
+  macOS). It needs the desktop to itself for half a minute.
 - `tests/page-camera.mjs`: `examples/camera.nox` in headless Chrome with
   its pretend camera: pictures, the name, a refused camera.
 - `tests/page-test.mjs`: plays `examples/web` in headless Chrome (picture, events, sound,

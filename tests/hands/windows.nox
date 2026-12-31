@@ -1,0 +1,131 @@
+// The mouse and keyboard of drag_test.nox on Windows: what it does reaches
+// the window as a person's would (SendInput).
+std := import("std.nox");
+using std.prelude;
+
+export {
+    Area,
+    move_to,
+    pointer,
+    move_by,
+    press,
+    release,
+    open_menu,
+    menu_by_keys,
+    tap,
+    letter,
+    escape,
+    lone_keys,
+    bar,
+    edge,
+    close_button,
+    sleep_ms,
+    draws_whole_windows,
+    draw_whole_windows,
+}
+
+// The drawable area on the desktop, in pixels.
+Area := struct { x: i32, y: i32, width: i32, height: i32, scale: f32 };
+
+MouseInput := struct.ordered { kind: u32 = 0, _pad: u32 = 0, dx: i32 = 0, dy: i32 = 0, data: u32 = 0, flags: u32 = 0, time: u32 = 0, _pad2: u32 = 0, extra: usize = 0 };
+KeyInput := struct.ordered { kind: u32 = 1, _pad: u32 = 0, vk: u16 = 0, scan: u16 = 0, flags: u32 = 0, time: u32 = 0, _pad2: u32 = 0, extra: usize = 0, _rest: u64 = 0 };
+
+extern "user32" SendInput: proc.callconv(.winapi)(count: u32, inputs: *u8, size: i32) -> u32;
+extern "user32" SetCursorPos: proc.callconv(.winapi)(x: i32, y: i32) -> i32;
+extern "user32" GetCursorPos: proc.callconv(.winapi)(at: *mut [2]i32) -> i32;
+extern "user32" MapVirtualKeyW: proc.callconv(.winapi)(code: u32, kind: u32) -> u32;
+extern "kernel32" Sleep: proc.callconv(.winapi)(ms: u32);
+
+mouse := proc(flags: u32) {
+    input := MouseInput{ .flags = flags };
+    _ = SendInput(1, (*u8).from(input&), 40);
+};
+
+key := proc(vk: u16, down: bool) {
+    input := KeyInput{ .vk = vk, .scan = u16.truncate(MapVirtualKeyW(vk, 0)), .flags = 0 if down else 2 };
+    _ = SendInput(1, (*u8).from(input&), 40);
+};
+
+tap := proc(vk: u16) {
+    key(vk, true);
+    key(vk, false);
+};
+
+// "Show window contents while dragging": without it Windows moves only an
+// outline, and the window hears its new size at the end. A server has it off.
+draws_whole_windows := proc() -> bool {
+    on: u32 = 1;
+    _ = SystemParametersInfoW(0x26, 0, on mut&, 0);
+    return on != 0;
+};
+
+draw_whole_windows := proc(on: bool) {
+    none: u32 = 0;
+    _ = SystemParametersInfoW(0x25, u32.from(on), none mut&, 0);       // (for this session: nothing is saved)
+};
+extern "user32" SystemParametersInfoW: proc.callconv(.winapi)(action: u32, param: u32, data: *mut u32, save: u32) -> i32;
+
+sleep_ms := proc(ms: u32) {
+    Sleep(ms);
+};
+
+move_to := proc(at: [2]i32) {
+    _ = SetCursorPos(at[0], at[1]);
+    mouse(1);                           // (a move by nothing: the window hears where it is)
+};
+
+// Where the mouse is now.
+pointer := proc() -> [2]i32 {
+    at: [2]i32 = [0, 0];
+    _ = GetCursorPos(at mut&);
+    return at;
+};
+
+move_by := proc(dx: i32, dy: i32) {
+    at := pointer();
+    move_to([at[0] + dx, at[1] + dy]);
+};
+
+press := proc() {
+    mouse(2);
+};
+release := proc() {
+    mouse(4);
+};
+
+// Where to press: the title bar, the right edge, the close button.
+bar := proc(a: Area) -> [2]i32 {
+    return [a.x + 100, a.y - 12];
+};
+edge := proc(a: Area) -> [2]i32 {
+    return [a.x + a.width + 2, a.y + a.height / 2];
+};
+close_button := proc(a: Area) -> [2]i32 {
+    return [a.x + a.width - 14, a.y - 14];
+};
+
+// The window's menu, by the title bar's right click.
+open_menu := proc(a: Area) {
+    move_to(bar(a));
+    mouse(8);
+    mouse(16);
+};
+
+menu_by_keys := proc() {
+    key(0x12, true);
+    tap(0x20);
+    key(0x12, false);
+};
+
+// Keys that a menu bar would take, alone: Alt, F10.
+lone_keys := proc() -> *[]u16 {
+    return LONE&;
+};
+LONE: [2]u16 = [0x12, 0x79];
+
+letter := proc() {
+    tap('A');
+};
+escape := proc() {
+    tap(0x1b);
+};

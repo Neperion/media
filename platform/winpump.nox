@@ -1,0 +1,192 @@
+// Takes a thread's messages on Windows, without stopping the program while
+// Windows runs loops of its own.
+//
+// While the person holds a title bar, an edge or a button of the frame, or
+// has the window's menu open, DefWindowProc doesn't return until they let
+// go: a program that takes its messages the plain way stands still for all
+// that time (docs/design.md says what others do about it). Here the
+// messages are taken on a stack of their own (aside.nox). Inside such a
+// loop `rest` goes back to the program, whose `poll` returns with the
+// events so far; its next `poll` goes on inside the loop.
+//
+// `rest` is called from the window's procedure, which Windows' loops call
+// for:
+// - WM_PAINT, asked for each time the program lets the messages go on. It
+//   comes last, after the input waiting: the loop has done all it can and
+//   the program has its next frame at once.
+// - WM_SIZE, so that the frame drawn has the size the window has.
+// - WM_REST, from a second thread, when a loop hasn't let go for a moment.
+//   The loops that hold a button of the frame, or a title bar that hasn't
+//   moved yet, take the mouse's messages only, but one sent from another
+//   thread reaches the window in any loop.
+std := import("std.nox");
+using std.prelude;
+aside := import("aside.nox");
+
+export {
+    WM_REST,
+    opened,
+    closed,
+    take,
+    may_hold,
+    rest,
+    holding,
+}
+
+Handle := [*mut]u8;
+WM_REST: u32 = 0x8003;                  // WM_APP + 3 (win32.nox's WM_WAKE is + 2)
+
+Pump := struct {
+    side: aside.Aside,
+    windows: usize = 0,                 // the thread's open windows
+    held: ?Handle = null,               // the window that a loop of Windows' own may hold
+    shared: Shared = .{ },
+    watcher: ?std.thread.Thread = null,
+};
+
+// What the second thread reads.
+Shared := struct {
+    // odd while the messages are being taken: the same odd number twice
+    // means that they have been for a while
+    turn: std.atomic.Value(u32) = .{ .raw = 0 },
+    // which watch is on: a watcher ends once it isn't its own
+    watch: std.atomic.Value(u32) = .{ .raw = 0 },
+    // set as each turn of the messages starts, while a watch is on
+    started: ?Handle = null,
+};
+
+static.thread pump: ?*mut Pump = null;
+
+// A window of this thread opened.
+opened := proc() {
+    if pump == null {
+        p := std.heap.allocator.create(Pump).ok orelse return;
+        p* = .{ .side = .{ .work = take_all& } };
+        p*.shared.started = CreateEventW(null, 0, 0, null);
+        pump = p;
+    }
+    if pump? => p: { p*.windows += 1 }
+};
+
+// A window of this thread is about to close: a loop that holds it is told to
+// let go of it first. False when one didn't: it may still call the window's
+// procedure.
+closed := proc(hwnd: Handle) -> bool {
+    p := pump? orelse return true;
+    if p*.held != null {
+        _ = ReleaseCapture();
+        _ = SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        for _ in 0..50 {
+            if p*.held == null { break }
+            take();
+        }
+    }
+    let_go := p*.held == null;
+    p*.windows -= 1;
+    if p*.windows > 0 { return let_go }
+    p.end_watch();
+    if p*.watcher? => t: { t.join() }
+    if p*.shared.started? => h: { _ = CloseHandle(h) }
+    p*.side mut&.drop();
+    // (a loop that never let go still has `p`: it stays)
+    if let_go { std.heap.allocator.destroy(p) }
+    pump = null;
+    return let_go;
+};
+
+// Takes the messages waiting, or as many as come before one of Windows'
+// loops has nothing more to do.
+take := proc() {
+    if pump == null { take_all() }
+    p := pump? orelse return;
+    // a WM_PAINT, once the input waiting has been seen to
+    if p*.held? => hwnd: { _ = RedrawWindow(hwnd, null, null, 2) }       // RDW_INTERNALPAINT
+    _ = p*.shared.turn mut&.fetch_add(1, .release);
+    if p*.held != null { p.started() }
+    done := p*.side mut&.go();
+    _ = p*.shared.turn mut&.fetch_add(1, .release);
+    if done { p.end_watch() }
+};
+
+// The work of the pump's own stack.
+take_all := proc() {
+    msg: Msg = undefined;
+    while PeekMessageW(msg mut&, null, 0, 0, 1) != 0 {
+        _ = TranslateMessage(msg&);
+        _ = DispatchMessageW(msg&);
+    }
+};
+
+// Called by a window's procedure at a message that may start one of
+// Windows' own loops: from now until all messages are taken, `rest` rests.
+may_hold := proc(hwnd: Handle) {
+    p := pump? orelse return;
+    if p*.side.inside and p*.held == null { p.start_watch(hwnd) }
+};
+
+Pump.start_watch := proc(this: *mut Self, hwnd: Handle) {
+    this*.held = hwnd;
+    if this*.watcher? => t: { t.join() }        // the last one's, over long ago
+    this*.watcher = std.thread.Thread.spawn(std.heap.allocator, watch, (this*.shared&, hwnd, this*.shared.watch&.load(.relaxed))).ok;
+};
+
+// Wakes the watcher: a turn started.
+Pump.started := proc(this: *Self) {
+    if this*.shared.started? => h: { _ = SetEvent(h) }
+};
+
+Pump.end_watch := proc(this: *mut Self) {
+    if this*.held == null { return }
+    this*.held = null;
+    _ = this*.shared.watch mut&.fetch_add(1, .release);
+    this.started();
+};
+
+// Whether a loop of Windows' own may have the messages: `wait` must keep
+// going back to it.
+holding := proc() -> bool {
+    p := pump? orelse return false;
+    return p*.held != null;
+};
+
+// Called by a window's procedure: the program's turn, when it was a loop
+// of Windows' own that called it.
+rest := proc() {
+    p := pump? orelse return;
+    if p*.held == null or !p*.side.inside { return }
+    p*.side mut&.pause();
+};
+
+// The second thread: a turn that goes on for more than a few ms is held.
+watch := proc(shared: *Shared, hwnd: Handle, own: u32) {
+    while shared*.watch&.load(.acquire) == own {
+        turn := shared*.turn&.load(.acquire);
+        Sleep(4);
+        if turn & 1 == 1 and turn == shared*.turn&.load(.acquire) { _ = SendNotifyMessageW(hwnd, WM_REST, 0, 0) }
+        if shared*.started? => h: { _ = WaitForSingleObject(h, 20) }
+    }
+};
+
+Point := struct.ordered { x: i32, y: i32 };
+Msg := struct.ordered {
+    hwnd: ?Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    point: Point,
+    private: u32,
+};
+extern "user32" PeekMessageW: proc.callconv(.winapi)(msg: *mut Msg, hwnd: ?Handle, min: u32, max: u32, remove: u32) -> i32;
+extern "user32" TranslateMessage: proc.callconv(.winapi)(msg: *Msg) -> i32;
+extern "user32" DispatchMessageW: proc.callconv(.winapi)(msg: *Msg) -> isize;
+extern "user32" SendMessageW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+WM_CANCELMODE: u32 = 0x001f;
+extern "user32" SendNotifyMessageW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> i32;
+extern "user32" RedrawWindow: proc.callconv(.winapi)(hwnd: Handle, update: ?*u8, region: ?*u8, flags: u32) -> i32;
+extern "user32" ReleaseCapture: proc.callconv(.winapi)() -> i32;
+extern "kernel32" Sleep: proc.callconv(.winapi)(ms: u32);
+extern "kernel32" CreateEventW: proc.callconv(.winapi)(attributes: ?*u8, manual: i32, set: i32, name: ?[*]u16) -> ?Handle;
+extern "kernel32" SetEvent: proc.callconv(.winapi)(event: Handle) -> i32;
+extern "kernel32" WaitForSingleObject: proc.callconv(.winapi)(object: Handle, ms: u32) -> u32;
+extern "kernel32" CloseHandle: proc.callconv(.winapi)(object: Handle) -> i32;

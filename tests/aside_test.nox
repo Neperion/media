@@ -1,0 +1,110 @@
+// platform/aside.nox: work that pauses in the middle and goes on later, on
+// a stack of its own, called from a thread and from the fibers of std's
+// `Evented` (on Windows a thread is made a fiber once).
+//
+//     nox run tests/aside_test.nox        (Windows, macOS)
+std := import("std.nox");
+using std.prelude;
+Stream := std.stream.Stream;
+aside := import("../platform/aside.nox");
+
+static failed: usize = 0;
+static idle: aside.Aside = .{ .work = nothing& };
+nothing := proc() { };
+static side: aside.Aside = .{ .work = count& };
+static at: u32 = 0;             // how far the work is
+static rounds: u32 = 0;
+
+check := proc(ok: bool, what: *str) {
+    if !ok { failed += 1 }
+    println(f"{"ok"& if ok else "FAILED"&}: {what}");
+};
+
+// Pauses three times, five calls deep, with values on its stack that must
+// be there when it goes on.
+count := proc() {
+    rounds += 1;
+    at = 0;
+    deep(5);
+    at = 100;
+};
+
+deep := proc(n: u32) {
+    if n > 0 {
+        kept: [64]u32 = [n].repeat(64);
+        x := f64.from(n) * 1.5;
+        deep(n - 1);
+        for k: in kept {
+            if k != n { failed += 1 }
+        }
+        if x != f64.from(n) * 1.5 { failed += 1 }
+        return;
+    }
+    for i: u32 in 1..4 {
+        at = i;
+        side mut&.pause();
+    }
+};
+
+// One whole round: three pauses, then the end.
+round := proc(what: *str) {
+    ok := true;
+    for i: u32 in 1..4 {
+        done := side mut&.go();
+        ok = ok and !done and at == i and side.busy and !side.inside;
+    }
+    done := side mut&.go();
+    ok = ok and done and at == 100 and !side.busy;
+    check(ok, what);
+};
+
+Turn := struct { ok: bool = true, turns: u32 = 0 };
+
+// A task that goes on with the work by turns with others: each time it is
+// another fiber that calls.
+turn := proc(s: Stream, t: *mut Turn, what: u32) {
+    for _ in 0..4 {
+        _ = side mut&.go();
+        t*.turns += 1;
+        _ = s.sleep(1_000_000 * u64.from(1 + what));
+    }
+};
+
+main := proc() -> i32 {
+    side mut&.pause();                          // (outside the work: nothing)
+    round("a thread"&);
+    round("again"&);
+
+    // a thread that std makes a fiber afterwards, and one that is one
+    a := std.heap.allocator;
+    loop := std.stream.Evented.new(a);
+    s := loop mut&.stream();
+    round("a thread that became Evented's"&);
+    before := rounds;
+    turns: [2]Turn = [Turn{ }].repeat(2);
+    first := s.concur(turn, (s, turns[0] mut&, u32.from(0))).ok orelse return 1;
+    second := s.concur(turn, (s, turns[1] mut&, u32.from(1))).ok orelse return 1;
+    first mut&.await(s);
+    second mut&.await(s);
+    check(turns[0].turns == 4 and turns[1].turns == 4 and rounds == before + 2 and !side.busy, "two tasks by turns"&);
+    loop mut&.drop();
+    round("a thread again"&);
+
+    // in the middle while std makes the thread a fiber
+    _ = side mut&.go();
+    more := std.stream.Evented.new(a);
+    _ = more mut&.stream();
+    for _ in 0..3 { _ = side mut&.go() }
+    check(!side.busy and at == 100, "a loop made while the work is in the middle"&);
+    more mut&.drop();
+
+    // what a `poll` with nothing to take pays for it
+    clock := std.time.Timer.start(Stream.blocking());
+    for _ in 0..100_000 { _ = idle mut&.go() }
+    println(f"    there and back: {clock&.read(Stream.blocking()) / 100_000} ns");
+
+    side mut&.drop();
+    round("a new stack after `drop`"&);
+    println("all passed"& if failed == 0 else "FAILED"&);
+    return i32.from(failed != 0);
+};

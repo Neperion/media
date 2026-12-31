@@ -48,6 +48,7 @@ export {
     send_uoou,
     send_o_point,
     send_ou,
+    mouse_event,
     other_event,
     send_o_size,
     send_fff,
@@ -312,6 +313,13 @@ other_event := proc(kind: usize, subtype: i16, data1: isize, data2: isize) -> Ob
     f := (*proc.callconv(.C)(o: Obj, s: Sel, kind: usize, at: Point, flags: usize, time: f64, number: isize, context: Obj, subtype: i16, data1: isize, data2: isize) -> Obj).from(rt.msg);
     name := sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:\x00"&);
     return f*(class("NSEvent\x00"&), name, kind, Point{ }, 0, 0.0, 0, null, subtype, data1, data2);
+};
+
+// An NSEvent of the mouse in a window (by its number), to post.
+mouse_event := proc(kind: usize, at: Point, window: isize) -> Obj {
+    f := (*proc.callconv(.C)(o: Obj, s: Sel, kind: usize, at: Point, flags: usize, time: f64, window: isize, context: Obj, number: isize, clicks: isize, pressure: f32) -> Obj).from(rt.msg);
+    name := sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:\x00"&);
+    return f*(class("NSEvent\x00"&), name, kind, at, 0, 0.0, window, null, 0, 1, 0.0);
 };
 
 send_o_point := proc(o: Obj, name: *str, a: Obj, b: Point) -> Obj {

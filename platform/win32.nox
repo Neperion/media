@@ -17,6 +17,7 @@ wasapi := import("wasapi.nox");
 winshell := import("winshell.nox");
 wintray := import("wintray.nox");
 winsystem := import("winsystem.nox");
+winpump := import("winpump.nox");
 
 export {
     Window,
@@ -89,7 +90,6 @@ FlashInfo := struct.ordered { size: u32, hwnd: Handle, flags: u32, count: u32, t
 MinMaxInfo := struct.ordered { reserved: Point, max_size: Point, max_position: Point, min_track: Point, max_track: Point };
 CompositionForm := struct.ordered { style: u32, at: Point, area: Rect };
 CandidateForm := struct.ordered { index: u32, style: u32, at: Point, area: Rect };
-Msg := struct.ordered { hwnd: ?Handle, message: u32, wparam: usize, lparam: isize, time: u32, pt: Point, private: u32 };
 MonitorInfo := struct.ordered { size: u32, monitor: Rect, work: Rect, flags: u32 };
 RawInputDevice := struct.ordered { usage_page: u16, usage: u16, flags: u32, target: ?Handle };
 // RAWINPUT for a mouse, on 64-bit Windows: the header, then RAWMOUSE.
@@ -162,11 +162,8 @@ extern "user32" DestroyCursor: proc.callconv(.winapi)(cursor: Handle) -> i32;
 extern "user32" DestroyIcon: proc.callconv(.winapi)(icon: Handle) -> i32;
 extern "kernel32" SetThreadExecutionState: proc.callconv(.winapi)(flags: u32) -> u32;
 extern "user32" DefWindowProcW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
-extern "user32" PeekMessageW: proc.callconv(.winapi)(msg: *mut Msg, hwnd: ?Handle, min: u32, max: u32, remove: u32) -> i32;
 extern "user32" WaitMessage: proc.callconv(.winapi)() -> i32;
 extern "user32" MsgWaitForMultipleObjects: proc.callconv(.winapi)(count: u32, handles: ?*Handle, all: i32, ms: u32, wake: u32) -> u32;
-extern "user32" TranslateMessage: proc.callconv(.winapi)(msg: *Msg) -> i32;
-extern "user32" DispatchMessageW: proc.callconv(.winapi)(msg: *Msg) -> isize;
 extern "user32" SetWindowLongPtrW: proc.callconv(.winapi)(hwnd: Handle, index: i32, value: isize) -> isize;
 extern "user32" GetWindowLongPtrW: proc.callconv(.winapi)(hwnd: Handle, index: i32) -> isize;
 extern "user32" SetWindowTextW: proc.callconv(.winapi)(hwnd: Handle, text: [*]u16) -> i32;
@@ -243,7 +240,17 @@ WM_NCHITTEST: u32 = 0x0084;
 WM_DISPLAYCHANGE: u32 = 0x007e;
 WM_CLIPBOARDUPDATE: u32 = 0x031d;
 WM_WAKE: u32 = 0x8002;                  // WM_APP + 2 (wintray's WM_TRAY is + 1): `wake`
+WM_PAINT: u32 = 0x000f;
+WM_CONTEXTMENU: u32 = 0x007b;
+WM_NCLBUTTONDOWN: u32 = 0x00a1;
 WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
+WM_NCRBUTTONDOWN: u32 = 0x00a4;
+WM_NCRBUTTONUP: u32 = 0x00a5;
+WM_NCPOINTERDOWN: u32 = 0x0242;
+WM_SYSCOMMAND: u32 = 0x0112;
+WM_ENTERMENULOOP: u32 = 0x0211;
+WM_ENTERSIZEMOVE: u32 = 0x0231;
+SC_KEYMENU: usize = 0xf100;
 WM_SIZING: u32 = 0x0214;
 WS_EX_LAYERED: isize = 0x00080000;
 WM_MOUSELEAVE: u32 = 0x02a3;
@@ -364,6 +371,7 @@ State := struct {
     hid: hid.Hid = .{ },            // Sony's and Nintendo's pads (XInput doesn't see them)
     winjoy: winjoy.WinJoy = .{ },   // other HID game controllers: wheels, sticks, other pads
     file_list: types.FileList = .{ },   // the last drop or dialog's (Window.files)
+    asked: ?*mut winshell.Asked = null, // the file dialog that is open
     drops: ?*mut winshell.Target = null,    // null: drops come as WM_DROPFILES
     look: types.Appearance = .{ },  // the desktop's look, as last read
     watching_look: bool = false,    // the program asked: `.appearance` events
@@ -591,6 +599,7 @@ create := proc(options: WindowOptions, opener: ?*mut State) -> Result(MediaError
         if opener? => o: { o*.keys_to = state }
     }
     _ = ShowWindow(hwnd, 4 if floating else 5);    // SW_SHOWNOACTIVATE: the owner keeps the focus
+    winpump.opened();
     this := Window{ .state = state };
     if options.fullscreen {
         this&.fullscreen(true);
@@ -603,6 +612,8 @@ Window.close := proc(this: *mut Self) {
         this.capture(false);
     }
     state := this*.state;
+    if state*.asked? => dialog: { dialog.dismiss() }
+    let_go := winpump.closed(state*.hwnd);
     drop_layer(state);
     restore_mode(state);
     if state*.custom? => c: { _ = DestroyCursor(c) }
@@ -626,7 +637,7 @@ Window.close := proc(this: *mut Self) {
         if o*.keys_to == state { o*.keys_to = null }
     }
     _ = DestroyWindow(state*.hwnd);
-    std.heap.allocator.destroy(state);
+    if let_go { std.heap.allocator.destroy(state) }
     this* = undefined;
 };
 
@@ -1372,12 +1383,8 @@ Window.wait := proc(this: *mut Self, events: *mut []Event) -> *mut []Event {
 
 Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut []Event {
     s := this*.state;
-    msg: Msg = undefined;
     while true {
-        while PeekMessageW(msg mut&, null, 0, 0, 1) != 0 {
-            _ = TranslateMessage(msg&);
-            _ = DispatchMessageW(msg&);
-        }
+        winpump.take();
         if s*.first {
             s*.pads mut&.focus(s*.focused or GetActiveWindow() != null);
             if s*.wgi mut&.ready() {
@@ -1402,8 +1409,10 @@ Window.gather := proc(this: *mut Self, events: *mut []Event, wait: bool) -> *mut
         if !wait or s*.count > 0 or s*.pads.queued > 0 {
             break;
         }
-        // XInput has no events: wake to look at the pads (and for new ones)
-        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if s*.xinput&.any() or s*.wgi&.any() or s*.hid&.any() or s*.winjoy&.any() else 1000, 0x04ff);
+        // XInput has no events: wake to look at the pads (and for new ones);
+        // and a loop of Windows' own goes on only while we take messages
+        often := s*.xinput&.any() or s*.wgi&.any() or s*.hid&.any() or s*.winjoy&.any() or winpump.holding();
+        _ = MsgWaitForMultipleObjects(0, null, 0, 8 if often else 1000, 0x04ff);
     }
     this*.captured = s*.captured;
     n := std.math.min(events.len, s*.count);
@@ -1623,6 +1632,26 @@ pointer_event := proc(s: *mut State, msg: u32, wparam: usize) {
 };
 
 window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize {
+    switch msg {
+        // a loop of Windows' own may start here, that lasts until the
+        // person lets go of the frame or closes the menu
+        WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCPOINTERDOWN, WM_SYSCOMMAND, WM_CONTEXTMENU, WM_ENTERSIZEMOVE, WM_ENTERMENULOOP, wintray.WM_TRAY do {
+            winpump.may_hold(hwnd);
+        }
+        winpump.WM_REST do {
+            winpump.rest();
+            return 0;
+        }
+        else { }
+    }
+    result := on_message(hwnd, msg, wparam, lparam);
+    // inside such a loop, the program's turn: it has seen to the input
+    // waiting, or the window has another size to draw
+    if msg == WM_PAINT or msg == WM_SIZE { winpump.rest() }
+    return result;
+};
+
+on_message := proc(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize {
     at := GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if at == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1652,6 +1681,13 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
         }
         WM_WAKE do {
             s.push(.woken);
+            return 0;
+        }
+        winshell.WM_CHOSEN do {
+            if s*.asked? => dialog: and dialog*.over&.load(.acquire) {
+                s*.asked = null;
+                s.push(.{ .chosen = dialog.take(s*.file_list mut&) });
+            }
             return 0;
         }
         WM_CLIPBOARDUPDATE do {
@@ -1807,7 +1843,16 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
             }
             return 0;
         }
-        WM_SYSCHAR do { return 0 }
+        WM_SYSCHAR do {
+            // Alt+Space: the window's menu (not in the middle of a game)
+            if wparam == 0x20 and !s*.captured { return DefWindowProcW(hwnd, msg, wparam, lparam) }
+            return 0;
+        }
+        WM_SYSCOMMAND do {
+            // Alt or F10 pressed alone would take the keys to a menu bar
+            // that isn't there: the next key would be lost
+            if wparam & 0xfff0 == SC_KEYMENU and lparam != 0x20 { return 0 }
+        }
         WM_DROPFILES do {
             // files dropped, when OLE's drop target couldn't be had
             drop := Handle.from(wparam);
@@ -2422,12 +2467,12 @@ Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Res
 };
 
 // Shows the system's open (or save) dialog; a `.chosen` event says when it
-// closed, and `files()` has what was chosen. Here it waits while the
-// dialog is open (it is modal: the window still redraws its frame).
+// closed, and `files()` has what was chosen. The program keeps running
+// meanwhile; the window takes no input.
 Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
     s := this*.state;
-    got := winshell.choose(s*.hwnd, dialog, s*.file_list mut&);
-    s.push(.{ .chosen = got });
+    if s*.asked != null { return .{ .file = "a file dialog is already open"& } }
+    s*.asked = winshell.ask(s*.hwnd, dialog)? orelse return .out_of_memory;
     return .ok;
 };
 
