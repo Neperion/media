@@ -26,6 +26,17 @@ main := proc() -> i32 {
     defer again mut&.drop(a);
     check(again.width == pic.width and again.pixels.len == pic.pixels.len, "one Image"&);
     check(image.format_of(png)? == .png and media.image.info(png).ok.format == .png, "one Format"&);
+    small := media.image.thumbnail(a, png, 8).ok;
+    defer small mut&.drop(a);
+    check(small.width <= 8 and small.height <= 8 and small.pixels.len > 0, "a thumbnail"&);
+    // the limits a program sets, by either name
+    few: codec_image.Limits = image.Limits{ .max_pixels = 10 };
+    refused := false;
+    switch image.decode(a, png, few) {
+        .err => e: do { refused = e == .too_large }
+        else { }
+    }
+    check(refused, "one Limits"&);
     // a sound, and the mixer playing it
     samples: [64]f32 = [0.5].repeat(64);
     made := codec_sound.Sound{ .rate = 48000, .channels = 1, .samples = samples mut&[..] };
@@ -33,6 +44,13 @@ main := proc() -> i32 {
     clip: codec_sound.Sound = media.sound.decode(a, wav).ok;
     defer clip mut&.drop(a);
     check(clip.samples.len == 64 and clip.samples[7]* == 0.5, "one Sound"&);
+    short: codec_sound.Limits = sound.Limits{ .max_samples = 10 };
+    refused = false;
+    switch sound.decode(a, wav, short) {
+        .err => e: do { refused = e == .too_large }
+        else { }
+    }
+    check(refused, "one Limits of sounds"&);
     song: codec_sound.Reader = media.sound.open(a, wav).ok;
     defer song mut&.drop();
     some: [16]f32 = undefined;

@@ -16,6 +16,7 @@ export {
     Sound,
     SoundError,
     Format,
+    Limits,
     decode,
     open,
     Reader,
@@ -33,6 +34,7 @@ export {
 Sound := codec.Sound;
 SoundError := codec.SoundError;
 Format := codec.Format;
+Limits := codec.Limits;
 decode := codec.decode;
 open := codec.open;
 Reader := codec.Reader;
