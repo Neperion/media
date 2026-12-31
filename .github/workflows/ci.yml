@@ -80,6 +80,7 @@ jobs:
           done
           run nox run tests/mapping_test.nox -- mappings/gamecontrollerdb.txt
           run nox test tests/events_test.nox
+          run nox test tests/no_memory_test.nox
           fuzz=
           if [ "$RUNNER_OS" = Linux ]; then fuzz=--fuzz=5s; fi
           run nox test -O safe tests/endless_test.nox

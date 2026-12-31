@@ -1316,9 +1316,14 @@ headless Chrome and keeps a picture of it.
   controller mappings and reports, camera pictures, drops) and
   `tests/messages_fuzz.nox` (D-Bus, the portal, the input method, the sound
   server): damaged input, changed at random with `nox test -O safe FILE
-  --fuzz=1m`. What once failed is kept in `tests/testdata/fuzz/`.
+  --fuzz=1m`, and two minutes each every week on GitHub. What once failed
+  is kept in `tests/testdata/fuzz/`.
 - `tests/endless_test.nox`: two fonts made to never end.
-- `tests/speed_test.nox`: the table in Speed below.
+- `tests/no_memory_test.nox`: memory that runs out at each allocation of
+  shaping a text, drawing its glyphs and taking in dropped files: always an
+  error, nothing kept.
+- `tests/speed_test.nox`: the table in Speed below; `tools/against_c.nox`
+  does the same jobs with FreeType, HarfBuzz, SDL2 and libjpeg-turbo.
 - `tests/readme.nox`: the program of Getting started, built and run.
 - `tests/page/window.mjs`: `tests/page/window.nox` in headless Chrome: the
   picture, keys, mouse, touch, clipboard, a wake, the title, sizes, sound.
@@ -1329,18 +1334,19 @@ headless Chrome and keeps a picture of it.
 
 ## Speed
 
-On one core of a 2.1 GHz Xeon (`nox test -O fast tests/speed_test.nox
---bench`):
+On one core of a 2.1 GHz Xeon, beside the C library a program would use
+for the same job (`tests/speed_test.nox` and `tools/against_c.nox`, built
+with `-O fast`):
 
-| What | Time |
-|---|---|
-| A letter from its outline to a picture, 16 pixels | 3.3 µs |
-| The width of a line of 52 letters, with kerning | 7 µs |
-| A line of 42 Arabic characters shaped | 20 µs |
-| 10 ms of 16 sounds mixed, in stereo | 40 µs |
-| A camera's picture of 1280x720, YUYV | 1.6 ms |
-| The same, a simple Motion JPEG one | 4.8 ms |
-| `present` of 1280x720, X11 | 1.3 ms |
+| What | media | In C |
+|---|---|---|
+| 52 letters, from their outlines to pictures, 16 pixels | 150 µs | FreeType: 150 µs |
+| The width of a line of 52 letters, with kerning | 5.4 µs | HarfBuzz: 3.2 µs |
+| A line of 42 Arabic characters shaped | 8.4 µs | HarfBuzz: 4 µs |
+| 10 ms of 16 sounds mixed, in stereo | 38 µs | SDL2: 150 µs |
+| `present` of 1280x720, X11 | 1 ms | SDL2: 3.1 ms |
+| A camera's picture of 1280x720, YUYV | 1.5 ms | SDL2: 0.43 ms |
+| The same, a simple Motion JPEG one | 4.5 ms | libjpeg-turbo: 1.4 ms |
 
 `Window.wait` sleeps until something happens: a program that waits uses no
 processor time meanwhile, except that with a gamepad there it looks at it
