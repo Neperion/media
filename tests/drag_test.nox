@@ -1,0 +1,345 @@
+// Whether a program goes on drawing while the person holds its window: by
+// the title bar, by an edge, by a button of the frame, with a menu open.
+// Windows and macOS run loops of their own then. A second thread moves the
+// real mouse, and the longest time between two frames says if the program
+// stopped. It needs a desktop to itself for half a minute, since it takes
+// the mouse:
+//
+//     nox run tests/drag_test.nox        (Windows, macOS)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../media.nox");
+
+windows := builtin.target.os == .windows;
+macos := builtin.target.os == .macos;
+hand := import("hands/windows.nox" if windows else "hands/mac.nox");
+
+Count := std.atomic.Value(u32);
+
+// What the two threads share.
+static win: media.Window = undefined;           // (the hand only wakes it)
+static area_x: std.atomic.Value(i32) = .{ .raw = 0 };
+static area_y: std.atomic.Value(i32) = .{ .raw = 0 };
+static area_width: std.atomic.Value(i32) = .{ .raw = 0 };
+static area_height: std.atomic.Value(i32) = .{ .raw = 0 };
+static scale: f32 = 1.0;
+static focused: std.atomic.Value(bool) = .{ .raw = true };
+static waits: std.atomic.Value(bool) = .{ .raw = false };       // the program waits for events
+static frames: Count = .{ .raw = 0 };
+static gap: Count = .{ .raw = 0 };              // the longest between two frames, ms
+static last: Count = .{ .raw = 0 };             // when the last one was, ms since the start
+static letters: Count = .{ .raw = 0 };          // `a` pressed
+static resizes: Count = .{ .raw = 0 };
+static asks: std.atomic.Value(bool) = .{ .raw = false };        // the program opens a file dialog
+static answers: Count = .{ .raw = 0 };          // `.chosen` with nothing chosen
+static done: std.atomic.Value(bool) = .{ .raw = false };
+static started: f64 = 0.0;
+static failed: usize = 0;
+
+ms_now := proc() -> u32 {
+    return u32.from((media.seconds() - started) * 1000.0);
+};
+
+place := proc() -> hand.Area {
+    return .{
+        .x = area_x&.load(.relaxed),
+        .y = area_y&.load(.relaxed),
+        .width = area_width&.load(.relaxed),
+        .height = area_height&.load(.relaxed),
+        .scale = scale,
+    };
+};
+
+// Starts a measurement.
+begin := proc() {
+    hand.sleep_ms(150);
+    frames mut&.store(0, .relaxed);
+    gap mut&.store(0, .relaxed);
+    resizes mut&.store(0, .relaxed);
+    letters mut&.store(0, .relaxed);
+};
+
+// Ends it: what happened since.
+end := proc(what: *str) {
+    count := frames&.load(.relaxed);
+    longest := std.math.max(gap&.load(.relaxed), ms_now() - last&.load(.relaxed));
+    // (a busy machine without a graphics card may be late by itself)
+    need(count > 15 and longest < 200, what);
+    println(f"    {what}: {count} frames, at most {longest} ms apart, {resizes&.load(.relaxed)} sizes");
+};
+
+need := proc(ok: bool, what: *str) {
+    if !ok { failed += 1 }
+    println(f"{"ok"& if ok else "FAILED"&}: {what}");
+};
+
+// The mouse is at `at`, and stays. (Wine sometimes puts it back where it was
+// a moment ago, when it hears of that place late.)
+go_to := proc(at: [2]i32) {
+    for _ in 0..20 {
+        hand.move_to(at);
+        hand.sleep_ms(30);
+        if hand.pointer() == at { return }
+    }
+};
+
+// Its button is held down there.
+hold := proc(at: [2]i32) {
+    for _ in 0..5 {
+        go_to(at);
+        begin();
+        hand.press();
+        hand.sleep_ms(20);
+        if hand.pointer() == at { return }
+        hand.release();
+    }
+};
+
+// The program opens a file dialog, and goes on drawing while the system
+// loads it (the first one for seconds) and while it is open. Not while a Mac
+// makes it: AppKit does that on the program's own thread.
+ask := proc(what: *str) {
+    begin();
+    asks mut&.store(true, .relaxed);
+    need(until(focused&, false), "the dialog has the keyboard"&);
+    if macos {
+        println(f"    made in {gap&.load(.relaxed)} ms");
+        begin();
+    }
+    hand.sleep_ms(900);
+    end(what);
+};
+
+// Waits until the program says so, for up to 20 seconds.
+until := proc(flag: *std.atomic.Value(bool), value: bool) -> bool {
+    for _ in 0..400 {
+        if flag*&.load(.relaxed) == value { return true }
+        hand.sleep_ms(50);
+    }
+    return false;
+};
+
+use_hand := proc() {
+    hand.sleep_ms(1000);
+    // (a click in it, so that it has the keyboard)
+    a := place();
+    go_to(hand.bar(a));
+    hand.press();
+    hand.release();
+    hand.sleep_ms(600);
+    need(focused&.load(.relaxed), "the window has the keyboard"&);
+
+    begin();
+    hand.sleep_ms(600);
+    end("nothing held"&);
+
+    a = place();
+    hold(hand.bar(a));
+    for _ in 0..40 {
+        hand.move_by(3, 2);
+        hand.sleep_ms(20);
+    }
+    end("moved by its title bar"&);
+    hand.release();
+    hand.sleep_ms(200);
+    b := place();
+    println(f"    from {a.x} {a.y} to {b.x} {b.y}");
+    need(b.x > a.x + 40 and b.y > a.y + 20, "the window moved"&);
+
+    hold(hand.edge(b));
+    for _ in 0..40 {
+        hand.move_by(3, 0);
+        hand.sleep_ms(20);
+    }
+    many := resizes&.load(.relaxed);
+    hand.sleep_ms(300);                 // held still
+    end("resized by its edge"&);
+    hand.release();
+    hand.sleep_ms(200);
+    a = place();
+    println(f"    from {b.width} wide to {a.width}");
+    need(a.width > b.width + 40, "the window grew"&);
+    need(many >= 10, "its sizes came while the edge was held"&);
+
+    hold(hand.bar(a));
+    hand.sleep_ms(900);
+    end("its title bar held still"&);
+    hand.release();
+
+    hold(hand.close_button(a));
+    hand.sleep_ms(900);
+    end("its close button held"&);
+    button := hand.close_button(a);
+    go_to([button[0] + 150, button[1] + 100]);    // (let go elsewhere: nothing closes)
+    hand.release();
+
+    hand.open_menu(a);
+    hand.sleep_ms(200);                 // (the system makes the menu first)
+    begin();
+    hand.sleep_ms(900);
+    end("a menu open"&);
+    hand.escape();
+    hand.sleep_ms(200);
+
+    if windows {
+        begin();
+        hand.menu_by_keys();
+        hand.sleep_ms(600);
+        end("the window's menu opened by Alt and Space"&);
+        hand.letter();                  // (the menu's, not the program's)
+        hand.escape();
+        hand.sleep_ms(200);
+        need(letters&.load(.relaxed) == 0, "a letter goes to the open menu"&);
+
+        begin();
+        for vk: in hand.lone_keys() {
+            hand.tap(vk*);
+            hand.sleep_ms(200);
+            hand.letter();
+            hand.sleep_ms(200);
+        }
+        end("Alt and F10 alone"&);
+        need(letters&.load(.relaxed) == 2, "the letters after them come"&);
+    }
+
+    ask("a file dialog open"&);
+    need(answers&.load(.relaxed) == 0, "it is open"&);
+    hand.escape();
+    hand.sleep_ms(500);
+    need(answers&.load(.relaxed) == 1, "Escape closes it, and the program hears"&);
+    need(until(focused&, true), "the window has the keyboard again"&);
+    letters mut&.store(0, .relaxed);
+    hand.letter();
+    hand.sleep_ms(200);
+    need(letters&.load(.relaxed) == 1, "a letter typed after it comes"&);
+
+    if macos {
+        // (asked for from inside a loop of AppKit's own)
+        hand.open_menu(a);
+        hand.sleep_ms(400);
+        ask("a file dialog over an open menu"&);
+        hand.escape();
+        hand.sleep_ms(300);
+        hand.escape();
+        hand.sleep_ms(300);
+        need(answers&.load(.relaxed) == 2, "it closes too"&);
+    }
+
+    begin();
+    hand.sleep_ms(600);
+    end("after all that"&);
+
+    // a program that waits for events hears of each size, and sleeps
+    // between them
+    waits mut&.store(true, .relaxed);
+    a = place();
+    hold(hand.edge(a));
+    held := hand.pointer();
+    for _ in 0..40 {
+        hand.move_by(-3, 0);
+        hand.sleep_ms(20);
+    }
+    many = resizes&.load(.relaxed);
+    turns := frames&.load(.relaxed);
+    hand.sleep_ms(1500);
+    still := frames&.load(.relaxed) - turns;
+    hand.release();
+    println(f"    waiting: {many} sizes in {turns} turns, then {still} turns in 1.5 s (held at {held}, the edge is at {hand.edge(a)})");
+    need(many >= 10, "a program that waits hears of the sizes"&);
+    need(still < 20, "and sleeps while nothing happens"&);
+    waits mut&.store(false, .relaxed);
+    win&.wake();
+    hand.move_by(0, 300);
+
+    // closed while it is held
+    a = place();
+    go_to(hand.edge(a));
+    hand.press();
+    for _ in 0..10 {
+        hand.move_by(3, 0);
+        hand.sleep_ms(20);
+    }
+    done mut&.store(true, .release);
+    hand.sleep_ms(800);
+    hand.release();
+};
+
+SIZE := 800;
+static pixels: [SIZE * SIZE]u32 = [0x3060a0].repeat(SIZE * SIZE);
+
+main := proc() -> i32 {
+    // (over whatever else is on the desktop)
+    win = media.Window.open(.{ .title = "Held"&, .size = [420, 260], .position = [120, 160], .on_top = true }).ok orelse return 1;
+    started = media.seconds();
+    scale = win&.scale();
+    // (Windows may show only an outline of a held window: a server does)
+    whole := true;
+    if windows {
+        whole = hand.draws_whole_windows();
+        hand.draw_whole_windows(true);
+    }
+    t := std.thread.Thread.spawn(std.heap.allocator, use_hand, ()).ok orelse return 1;
+    before := media.seconds();
+    while !done&.load(.acquire) {
+        size := win&.size();
+        at := win&.position();
+        area_x mut&.store(at[0], .relaxed);
+        area_y mut&.store(at[1], .relaxed);
+        area_width mut&.store(i32.from(size[0]), .relaxed);
+        area_height mut&.store(i32.from(size[1]), .relaxed);
+
+        events: [64]media.Event = undefined;
+        got := win mut&.wait(events mut&[..]) if waits&.load(.relaxed) else win mut&.poll(events mut&[..]);
+        for e: in got {
+            switch e* {
+                .resized do { _ = resizes mut&.fetch_add(1, .relaxed) }
+                .focus => on: do { focused mut&.store(on, .relaxed) }
+                .key => k: do {
+                    if k.down and k.key == .a { _ = letters mut&.fetch_add(1, .relaxed) }
+                }
+                .chosen => some: do {
+                    if !some { _ = answers mut&.fetch_add(1, .relaxed) }
+                }
+                .quit do { need(false, "nobody asked to quit"&) }
+                else { }
+            }
+        }
+        if asks&.load(.relaxed) {
+            asks mut&.store(false, .relaxed);
+            need(win mut&.choose_file(.{ .title = "Open something"& }) == .ok, "a file dialog"&);
+            need(win mut&.choose_file(.{ }) != .ok, "one at a time"&);
+        }
+        size = win&.size();
+        w := std.math.min(size[0], SIZE);
+        h := std.math.min(size[1], SIZE);
+        win mut&.present(pixels&[0..usize.from(w * h)], w, h);
+        now := media.seconds();
+        ms := u32.from((now - before) * 1000.0);
+        before = now;
+        last mut&.store(ms_now(), .relaxed);
+        if ms > gap&.load(.relaxed) { gap mut&.store(ms, .relaxed) }
+        _ = frames mut&.fetch_add(1, .relaxed);
+        if !waits&.load(.relaxed) { hand.sleep_ms(8) }
+    }
+    before = media.seconds();
+    win mut&.close();
+    need(media.seconds() - before < 0.4, "closing a held window doesn't wait for the hand"&);
+    // another window works as the first did, and closes under its dialog
+    again := media.Window.open(.{ .title = "Again"&, .size = [300, 200] }).ok orelse return 1;
+    _ = again mut&.choose_file(.{ .title = "Open something else"& });
+    for _ in 0..100 {
+        events: [64]media.Event = undefined;
+        _ = again mut&.poll(events mut&[..]);
+        hand.sleep_ms(8);
+    }
+    before = media.seconds();
+    again mut&.close();
+    need(media.seconds() - before < 1.0, "closing a window closes its file dialog"&);
+    t.join();
+    if windows {
+        hand.draw_whole_windows(whole);
+    }
+    println("all passed"& if failed == 0 else "FAILED"&);
+    return i32.from(failed != 0);
+};

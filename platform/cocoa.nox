@@ -15,6 +15,7 @@ types := import("types.nox");
 utf16 := import("utf16.nox");
 pads := import("pads.nox");
 objc := import("objc.nox");
+aside := import("aside.nox");
 mackeys := import("mackeys.nox");
 
 export {
@@ -216,6 +217,7 @@ Shared := struct {
     flags: usize = 0,                       // the modifier keys as last seen
     drag_areas: types.DragAreas = .{ },
     file_list: types.FileList = .{ },
+    panel: Obj = null,                      // the file panel over it
     // text being typed (key_event): the program's text field, what an
     // input method or a dead key has so far, the characters a key gave
     typing: bool = false,                   // `text_input` said where
@@ -314,6 +316,7 @@ start := proc() -> bool {
     app.mode = (*Obj).from(mode)* if mode != 0 else objc.retain(string("kCFRunLoopDefaultMode"&));
     app.pasteboard_text = objc.retain(string("public.utf8-plain-text"&));
     make_menu(ns_app);
+    held mut&.watch();
     _ = send(ns_app, "finishLaunching\x00"&);
     app.ok = true;
     return true;
@@ -647,6 +650,7 @@ did_resize := proc.callconv(.C)(this: Obj, cmd: Sel, arg: Obj) -> usize {
             s.push(.maximized if zoomed else .restored);
         }
         place(s);
+        rest();                     // (its edge is held: the program draws the new size now)
     }
     return 0;
 };
@@ -1050,7 +1054,14 @@ make := proc(options: WindowOptions, parent: ?*mut Shared) -> Result(MediaError,
 
 Window.close := proc(this: *mut Self) {
     s := this*.s;
+    freed := let_go(s*.window);
     pool := objc.pool_push();
+    if s*.panel != null {
+        panel := s*.panel;
+        s*.panel = null;                        // (`panel_over` has nobody to tell)
+        _ = send_o(panel, "cancel:\x00"&, null);
+        objc.release(panel);
+    }
     if s*.captured { capture_pointer(false) }
     if s*.hidden { _ = send(class("NSCursor\x00"&), "unhide\x00"&) }
     if s*.old_mode != 0 { this.restore_mode() }
@@ -1080,7 +1091,7 @@ Window.close := proc(this: *mut Self) {
         }
     }
     s*.file_list mut&.drop(std.heap.allocator);
-    std.heap.allocator.destroy(s);
+    if freed { std.heap.allocator.destroy(s) }
     this* = undefined;
     if had_keys { give_keys(parent) }
 };
@@ -1788,20 +1799,156 @@ Window.watch := proc(this: *mut Self) {
     }
 };
 
-// Takes what the application's queue holds, waiting up to `seconds` for
-// the first: each event goes to its window, and on to AppKit.
+// Takes what the application's queue holds, waiting up to `wait` seconds
+// for the first: each event goes to its window, and on to AppKit.
+//
+// AppKit keeps some events for as long as the person holds the mouse: at a
+// window's edge, on a button of its frame, with a menu open. `sendEvent:`,
+// or for the menu bar already the taking of the event, then runs a loop of
+// its own, and a program that takes its events the plain way stands still
+// until they let go (docs/design.md says what others do about it). So the
+// events are taken on a stack of their own
+// (aside.nox), and from inside such a loop `rest` goes back to the program,
+// whose `poll` returns with the events so far; the next `pump` goes on
+// inside the loop.
+//
+// (Autorelease pools end in the order they were made, on whichever stack: a
+// caller must not hold one of its own across `pump`, which goes back into
+// AppKit's.)
 pump := proc(wait: f64) {
+    p := held mut&;
+    p*.wait = wait;
+    p*.until = seconds() + wait;
+    if p*.side.busy { p.go_on() }
+    _ = p*.side mut&.go();
+};
+
+Held := struct {
+    side: aside.Aside = .{ .work = take_all& },
+    sending: bool = false,          // AppKit has an event: a loop of its own may be running
+    wait: f64 = 0.0,                // how long this turn may last with nothing to tell,
+    until: f64 = 0.0,               // and when that is over
+    observer: usize = 0,            // the run loop's, that calls `rest`
+    timer: usize = 0,
+};
+
+static held: Held = .{ };
+
+// The work of the events' own stack.
+take_all := proc() {
     pool := objc.pool_push();
     defer objc.pool_pop(pool);
     dates := class("NSDate\x00"&);
-    until := send(dates, "distantPast\x00"&) if wait <= 0.0 else send_d(dates, "dateWithTimeIntervalSinceNow:\x00"&, wait);
+    until := send(dates, "distantPast\x00"&) if held.wait <= 0.0 else send_d(dates, "dateWithTimeIntervalSinceNow:\x00"&, held.wait);
     while true {
         e := objc.send_uoou(app.app, "nextEventMatchingMask:untilDate:inMode:dequeue:\x00"&, ANY_EVENT, until, app.mode, 1);
         if e == null { break }
         until = send(dates, "distantPast\x00"&);
-        if take(e) { _ = send_o(app.app, "sendEvent:\x00"&, e) }
+        if take(e) {
+            held.sending = true;
+            _ = send_o(app.app, "sendEvent:\x00"&, e);
+            held.sending = false;
+        }
     }
     _ = send(app.app, "updateWindows\x00"&);
+};
+
+// The program's turn, when a loop of AppKit's own has the events: once it
+// has seen to those waiting (the run loop is about to sleep), or the window
+// has another size to draw. In a `wait` with nothing to tell yet, not
+// before its time is over.
+rest := proc() {
+    p := held mut&;
+    if !p*.side.inside or !p.kept() { return }
+    if p*.wait > 0.0 and seconds() < p*.until {
+        told := false;
+        for w: in windows& {
+            if w*? => s: { told = told or s*.count > 0 }
+        }
+        if !told { return }
+    }
+    p*.side mut&.pause();
+};
+
+// Whether a loop of AppKit's own has the events. The menu bar's runs before
+// AppKit has given its event out: there only the run loop's mode says so.
+Held.kept := proc(this: *Self) -> bool {
+    if this*.sending { return true }
+    run_loop := (*proc.callconv(.C)() -> usize).from(objc.sym("CFRunLoopGetMain\x00"&))*();
+    mode := (*proc.callconv(.C)(run_loop: usize) -> Obj).from(objc.sym("CFRunLoopCopyCurrentMode\x00"&))*(run_loop);
+    if mode == null { return false }
+    defer (*proc.callconv(.C)(object: Obj)).from(objc.sym("CFRelease\x00"&))*(mode);
+    return (*proc.callconv(.C)(a: Obj, b: Obj) -> u8).from(objc.sym("CFEqual\x00"&))*(mode, app.mode) == 0;
+};
+
+// Before a loop of AppKit's own goes on: it would sleep until the next
+// event, and must come back sooner.
+Held.go_on := proc(this: *mut Self) {
+    run_loop := (*proc.callconv(.C)() -> usize).from(objc.sym("CFRunLoopGetMain\x00"&))*();
+    if this*.wait <= 0.0 {
+        (*proc.callconv(.C)(run_loop: usize)).from(objc.sym("CFRunLoopWakeUp\x00"&))*(run_loop);
+    } else if this*.timer != 0 {
+        now := (*proc.callconv(.C)() -> f64).from(objc.sym("CFAbsoluteTimeGetCurrent\x00"&))*();
+        (*proc.callconv(.C)(timer: usize, at: f64)).from(objc.sym("CFRunLoopTimerSetNextFireDate\x00"&))*(this*.timer, now + this*.wait);
+    }
+};
+
+// Has the run loop call `rest` before it sleeps, in every mode that AppKit's
+// own loops run it in, and a timer that ends the sleep of a `wait`.
+Held.watch := proc(this: *mut Self) {
+    run_loop := (*proc.callconv(.C)() -> usize).from(objc.sym("CFRunLoopGetMain\x00"&))*();
+    modes := (*usize).from(objc.sym("kCFRunLoopCommonModes\x00"&))*;
+    this*.observer = observe();
+    NEVER: f64 = 1.0e10;            // (a timer that repeats can be set again after it fired)
+    create_timer := (*proc.callconv(.C)(a: usize, at: f64, every: f64, flags: usize, order: isize, callback: *proc.callconv(.C)(timer: usize, info: usize), context: usize) -> usize).from(objc.sym("CFRunLoopTimerCreate\x00"&));
+    this*.timer = create_timer*(0, NEVER, NEVER, 0, 0, time_over&, 0);
+    if this*.timer != 0 {
+        (*proc.callconv(.C)(run_loop: usize, timer: usize, mode: usize)).from(objc.sym("CFRunLoopAddTimer\x00"&))*(run_loop, this*.timer, modes);
+    }
+};
+
+// An observer that calls `rest` before the run loop sleeps; 0: there is none.
+observe := proc() -> usize {
+    run_loop := (*proc.callconv(.C)() -> usize).from(objc.sym("CFRunLoopGetMain\x00"&))*();
+    modes := (*usize).from(objc.sym("kCFRunLoopCommonModes\x00"&))*;
+    BEFORE_WAITING: usize = 1 << 5;
+    create := (*proc.callconv(.C)(a: usize, activities: usize, repeats: u8, order: isize, callback: *proc.callconv(.C)(observer: usize, activity: usize, info: usize), context: usize) -> usize).from(objc.sym("CFRunLoopObserverCreate\x00"&));
+    observer := create*(0, BEFORE_WAITING, 1, 0, before_sleep&, 0);
+    if observer != 0 {
+        (*proc.callconv(.C)(run_loop: usize, observer: usize, mode: usize)).from(objc.sym("CFRunLoopAddObserver\x00"&))*(run_loop, observer, modes);
+    }
+    return observer;
+};
+
+before_sleep := proc.callconv(.C)(observer: usize, activity: usize, info: usize) {
+    _ = observer;
+    _ = activity;
+    _ = info;
+    rest();
+};
+
+time_over := proc.callconv(.C)(timer: usize, info: usize) {
+    _ = timer;
+    _ = info; // (the run loop goes round: `before_sleep` is next)
+};
+
+// Before a window closes: a loop of AppKit's own that holds it ends, as if
+// the person had let go of the mouse, or closed the menu.
+// False when one didn't: it may still go on with the window.
+let_go := proc(window: Obj) -> bool {
+    if !held.side.busy { return true }
+    menu := send(app.app, "mainMenu\x00"&);
+    if menu != null { _ = send(menu, "cancelTrackingWithoutAnimation\x00"&) }
+    for _ in 0..50 {
+        if !held.side.busy { break }
+        // (a loop that follows the mouse ends when its button goes up)
+        pool := objc.pool_push();
+        up := objc.mouse_event(2, .{ }, objc.get_i(window, "windowNumber\x00"&));
+        if up != null { _ = objc.send_ou(app.app, "postEvent:atStart:\x00"&, up, 1) }
+        objc.pool_pop(pool);
+        pump(0.0);
+    }
+    return !held.side.busy;
 };
 
 APPLICATION_DEFINED: usize = 15;            // NSEventTypeApplicationDefined
@@ -1847,6 +1994,9 @@ take := proc(e: Obj) -> bool {
                 if menu*.popup and menu != w { menu.push(.dismissed) }
             }
         }
+    }
+    if w*.panel != null and (kind <= 7 or kind == 22 or (kind >= 25 and kind <= 27)) {
+        return true;                                // a file panel is: AppKit sees to it
     }
     if w*.blocker? => dialog: {
         // a modal dialog is open over this window: its input stops here
@@ -2431,14 +2581,17 @@ Window.read_file := proc(this: *mut Self, i: usize, a: std.mem.Allocator) -> Res
     return std.fs.read_file(std.Stream.blocking(), a, files.paths[i]*).ok orelse return .{ .file = "can't read the file"& };
 };
 
-// The open or save panel (NSOpenPanel, NSSavePanel): it waits for the
-// person; `.chosen` follows at once.
+// The open or save panel (NSOpenPanel, NSSavePanel), as a sheet over the
+// window: AppKit runs no loop of its own for one, and calls `panel_over`
+// once the person is done.
 Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(MediaError) {
     s := this*.s;
+    if s*.panel != null { return .{ .file = "a file dialog is already open"& } }
     pool := objc.pool_push();
     defer objc.pool_pop(pool);
+    isa := objc.sym("_NSConcreteStackBlock\x00"&);
     panel := send(class("NSSavePanel\x00"&) if dialog.save else class("NSOpenPanel\x00"&), "savePanel\x00"& if dialog.save else "openPanel\x00"&);
-    if panel == null { return .{ .file = "no file panel"& } }
+    if panel == null or isa == 0 { return .{ .file = "no file panel"& } }
     if dialog.title.len > 0 { _ = send_o(panel, "setMessage:\x00"&, string(dialog.title)) }
     if dialog.save {
         if dialog.name.len > 0 { _ = send_o(panel, "setNameFieldStringValue:\x00"&, string(dialog.name)) }
@@ -2465,11 +2618,41 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
         }
     }
     if !any and objc.array_count(kinds) > 0 { _ = send_o(panel, "setAllowedFileTypes:\x00"&, kinds) }
+    s*.panel = objc.retain(panel);
+    // (AppKit makes its own copy)
+    over := PanelBlock{ .isa = isa, .invoke = usize.from(panel_over&), .about = usize.from(panel_block_size&), .s = s, .panel = panel, .save = dialog.save };
+    objc.send_op(panel, "beginSheetModalForWindow:completionHandler:\x00"&, s*.window, usize.from(over&));
+    return .ok;
+};
+
+// A block as the Objective-C runtime lays one out, and what this one holds.
+PanelBlock := struct.ordered {
+    isa: usize,
+    flags: i32 = 0,
+    reserved: i32 = 0,
+    invoke: usize,
+    about: usize,
+    s: *mut Shared,
+    panel: Obj,
+    save: bool,
+};
+PanelBlockSize := struct.ordered { reserved: usize = 0, size: usize };
+static panel_block_size: PanelBlockSize = .{ .size = PanelBlock.size };
+
+panel_over := proc.callconv(.C)(this: *PanelBlock, answer: isize) {
+    panel := this*.panel;
+    s := this*.s;
+    open := false;
+    for w: in windows& {
+        if w*? => o: { open = open or o == s }
+    }
+    if !open or s*.panel != panel { return }        // (its window closed)
+    s*.panel = null;
+    defer objc.release(panel);
     a := std.heap.allocator;
     s*.file_list mut&.clear();
-    chosen := objc.get_i(panel, "runModal\x00"&) == 1;
-    if chosen {
-        if dialog.save {
+    if answer == 1 {
+        if this*.save {
             if objc.string_of(send(send(panel, "URL\x00"&), "path\x00"&))? => path: { _ = s*.file_list mut&.add_path(a, path) }
         } else {
             urls := send(panel, "URLs\x00"&);
@@ -2478,9 +2661,13 @@ Window.choose_file := proc(this: *mut Self, dialog: types.FileDialog) -> Result(
             }
         }
     }
+    // (AppKit doesn't always give the keyboard back)
+    _ = send_o(panel, "orderOut:\x00"&, null);
     _ = send_o(s*.window, "makeKeyAndOrderFront:\x00"&, null);
-    s.push(.{ .chosen = chosen });
-    return .ok;
+    s.push(.{ .chosen = answer == 1 });
+    // (an event for nobody: a `wait` returns at once)
+    e := objc.other_event(APPLICATION_DEFINED, 0, 0, 0);
+    if e != null { _ = objc.send_ou(app.app, "postEvent:atStart:\x00"&, e, 0) }
 };
 
 Window.open_link := proc(this: *mut Self, url: *str) -> Result(MediaError) {

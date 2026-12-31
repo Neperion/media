@@ -200,3 +200,63 @@ jobs:
             nox build "$f" --target x86_64-windows -o /tmp/out.exe
             nox build "$f" --target wasm32-freestanding -O fast -o /tmp/out.wasm
           done
+
+  # What only a real desktop shows: a window held by the title bar, an edge
+  # or a menu with a real mouse (Windows' and macOS's own loops). Built on
+  # Linux, run on each system.
+  held-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh
+      - name: Build the tests
+        working-directory: media
+        run: |
+          mkdir -p ../held
+          for t in aside drag; do
+            ../nox/bin/nox build tests/${t}_test.nox --target x86_64-windows -o ../held/$t.exe
+            ../nox/bin/nox build tests/${t}_test.nox --target aarch64-macos -o ../held/$t-macos
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: held
+          path: held
+
+  held:
+    needs: held-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: held
+      - name: Work that pauses in the middle
+        if: always()
+        shell: bash
+        run: |
+          chmod +x *-macos
+          if [ "$RUNNER_OS" = Windows ]; then ./aside.exe; else ./aside-macos; fi
+      - name: A window held with the mouse
+        if: always()
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then ./drag.exe; else ./drag-macos; fi

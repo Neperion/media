@@ -6,6 +6,12 @@ which may break code. What does is marked **breaking** here.
 
 ## Unreleased
 
+- A window held by the mouse goes on drawing on Windows and macOS: while it
+  is dragged or resized, a button of its frame is held, or a menu or a file
+  dialog is open. `poll` comes back there too, so the program stays an
+  ordinary loop. Windows starts no menu any more at Alt or F10 alone.
+- A file dialog opens without stopping the program: on Windows from a thread
+  of its own, on macOS as a sheet over the window.
 - A character is a `char`, Nox's new type for one, where it was a `u32`
   (**breaking**): `.text` events, `Window.key_char`, `text.next_char`, and
   what `Font.glyph_index` and `text.font_for` take. `font&.glyph_index('A')`

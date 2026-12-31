@@ -1,0 +1,69 @@
+// A procedure on a stack of its own, which can stop in the middle and go on
+// later, on the same thread. Windows and macOS run loops of their own while
+// the person holds a window's edge or opens a menu, and don't come back
+// until they let go: with the taking of messages in an `Aside`, media
+// `pause`s inside such a loop, the program has its frame, and the next
+// `go` goes on inside the loop where it was.
+//
+// The caller of `go` may be a fiber itself (a task of std's `Evented`),
+// and not the same one each time.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+port := import("asidewin.nox" if builtin.target.os == .windows else "asidemac.nox");
+
+export {
+    Aside,
+}
+
+Aside := struct {
+    work: *proc(),
+    // the work is in the middle: `go` goes on with it
+    busy: bool = false,
+    // the work's stack is the one running
+    inside: bool = false,
+    made: bool = false,                     // it has its stack
+    here: port.Context = undefined,         // the work, while it is paused
+    back: port.Context = undefined,         // the caller of `go`, while the work runs
+};
+
+// Starts the work, or goes on with it: true once it is done, false when it
+// paused. The `Aside` must stay where it is from the first `go` on.
+Aside.go := proc(this: *mut Self) -> bool {
+    if this*.inside { return false }
+    ready := port.enter(this*.back mut&);
+    if ready and !this*.made { this*.made = port.make(this*.here mut&, keep_working&, usize.from(this)) }
+    if !ready or !this*.made {
+        // no stack for it: to its end, on the caller's
+        this*.work*();
+        return true;
+    }
+    this*.busy = true;
+    this*.inside = true;
+    port.switch_to(this*.back mut&, this*.here&);
+    this*.inside = false;
+    return !this*.busy;
+};
+
+// Called by the work: `go` returns false, and this returns at the next
+// `go`.
+Aside.pause := proc(this: *mut Self) {
+    if this*.inside { port.switch_to(this*.here mut&, this*.back&) }
+};
+
+// Frees the stack. Work still in the middle is left there for good: its
+// stack stays.
+Aside.drop := proc(this: *mut Self) {
+    if this*.made and !this*.busy { port.free(this*.here mut&) }
+    this*.made = false;
+};
+
+// What the work's stack runs, for as long as it is there.
+keep_working := proc(at: usize) {
+    this := (*mut Aside).from(at);
+    while true {
+        this*.work*();
+        this*.busy = false;
+        this.pause();
+    }
+};

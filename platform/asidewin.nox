@@ -1,0 +1,81 @@
+// Stacks for aside.nox on Windows: fibers.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+
+export {
+    Context,
+    enter,
+    make,
+    switch_to,
+    free,
+}
+
+// A fiber, and what starts it.
+Context := struct {
+    fiber: usize = 0,
+    entry: *proc(at: usize) = undefined,
+    at: usize = 0,
+};
+
+// Before a switch from the caller's stack: which fiber the caller is. Its
+// thread becomes one the first time, and stays one: std's `Evented` starts
+// from there too, and would lose its place if the thread changed back.
+enter := proc(caller: *mut Context) -> bool {
+    if IsThreadAFiber() == 0 {
+        made := ConvertThreadToFiber(null)? orelse return false;
+        caller*.fiber = usize.from(made);
+    } else {
+        caller*.fiber = this_fiber();
+    }
+    return true;
+};
+
+// Room for a stack, touched only as far as it is used: what Windows gives a
+// thread.
+RESERVE: usize = 1 << 20;
+COMMIT: usize = 1 << 16;
+
+make := proc(to: *mut Context, entry: *proc(at: usize), at: usize) -> bool {
+    to*.entry = entry;
+    to*.at = at;
+    made := CreateFiberEx(COMMIT, RESERVE, 0, start&, ([*mut]u8).from(to))? orelse return false;
+    to*.fiber = usize.from(made);
+    return true;
+};
+
+start := proc.callconv(.winapi)(param: ?[*mut]u8) {
+    nox_rt_thread_start();              // room for the crash handler after an overflow
+    this := (*Context).from(param?);
+    this*.entry*(this*.at);
+};
+
+switch_to := proc(from: *mut Context, to: *Context) {
+    _ = from;                           // (the fiber running keeps its own)
+    SwitchToFiber(([*mut]u8).from(to*.fiber));
+};
+
+free := proc(this: *mut Context) {
+    DeleteFiber(([*mut]u8).from(this*.fiber));
+    this*.fiber = 0;
+};
+
+// The fiber running, which only the thread's own block tells (Windows'
+// headers read it there too: GetCurrentFiber is not a procedure of a DLL).
+this_fiber := proc() -> usize {
+    if builtin.target.arch == .x86_64 {
+        return builtin.assemble("movq %gs:32, %rax", .{ }, struct { rax: usize }).rax;
+    } else if builtin.target.arch == .aarch64 {
+        return builtin.assemble("ldr x0, [x18, #32]", .{ }, struct { x0: usize }).x0;
+    } else {
+        return builtin.assemble("movl %fs:16, %eax", .{ }, struct { eax: usize }).eax;
+    }
+};
+
+extern nox_rt_thread_start: proc();
+
+extern "kernel32" IsThreadAFiber: proc.callconv(.winapi)() -> i32;
+extern "kernel32" ConvertThreadToFiber: proc.callconv(.winapi)(param: ?[*mut]u8) -> ?[*mut]u8;
+extern "kernel32" CreateFiberEx: proc.callconv(.winapi)(commit: usize, reserve: usize, flags: u32, start: *proc.callconv(.winapi)(param: ?[*mut]u8), param: ?[*mut]u8) -> ?[*mut]u8;
+extern "kernel32" SwitchToFiber: proc.callconv(.winapi)(fiber: [*mut]u8);
+extern "kernel32" DeleteFiber: proc.callconv(.winapi)(fiber: [*mut]u8);

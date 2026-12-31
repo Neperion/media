@@ -1,0 +1,124 @@
+// The mouse and keyboard of drag_test.nox on macOS: Quartz's events, posted
+// where the hardware's come in. The program that runs it (a terminal) needs
+// the permission to control the computer (Settings, Privacy & Security,
+// Accessibility).
+std := import("std.nox");
+using std.prelude;
+c := import("c");
+objc := import("../../platform/objc.nox");
+
+export {
+    Area,
+    move_to,
+    pointer,
+    move_by,
+    press,
+    release,
+    open_menu,
+    menu_by_keys,
+    tap,
+    letter,
+    escape,
+    lone_keys,
+    bar,
+    edge,
+    close_button,
+    sleep_ms,
+}
+
+// The drawable area on the desktop, in pixels.
+Area := struct { x: i32, y: i32, width: i32, height: i32, scale: f32 };
+
+Point := struct.ordered { x: f64, y: f64 };
+
+static at: Point = .{ .x = 0.0, .y = 0.0 };
+static down: bool = false;
+
+extern usleep: proc(us: c.uint) -> c.int;
+sleep_ms := proc(ms: u32) {
+    _ = usleep(c.uint.from(ms * 1000));
+};
+
+mouse := proc(kind: u32) {
+    make := (*proc.callconv(.C)(source: usize, kind: u32, at: Point, button: u32) -> usize).from(objc.sym("CGEventCreateMouseEvent\x00"&));
+    post(make*(0, kind, at, 0));
+};
+
+key := proc(code: u16, pressed: bool) {
+    make := (*proc.callconv(.C)(source: usize, code: u16, down: u8) -> usize).from(objc.sym("CGEventCreateKeyboardEvent\x00"&));
+    post(make*(0, code, 1 if pressed else 0));
+};
+
+post := proc(event: usize) {
+    if event == 0 { return }
+    (*proc.callconv(.C)(tap: u32, event: usize)).from(objc.sym("CGEventPost\x00"&))*(0, event);
+    (*proc.callconv(.C)(event: usize)).from(objc.sym("CFRelease\x00"&))*(event);
+};
+
+go_to := proc(p: Point) {
+    at = p;
+    mouse(6 if down else 5);
+    sleep_ms(5);
+};
+
+// (in points, as `bar` and the others give them)
+move_to := proc(p: [2]i32) {
+    go_to(.{ .x = f64.from(p[0]), .y = f64.from(p[1]) });
+};
+move_by := proc(dx: i32, dy: i32) {
+    go_to(.{ .x = at.x + f64.from(dx), .y = at.y + f64.from(dy) });
+};
+
+pointer := proc() -> [2]i32 {
+    return [i32.from(at.x), i32.from(at.y)];
+};
+
+press := proc() {
+    down = true;
+    mouse(1);
+};
+
+release := proc() {
+    down = false;
+    mouse(2);
+};
+
+// Where to press, in points: the title bar, the right edge, the close
+// button.
+points := proc(pixels: i32, scale: f32) -> i32 {
+    return i32.from(f32.from(pixels) / scale);
+};
+bar := proc(a: Area) -> [2]i32 {
+    return [points(a.x, a.scale) + 120, points(a.y, a.scale) - 14];
+};
+edge := proc(a: Area) -> [2]i32 {
+    return [points(a.x + a.width, a.scale) + 1, points(a.y + a.height / 2, a.scale)];
+};
+close_button := proc(a: Area) -> [2]i32 {
+    return [points(a.x, a.scale) + 14, points(a.y, a.scale) - 14];
+};
+
+// The program's own menu, beside the apple.
+open_menu := proc(_a: Area) {
+    move_to([60, 10]);
+    press();
+    release();
+};
+
+// (macOS has no key for a window's menu)
+menu_by_keys := proc() { };
+
+lone_keys := proc() -> *[]u16 {
+    return std.mem.empty(u16);
+};
+
+tap := proc(code: u16) {
+    key(code, true);
+    key(code, false);
+};
+letter := proc() {
+    tap(0);
+}; // kVK_ANSI_A
+escape := proc() {
+    tap(53);
+};

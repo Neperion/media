@@ -14,7 +14,9 @@ export {
     add_hdrop,
     add_hdrop_at,
     to_wide,
-    choose,
+    Asked,
+    WM_CHOSEN,
+    ask,
     open_link,
     set_progress,
     message_box,
@@ -43,6 +45,7 @@ StgMedium := struct.ordered { tymed: u32, pad0: u32, handle: ?Handle, release: ?
 FilterSpec := struct.ordered { name: [*]u16, spec: [*]u16 };
 
 extern "ole32" OleInitialize: proc.callconv(.winapi)(reserved: ?[*mut]u8) -> i32;
+extern "ole32" OleUninitialize: proc.callconv(.winapi)();
 extern "ole32" RegisterDragDrop: proc.callconv(.winapi)(hwnd: Handle, target: *mut Target) -> i32;
 extern "ole32" RevokeDragDrop: proc.callconv(.winapi)(hwnd: Handle) -> i32;
 extern "ole32" ReleaseStgMedium: proc.callconv(.winapi)(medium: *mut StgMedium);
@@ -57,8 +60,15 @@ extern "shell32" ShellExecuteW: proc.callconv(.winapi)(hwnd: ?Handle, verb: [*]u
 extern "kernel32" GlobalLock: proc.callconv(.winapi)(memory: Handle) -> ?[*mut]u8;
 extern "kernel32" GlobalUnlock: proc.callconv(.winapi)(memory: Handle) -> i32;
 extern "kernel32" MultiByteToWideChar: proc.callconv(.winapi)(page: u32, flags: u32, text: [*]u8, len: i32, wide: [*mut]u16, cap: i32) -> i32;
+extern "user32" PostMessageW: proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> i32;
+extern "user32" PeekMessageW: proc.callconv(.winapi)(msg: [*mut]u8, hwnd: ?Handle, min: u32, max: u32, remove: u32) -> i32;
+extern "user32" MsgWaitForMultipleObjects: proc.callconv(.winapi)(count: u32, handles: ?*Handle, all: i32, ms: u32, wake: u32) -> u32;
+extern "user32" EnumThreadWindows: proc.callconv(.winapi)(thread: u32, each: *proc.callconv(.winapi)(hwnd: Handle, param: isize) -> i32, param: isize) -> i32;
+extern "user32" IsWindowVisible: proc.callconv(.winapi)(hwnd: Handle) -> i32;
+extern "user32" IsWindowEnabled: proc.callconv(.winapi)(hwnd: Handle) -> i32;
 extern "user32" ScreenToClient: proc.callconv(.winapi)(hwnd: Handle, point: *mut Point) -> i32;
 
+WM_CLOSE: u32 = 0x0010;
 CF_UNICODETEXT: u16 = 13;
 CF_HDROP: u16 = 15;
 TYMED_HGLOBAL: u32 = 1;
@@ -311,6 +321,11 @@ add_wide := proc(files: *mut FileList, a: std.mem.Allocator, wide: *[]u16, text:
 };
 
 // ---- the open and save dialogs
+//
+// Each on a thread of its own (as Chromium's and SDL's are). The first one
+// loads the shell and what other programs put in it, for up to seconds, and
+// takes no messages meanwhile: on the window's thread the program would
+// stand still that long.
 
 // UTF-16 with its 0, allocated with `a`.
 to_wide := proc(a: std.mem.Allocator, text: *[]u8) -> ?*mut []u16 {
@@ -323,36 +338,135 @@ to_wide := proc(a: std.mem.Allocator, text: *[]u8) -> ?*mut []u16 {
     return out;
 };
 
+// A dialog that was asked for. Its thread shows it, fills in `files` and
+// `chosen`, and tells the window (WM_CHOSEN).
+Asked := struct {
+    owner: Handle,
+    save: bool,
+    multiple: bool,
+    folder: bool,
+    // copies of the caller's words, in UTF-16
+    title: ?*mut []u16 = null,
+    name: ?*mut []u16 = null,
+    names: [16]?*mut []u16 = [null].repeat(16),     // the filters: "Images"
+    specs: [16]?*mut []u16 = [null].repeat(16),     // "*.png;*.jpg"
+    filters: usize = 0,
+    files: FileList = .{ },
+    chosen: bool = false,
+    thread: ?std.thread.Thread = null,
+    thread_id: std.atomic.Value(u32) = .{ .raw = 0 },
+    unwanted: std.atomic.Value(bool) = .{ .raw = false },       // the window closes: don't show it
+    over: std.atomic.Value(bool) = .{ .raw = false },           // it told the window
+    // the window or the thread is done with this: the second one frees it
+    left: std.atomic.Value(bool) = .{ .raw = false },
+};
+
+WM_CHOSEN: u32 = 0x8004;                // WM_APP + 4 (winpump's WM_REST is + 3)
+
+// Asks for a dialog over `owner`, and returns: a WM_CHOSEN says that it is
+// over. Null when there is no memory or no thread for it.
+ask := proc(owner: Handle, dialog: types.FileDialog) -> ?*mut Asked {
+    a := std.heap.allocator;
+    this := a.create(Asked).ok orelse return null;
+    this* = .{ .owner = owner, .save = dialog.save, .multiple = dialog.multiple and !dialog.save, .folder = dialog.folder and !dialog.save };
+    if dialog.title.len > 0 { this*.title = to_wide(a, dialog.title) }
+    if dialog.name.len > 0 { this*.name = to_wide(a, dialog.name) }
+    for f: in dialog.filters {
+        n := this*.filters;
+        if n == this*.names.len { break }
+        this*.names[n] = to_wide(a, f*.name);
+        this*.specs[n] = to_wide(a, f*.patterns);
+        this*.filters += 1;
+    }
+    this*.thread = std.thread.Thread.spawn(a, show_it, (this,)).ok;
+    if this*.thread == null {
+        this.free();
+        return null;
+    }
+    return this;
+};
+
+// At WM_CHOSEN: moves the files chosen to `files`, and frees `this`. False
+// when nothing was chosen (cancelled).
+Asked.take := proc(this: *mut Self, files: *mut FileList) -> bool {
+    chosen := this*.chosen;
+    if this*.thread? => t: { t.join() }             // (it has told: it ends)
+    files.drop(std.heap.allocator);
+    files* = this*.files;
+    this*.files = .{ };
+    this.leave();
+    return chosen;
+};
+
+// The window closes: its dialog goes first. One that doesn't, because it
+// is still loading or asks something itself, is left to its thread.
+Asked.dismiss := proc(this: *mut Self) {
+    this*.unwanted mut&.store(true, .release);
+    for _ in 0..100 {
+        if this*.over&.load(.acquire) { break }
+        id := this*.thread_id&.load(.acquire);
+        if id != 0 { _ = EnumThreadWindows(id, close_one&, 0) }
+        // (as it goes it sends the window messages: looking takes them)
+        msg: [48]u8 = undefined;
+        _ = PeekMessageW(msg mut&[0..].ptr, this*.owner, WM_CHOSEN, WM_CHOSEN, 0);
+        _ = MsgWaitForMultipleObjects(0, null, 0, 10, 0x40);        // QS_SENDMESSAGE
+    }
+    if this*.thread? => t: {
+        if this*.over&.load(.acquire) { t.join() } else { t.detach() }
+    }
+    this.leave();
+};
+
+close_one := proc.callconv(.winapi)(hwnd: Handle, param: isize) -> i32 {
+    _ = param;
+    if IsWindowVisible(hwnd) != 0 and IsWindowEnabled(hwnd) != 0 { _ = PostMessageW(hwnd, WM_CLOSE, 0, 0) }
+    return 1;
+};
+
+Asked.leave := proc(this: *mut Self) {
+    if this*.left mut&.swap(true, .acq_rel) { this.free() }
+};
+
+Asked.free := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    if this*.title? => w: { a.free(w) }
+    if this*.name? => w: { a.free(w) }
+    for i: in 0..this*.filters {
+        if this*.names[i]? => w: { a.free(w) }
+        if this*.specs[i]? => w: { a.free(w) }
+    }
+    this*.files mut&.drop(a);
+    a.destroy(this);
+};
+
+// The dialog's thread.
+show_it := proc(this: *mut Asked) {
+    this*.thread_id mut&.store(GetCurrentThreadId(), .release);
+    ole := OleInitialize(null);
+    this*.chosen = this.choose();
+    if ole >= 0 { OleUninitialize() }
+    this*.over mut&.store(true, .release);
+    _ = PostMessageW(this*.owner, WM_CHOSEN, 0, 0);
+    this.leave();
+};
+
 // Shows the dialog (modal: it returns when it closes) and puts what was
 // chosen in `files`: false when nothing was (cancelled).
-choose := proc(owner: Handle, dialog: types.FileDialog, files: *mut FileList) -> bool {
+Asked.choose := proc(this: *mut Self) -> bool {
     a := std.heap.allocator;
-    files.clear();
+    files := this*.files mut&;
     d_: ?Object = null;
-    clsid := CLSID_FileSaveDialog& if dialog.save else CLSID_FileOpenDialog&;
-    iid := IID_IFileSaveDialog& if dialog.save else IID_IFileOpenDialog&;
+    clsid := CLSID_FileSaveDialog& if this*.save else CLSID_FileOpenDialog&;
+    iid := IID_IFileSaveDialog& if this*.save else IID_IFileOpenDialog&;
     if CoCreateInstance(clsid, null, CLSCTX_INPROC_SERVER, iid, d_ mut&) < 0 { return false }
     d := d_? orelse return false;
     defer release(d);
-    // the filters: "Images" "*.png;*.jpg", then the next
-    names: [16]?*mut []u16 = [null].repeat(16);
-    specs: [16]?*mut []u16 = [null].repeat(16);
     list: [16]FilterSpec = undefined;
     n: usize = 0;
-    for f: in dialog.filters {
-        if n == list.len { break }
-        names[n] = to_wide(a, f*.name);
-        specs[n] = to_wide(a, f*.patterns);
-        if names[n]? => name: and specs[n]? => spec: {
+    for i: in 0..this*.filters {
+        if this*.names[i]? => name: and this*.specs[i]? => spec: {
             list[n] = .{ .name = name.ptr, .spec = spec.ptr };
             n += 1;
-        }
-    }
-    defer {
-        for w: in [names&[..], specs&[..]] {
-            for x: in w {
-                if x*? => y: { a.free(y) }
-            }
         }
     }
     if n > 0 {
@@ -364,27 +478,22 @@ choose := proc(owner: Handle, dialog: types.FileDialog, files: *mut FileList) ->
     options: u32 = 0;
     _ = get_options*(d, options mut&);
     options |= 0x40;                                                // only files with paths
-    if dialog.multiple and !dialog.save { options |= 0x200 }        // more than one
-    if dialog.folder and !dialog.save { options |= 0x20 }           // a folder
-    if dialog.save { options |= 0x2 }                               // ask before replacing a file
+    if this*.multiple { options |= 0x200 }                          // more than one
+    if this*.folder { options |= 0x20 }                             // a folder
+    if this*.save { options |= 0x2 }                                // ask before replacing a file
     _ = set_options*(d, options);
-    if dialog.title.len > 0 {
-        if to_wide(a, dialog.title)? => t: {
-            set_title := (*proc.callconv(.C)(this: Object, title: [*]u16) -> i32).from(method(d, 17));
-            _ = set_title*(d, t.ptr);
-            a.free(t);
-        }
+    if this*.title? => t: {
+        set_title := (*proc.callconv(.C)(this: Object, title: [*]u16) -> i32).from(method(d, 17));
+        _ = set_title*(d, t.ptr);
     }
-    if dialog.name.len > 0 {
-        if to_wide(a, dialog.name)? => name: {
-            set_name := (*proc.callconv(.C)(this: Object, name: [*]u16) -> i32).from(method(d, 15));
-            _ = set_name*(d, name.ptr);
-            a.free(name);
-        }
+    if this*.name? => name: {
+        set_name := (*proc.callconv(.C)(this: Object, name: [*]u16) -> i32).from(method(d, 15));
+        _ = set_name*(d, name.ptr);
     }
+    if this*.unwanted&.load(.acquire) { return false }
     show := (*proc.callconv(.C)(this: Object, owner: ?Handle) -> i32).from(method(d, 3));
-    if show*(d, owner) < 0 { return false }                         // cancelled (or failed)
-    if dialog.save or !dialog.multiple {
+    if show*(d, this*.owner) < 0 { return false }                   // cancelled (or failed)
+    if !this*.multiple {
         item_: ?Object = null;
         get_result := (*proc.callconv(.C)(this: Object, out: *mut ?Object) -> i32).from(method(d, 20));
         if get_result*(d, item_ mut&) < 0 { return false }
