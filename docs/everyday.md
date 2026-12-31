@@ -381,7 +381,7 @@ test_caption := proc() -> Result(Wrong) {
     y := i32.from(photo.height) - 12;
     caption&.draw(photo.pixels, photo.width, [x + 1, y + 1], .{ .r = 0, .g = 0, .b = 0, .a = 128 });      // its shadow
     caption&.draw(photo.pixels, photo.width, [x, y], .{ .r = 255, .g = 255, .b = 255, .a = 255 });
-    file := try image.jpeg.encode_with(a, photo&, .{ .quality = 85 });
+    file := try image.jpeg.encode(a, photo&, .{ .quality = 85 });
     defer a.free(file);
     try std.fs.write_file(s, "caption.jpg"&, file);
     return .ok;
