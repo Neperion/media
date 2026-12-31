@@ -14,11 +14,13 @@ export {
     Rgba,
     ImageError,
     Format,
+    Limits,
     decode,
     format_of,
     info,
     Info,
     resize,
+    thumbnail,
     qoi,
     bmp,
     png,
@@ -36,11 +38,13 @@ Image := codec.Image;
 Rgba := codec.Rgba;
 ImageError := codec.ImageError;
 Format := codec.Format;
+Limits := codec.Limits;
 decode := codec.decode;
 format_of := codec.format_of;
 info := codec.info;
 Info := codec.Info;
 resize := codec.resize;
+thumbnail := codec.thumbnail;
 qoi := codec.qoi;
 bmp := codec.bmp;
 png := codec.png;
