@@ -2,7 +2,7 @@
 // keysym name that types a character, with the character (the header's
 // `/* U+.... */` notes), sorted by name, for reading Wayland's keymaps.
 //
-//     nox run tools/keysym_names.nox -- platform/keysyms.nox /usr/include/xkbcommon/xkbcommon-keysyms.h
+//     nox step keysyms       (build.nox names the header)
 std := import("std.nox");
 using std.prelude;
 

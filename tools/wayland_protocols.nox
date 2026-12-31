@@ -1,9 +1,10 @@
 // Writes platform/wayland/protocol.nox from Wayland protocol files: the
 // interface tables libwayland-client reads (each request's and event's
 // name, signature and the interfaces of its objects), as
-// wayland-scanner's `private-code` would make them, and the opcodes.
+// wayland-scanner's `private-code` would make them, and the opcodes. It is
+// the step `wayland` of build.nox, where a new protocol's file is added:
 //
-//     nox run tools/wayland_protocols.nox -- platform/wayland/protocol.nox platform/wayland/*.xml
+//     nox step wayland
 //
 // A static can't hold another static's address, so the tables point at
 // each other once `link()` has run (the Wayland backend calls it first).

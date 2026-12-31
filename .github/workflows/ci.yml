@@ -139,6 +139,9 @@ jobs:
           # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
           v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
           sudo apt-get install -y libclang-rt-$v-dev-wasm32
+      - name: The made files are what their steps make
+        working-directory: media
+        run: nox step --check
       - name: Quality bar (docs/reference/libraries.md in Nox)
         working-directory: media
         run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-macos --target wasm32-freestanding

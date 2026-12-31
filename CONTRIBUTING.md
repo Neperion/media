@@ -30,6 +30,7 @@ In media's folder, with `nox` on the `PATH`:
 nox run tests/text_test.nox          # and the others: the README's Layout lists them
 nox run tests/live_test.nox          # a real window, on any system
 nox test -O safe tests/fonts_fuzz.nox --fuzz=1m       # damaged input: readers_fuzz and messages_fuzz too
+nox step --check                     # the files that tools make are up to date (build.nox lists them)
 nox run ../nox/tools/library.nox     # comments, format, warnings, imports, files (a clone of Nox beside media)
 ```
 
