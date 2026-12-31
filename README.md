@@ -937,16 +937,18 @@ defer pic mut&.drop(a);
 // pic.width, pic.height, pic.pixels: *mut []image.Rgba (r, g, b, a: what GPUs call RGBA8)
 pic&.to_rgb(screen, .{ .r = 0, .g = 0, .b = 0, .a = 255 });   // for Window.present
 file := try image.qoi.encode(a, pic&);      // also image.png/bmp/tga.encode, image.ico.encode(a, sizes)
-anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, .delay in seconds), .loops (0: forever)
-defer anim mut&.drop(a);                    // image.webp.decode_frames the same
+anim := try image.frames(a, bytes);         // a GIF or WebP one frame at a time, in one picture's memory
+defer anim mut&.drop();
+while (try anim mut&.next())? => frame: { ... }  // frame.image, whole, for frame.delay seconds; .changed is what is new in it
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
-sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
+heights := try image.decode_as(u16, a, bytes);    // grey of 16 bits; or Rgba16, RgbaFloat (linear light), u8, [4]u8
+taken := image.exif(bytes)?.taken;          // a photo's date; .place, .model, .exposure...
 small := try image.png.encode(a, pic&, .{ .level = .best });  // .fast, .default, .best
 photo := try image.jpeg.encode(a, pic&, .{ .quality = 75, .chroma = .full });  // else 90 and .half
 wide := try image.resize(a, pic&, 160, 90);       // a new picture of exactly that size
 thumb := try image.thumbnail(a, bytes, 256);      // the file as a small picture, 256 pixels at most either way
 safe := try image.decode(a, bytes, .{ .max_pixels = 4_000_000 });  // .too_large for more, before memory is taken
-about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
+about := try image.info(bytes);             // .width, .height, .format, .bits, .orientation: from the first bytes, nothing decoded
 ```
 
 What each format reads and writes, how fast, and how a picture is resized:
