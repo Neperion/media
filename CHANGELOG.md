@@ -12,6 +12,14 @@ which may break code. What does is marked **breaking** here.
   ordinary loop. Windows starts no menu any more at Alt or F10 alone.
 - A file dialog opens without stopping the program: on Windows from a thread
   of its own, on macOS as a sheet over the window.
+- `media.image` has codec's new calls: `frames` for one frame of an animation
+  at a time, `decode_as` and `convert` for grey, 16-bit and linear pictures, and
+  `exif` for a photo's date, place and camera. JPEGs are read in two thirds of
+  the time, and photos in Display P3 or Adobe RGB come out in the right colours.
+- **Breaking**: `image.FloatImage`, `hdr.decode_float` and `hdr.encode_float` are
+  gone: `image.decode_as(image.RgbaFloat, a, bytes)` and `image.hdr.encode(a, pic&)`.
+  `image.deflate` is gone too: `std.compress.zlib.compress(a, bytes)`. A PNG with an
+  EXIF orientation is turned upright.
 - A character is a `char`, Nox's new type for one, where it was a `u32`
   (**breaking**): `.text` events, `Window.key_char`, `text.next_char`, and
   what `Font.glyph_index` and `text.font_for` take. `font&.glyph_index('A')`

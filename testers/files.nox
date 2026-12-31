@@ -1,7 +1,7 @@
 // Files tester: files and text dropped on the window (seen while they are
 // dragged over it), the system's open and save dialogs, a link opened in
 // the browser; the first picture among the files is shown (PNG, JPEG, GIF
-// with its frames playing, BMP, QOI: media.image).
+// or WebP with its frames playing, BMP, QOI: media.image).
 //
 //     nox run testers/files.nox            (close the window to quit)
 std := import("std.nox");
@@ -155,8 +155,9 @@ App.take := proc(this: *mut Self, dropped: bool) {
 App.show := proc(this: *mut Self, bytes: *[]u8, path: *[]u8) -> bool {
     a := std.heap.allocator;
     this.forget();
-    if image.format_of(bytes) == .gif {
-        switch image.gif.decode_frames(a, bytes) {
+    format := image.format_of(bytes);
+    if format == .gif or format == .webp {
+        switch image.gif.decode_frames(a, bytes) if format == .gif else image.webp.decode_frames(a, bytes) {
             .ok => anim: do { this*.frames = anim }
             .err => why: do {
                 this.say(f"Can't read {base_name(path)#s}: {why.describe()}", L.warn);
@@ -167,7 +168,7 @@ App.show := proc(this: *mut Self, bytes: *[]u8, path: *[]u8) -> bool {
         switch image.decode(a, bytes) {
             .ok => pic: do {
                 one := a.alloc(image.gif.Frame, 1).ok orelse return false;
-                one[0]* = .{ .image = pic, .delay = 0.0 };
+                one[0]* = .{ .image = pic, .delay = 0.0, .changed = .{ .width = pic.width, .height = pic.height } };
                 this*.frames = image.gif.Animation{ .width = pic.width, .height = pic.height, .frames = one, .loops = 1 };
             }
             .err => why: do {
@@ -398,7 +399,7 @@ demo := proc(this: *mut App) {
                 pic.pixels[usize.from(y) * 480 + usize.from(x)]* = moon if d < 100.0 else sky;
             }
         }
-        f* = .{ .image = pic, .delay = 0.3 };
+        f* = .{ .image = pic, .delay = 0.3, .changed = .{ .width = 480, .height = 320 } };
     }
     this*.frames = image.gif.Animation{ .width = 480, .height = 320, .frames = frames, .loops = 0 };
     this*.frame = 3;

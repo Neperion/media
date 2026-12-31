@@ -26,6 +26,16 @@ main := proc() -> i32 {
     defer again mut&.drop(a);
     check(again.width == pic.width and again.pixels.len == pic.pixels.len, "one Image"&);
     check(image.format_of(png)? == .png and media.image.info(png).ok.format == .png, "one Format"&);
+    grey: codec_image.ImageOf(u16) = media.image.decode_as(u16, a, png).ok;
+    defer grey mut&.drop(a);
+    check(grey.width == pic.width, "one kind of each pixels"&);
+    anim: codec_image.Frames = image.frames(a, file).ok;
+    defer anim mut&.drop();
+    seen := 0;
+    while anim mut&.next().ok? => frame: {
+        if frame.image.width == anim.width { seen += 1 }
+    }
+    check(seen > 1, "an animation, frame by frame"&);
     small := media.image.thumbnail(a, png, 8).ok;
     defer small mut&.drop(a);
     check(small.width <= 8 and small.height <= 8 and small.pixels.len > 0, "a thumbnail"&);
