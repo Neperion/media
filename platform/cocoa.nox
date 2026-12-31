@@ -12,6 +12,7 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
+utf16 := import("utf16.nox");
 pads := import("pads.nox");
 objc := import("objc.nox");
 mackeys := import("mackeys.nox");
@@ -223,7 +224,7 @@ Shared := struct {
     composing_len: usize = 0,
     composing_caret: usize = 0,
     interpreting: bool = false,             // a key is being looked at: its characters wait in `typed`
-    typed: [64]u32 = [0].repeat(64),
+    typed: [64]char = [' '].repeat(64),
     typed_len: usize = 0,
     screen: usize = 0,                      // the number of the screen it is on
     clip_count: isize = -1,                 // the pasteboard's changeCount as last seen
@@ -1256,13 +1257,13 @@ Window.flash := proc(this: *mut Self) {
 get_u_u := objc.get_u_u;
 
 // What `key` types on the person's layout (Carbon's UCKeyTranslate).
-Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?char {
     _ = this;
     code := mackeys.code_of(key)? orelse return null;
     return typed_by(code, shift);
 };
 
-typed_by := proc(code: u16, shift: bool) -> ?u32 {
+typed_by := proc(code: u16, shift: bool) -> ?char {
     // (found once: programs ask for every key at a time)
     static copy: usize = 0;
     static property: usize = 0;
@@ -1290,12 +1291,9 @@ typed_by := proc(code: u16, shift: bool) -> ?u32 {
     f := (*proc.callconv(.C)(layout: [*]u8, code: u16, action: u16, mods: u32, keyboard: u32, options: u32, dead: *mut u32, max: usize, len: *mut usize, out: [*mut]u16) -> i32).from(translate);
     status := f*(layout.ptr, code, 3, 2 if shift else 0, u32.from(keyboard), 1, dead mut&, 4, n mut&, chars mut&[0..].ptr);
     if status != 0 or n == 0 { return null }
-    first := u32.from(chars[0]);
-    if first >= 0xd800 and first < 0xdc00 and n > 1 {
-        return 0x10000 + ((first - 0xd800) << 10) + (u32.from(chars[1]) - 0xdc00);
-    }
-    if first < 0x20 or first == 0x7f { return null }
-    return first;
+    (one:, _) = utf16.decode(chars&[0..std.math.min(n, 4)], 0);
+    c := one? orelse return null;
+    return null if c < ' ' or c == '\u{7f}' else c;
 };
 
 Window.key_name := proc(this: *Self, key: Key, out: *mut [32]u8) -> *str {
@@ -1984,9 +1982,10 @@ key_event := proc(s: *mut Shared, e: Obj, down: bool) {
 type_text := proc(s: *mut Shared, text: *[]u8) {
     i: usize = 0;
     while i < text.len {
-        (ch:, size:) = decode(text, i);
-        i += size;
-        if ch < 0x20 or ch == 0x7f or (ch >= 0xf700 and ch < 0xf900) { continue }     // control and function keys
+        d := std.unicode.utf8_decode(text[i..]).ok orelse std.unicode.Decoded{ .char = std.unicode.replacement, .len = 1 };
+        i += d.len;
+        ch := d.char;
+        if ch < ' ' or ch == '\u{7f}' or (ch >= '\u{f700}' and ch < '\u{f900}') { continue }     // control and function keys
         if !s*.interpreting {
             s.push(.{ .text = ch });
         } else if s*.typed_len < s*.typed.len {
@@ -2013,17 +2012,6 @@ stop_composing := proc(s: *mut Shared) {
     if s*.composing_len == 0 { return }
     _ = send(send(s*.view, "inputContext\x00"&), "discardMarkedText\x00"&);
     s.compose(""&, 0);
-};
-
-// One UTF-8 character at `i`: it and its length.
-decode := proc(text: *[]u8, i: usize) -> (u32, usize) {
-    b := u32.from(text[i]*);
-    if b < 0x80 { return (b, 1) }
-    n: usize = 2 if b < 0xe0 else 3 if b < 0xf0 else 4;
-    if i + n > text.len { return (0xfffd, 1) }
-    ch := b & (0x1f if n == 2 else 0x0f if n == 3 else 0x07);
-    for j: in 1..n { ch = (ch << 6) | (u32.from(text[i + j]*) & 0x3f) }
-    return (ch, n);
 };
 
 // The modifier keys (and Caps Lock): flagsChanged says which key, its

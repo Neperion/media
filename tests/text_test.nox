@@ -74,7 +74,7 @@ check_font_at := proc(a: Allocator, s: std.Stream, name: *str, path: *str, refs_
         v: [9]i64 = undefined;
         if numbers(line, v mut&[..]) != 9 { return }
         code := u32.from(v[0]);
-        g := font&.glyph_index(code);
+        g := font&.glyph_index(char.from(code));
         check(i64.from(g) == v[1], f"{name*} U+{code#x}: glyph {g}, want {v[1]}");
         adv := font&.advance(g);
         check(i64.from(adv) == v[2], f"{name*} U+{code#x}: advance {adv}, want {v[2]}");
@@ -106,8 +106,8 @@ check_kerning := proc(a: Allocator, s: std.Stream, name: *str, path: *str, refs_
     with_lines(refs, proc(line: *[]u8) {
         v: [5]i64 = undefined;
         if numbers(line, v mut&[..]) != 5 { return }
-        l := font&.glyph_index(u32.from(v[0]));
-        r := font&.glyph_index(u32.from(v[1]));
+        l := font&.glyph_index(char.from(v[0]));
+        r := font&.glyph_index(char.from(v[1]));
         kern := font&.kerning(l, r);
         check(i64.from(l) == v[2] and i64.from(r) == v[3] and i64.from(kern) == v[4], f"{name*} kern {v[0]} {v[1]}: {kern}, want {v[4]}");
     });
@@ -138,7 +138,7 @@ check_color := proc(a: Allocator, s: std.Stream) -> Result(Error) {
     defer a.free(emoji_bytes);
     emoji := text.Font.parse(emoji_bytes).ok orelse panic("emoji font");
     check(text.has_color(emoji&), "the emoji font has colour glyphs");
-    grin := emoji&.glyph_index(0x1F600);
+    grin := emoji&.glyph_index('😀');
     check(grin == 2, f"U+1F600 is glyph {grin}");
     {
         got := text.color_glyph(a, emoji&, grin, 109.0, [0, 0, 0, 255]).ok orelse panic("colour glyph");
@@ -207,7 +207,7 @@ check_color := proc(a: Allocator, s: std.Stream) -> Result(Error) {
         check(n >= 2, f"wqy-zenhei.ttc holds {n} fonts");
         for i: in 0..n {
             f := text.Font.parse_index(cjk, i).ok orelse panic("wqy font");
-            g := f&.glyph_index(0x4E2D);
+            g := f&.glyph_index('中');
             check(g != 0 and f&.advance(g) > 0.0, f"wqy font {i}: U+4E2D is glyph {g}");
         }
     } else {
@@ -230,7 +230,7 @@ check_color := proc(a: Allocator, s: std.Stream) -> Result(Error) {
     }
 
     // which font a character wants, and the system's fallback fonts
-    check(text.font_for('A') == .any and text.font_for(0x4E2D) == .cjk and text.font_for(0x3042) == .japanese and text.font_for(0xD55C) == .korean and text.font_for(0x1F600) == .emoji and text.font_for(0x0627) == .arabic and text.font_for(0x05D0) == .hebrew and text.font_for(0x0915) == .indic and text.font_for(0x0E01) == .thai and text.font_for(0x2192) == .symbols, "font_for");
+    check(text.font_for('A') == .any and text.font_for('中') == .cjk and text.font_for('あ') == .japanese and text.font_for('한') == .korean and text.font_for('😀') == .emoji and text.font_for('ا') == .arabic and text.font_for('א') == .hebrew and text.font_for('क') == .indic and text.font_for('ก') == .thai and text.font_for('→') == .symbols, "font_for");
     system := try text.system_fonts(s, a);
     defer system mut&.drop(a);
     for f: in system.list.elems {

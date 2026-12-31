@@ -75,7 +75,7 @@ test_glyphs := proc() -> Result(Error) {
         defer atlas mut&.drop(a);
         for data: in [INTER, GO] {
             font := try text.Font.parse(data);
-            _ = try atlas mut&.glyph(a, font&, 0, font&.glyph_index(0xe9), 16);
+            _ = try atlas mut&.glyph(a, font&, 0, font&.glyph_index('é'), 16);
         }
         return .ok;
     });

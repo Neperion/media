@@ -5,6 +5,7 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
+utf16 := import("utf16.nox");
 pads := import("pads.nox");
 xinput := import("xinput.nox");
 wgi := import("wgi.nox");
@@ -845,7 +846,7 @@ limit := proc(n: u32, s: *State) -> u32 {
 // What `key` types on the person's keyboard layout (with Shift held:
 // `shift`), null when it types nothing (Enter, arrows, F1...): to label
 // keys as the person sees them ("Press Z" on AZERTY for `.w`).
-Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
+Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?char {
     _ = this;
     // the keys that type: their scan codes (set 1) are Linux's numbers
     scan := keymap.evdev_of(key)? orelse return null;
@@ -858,9 +859,8 @@ Window.key_char := proc(this: *Self, key: Key, shift: bool) -> ?u32 {
     // flag 4: leaves the keyboard's state (a dead key's) as it was
     n := ToUnicode(vk, scan, state&, out mut&[0..].ptr, 4, 4);
     if n == 0 { return null }
-    ch := u32.from(out[0]);
-    if ch < 0x20 or ch == 0x7f { return null }
-    return ch;
+    ch := char.new(out[0])? orelse return null;
+    return null if ch < ' ' or ch == '\u{7f}' else ch;
 };
 
 // The name to show for `key` on the person's layout, into `out`: what it
@@ -1124,14 +1124,10 @@ set_composition := proc(s: *mut State, units: *[]u16, caret: usize) {
     i: usize = 0;
     while i < units.len {
         if i == caret { byte_caret = n }
-        ch := u32.from(units[i]*);
-        i += 1;
-        if ch >= 0xd800 and ch < 0xdc00 and i < units.len and units[i]* >= 0xdc00 and units[i]* < 0xe000 {
-            ch = 0x10000 + ((ch - 0xd800) << 10) + (u32.from(units[i]*) - 0xdc00);
-            i += 1;
-        }
+        (one:, size:) = utf16.decode(units, i);
+        i += size;
         bytes: [4]u8 = undefined;
-        len := std.unicode.utf8_encode(ch, bytes mut&).ok orelse continue;     // a lone surrogate: left out
+        len := std.unicode.utf8_encode(one? orelse continue, bytes mut&);      // a lone surrogate: left out
         if n + len > COMPOSING { break }
         std.mem.copy(s*.composing mut&[n..n + len], bytes&[0..len]);
         n += len;
@@ -1800,11 +1796,13 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
                 s*.high_surrogate = u16.truncate(unit);
                 return 0;
             }
-            ch := unit;
-            if unit >= 0xdc00 and unit < 0xe000 {
-                ch = 0x10000 + ((u32.from(s*.high_surrogate) - 0xd800) << 10) + (unit - 0xdc00);
-            }
-            if ch >= 0x20 and ch != 0x7f {
+            // (a second half without its first types nothing)
+            second := unit >= 0xdc00 and unit < 0xe000;
+            pair := [s*.high_surrogate, u16.truncate(unit)];
+            s*.high_surrogate = 0;
+            (one:, size:) = utf16.decode(pair&, 0 if second else 1);
+            ch := one? orelse return 0;
+            if (size == 2 or !second) and ch >= ' ' and ch != '\u{7f}' {
                 s.push(.{ .text = ch });
             }
             return 0;
@@ -1969,13 +1967,10 @@ window_proc := proc.callconv(.winapi)(hwnd: Handle, msg: u32, wparam: usize, lpa
                     n := ime_string(imc, GCS_RESULTSTR, units mut&);
                     i: usize = 0;
                     while i < n {
-                        ch := u32.from(units[i]);
-                        i += 1;
-                        if ch >= 0xd800 and ch < 0xdc00 and i < n {
-                            ch = 0x10000 + ((ch - 0xd800) << 10) + (u32.from(units[i]) - 0xdc00);
-                            i += 1;
-                        }
-                        if ch >= 0x20 and ch != 0x7f { s.push(.{ .text = ch }) }
+                        (one:, size:) = utf16.decode(units&[0..n], i);
+                        i += size;
+                        ch := one? orelse continue;
+                        if ch >= ' ' and ch != '\u{7f}' { s.push(.{ .text = ch }) }
                     }
                     set_composition(s, std.mem.empty(u16), 0);
                 }
@@ -2026,7 +2021,8 @@ text_memory := proc(text: *str) -> ?Handle {
     // UTF-16, each line ending in CR LF, and a 0
     units: usize = 1;
     previous: u32 = 0;
-    with it := std.unicode.code_points(text) while it mut&.next()? => cp: {
+    with it := text.chars() while it mut&.next()? => c: {
+        cp := u32.from(c);
         units += 2 if cp >= 0x1_0000 or (cp == 10 and previous != 13) else 1;
         previous = cp;
     }
@@ -2039,7 +2035,8 @@ text_memory := proc(text: *str) -> ?Handle {
     wide := ([*mut]u16).from(locked? orelse return null);
     at: usize = 0;
     previous = 0;
-    with it := std.unicode.code_points(text) while it mut&.next()? => cp: {
+    with it := text.chars() while it mut&.next()? => c: {
+        cp := u32.from(c);
         if cp == 10 and previous != 13 {
             wide[at]* = 13;
             at += 1;
@@ -2384,19 +2381,14 @@ Window.clipboard := proc(this: *mut Self, a: std.mem.Allocator) -> Result(MediaE
     out := std.List(u8){ };
     k: usize = 0;
     while k < n {
-        cp := u32.from(wide[k]*);
-        k += 1;
-        if cp >= 0xd800 and cp < 0xdc00 and k < n and wide[k]* >= 0xdc00 and wide[k]* < 0xe000 {
-            cp = 0x1_0000 + ((cp - 0xd800) << 10) + (u32.from(wide[k]*) - 0xdc00);
-            k += 1;
-        } else if cp >= 0xd800 and cp < 0xe000 {
-            cp = std.unicode.replacement;       // half a pair
-        }
-        if cp == 13 and k < n and wide[k]* == 10 {
+        (one:, size:) = utf16.decode(wide[0..n], k);
+        k += size;
+        c := one? orelse std.unicode.replacement;       // half a pair
+        if c == '\r' and k < n and wide[k]* == 10 {
             continue;                           // CR LF: just LF
         }
         bytes: [4]u8 = undefined;
-        len := std.unicode.utf8_encode(cp, bytes mut&).ok orelse 0;
+        len := std.unicode.utf8_encode(c, bytes mut&);
         switch out mut&.extend(a, bytes&[0..len]) {
             .ok do { }
             .err do {

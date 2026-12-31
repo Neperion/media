@@ -53,39 +53,40 @@ KEYBOARDS := [
 ];
 
 // The capital of a letter, itself for anything else.
-capital := proc(ch: u32) -> u32 {
-    if ch >= 'a' and ch <= 'z' or ch >= 0xe0 and ch <= 0xfe and ch != 0xf7 { return ch - 32 }
+capital := proc(c: char) -> char {
+    ch := u32.from(c);
+    if ch >= 'a' and ch <= 'z' or ch >= 0xe0 and ch <= 0xfe and ch != 0xf7 { return char.from(ch - 32) }
     if ch == 0x131 { return 'I' }
     // Latin Extended-A: a capital, then its small letter
-    if ch >= 0x100 and ch <= 0x137 or ch >= 0x14a and ch <= 0x177 { return ch & ~u32.from(1) }
-    if ch >= 0x139 and ch <= 0x148 or ch >= 0x179 and ch <= 0x17e { return ch - 1 + (ch & 1) }
-    if ch >= 0x3b1 and ch <= 0x3c9 and ch != 0x3c2 { return ch - 32 }
-    if ch >= 0x430 and ch <= 0x44f { return ch - 32 }
-    if ch >= 0x450 and ch <= 0x45f { return ch - 80 }
-    return ch;
+    if ch >= 0x100 and ch <= 0x137 or ch >= 0x14a and ch <= 0x177 { return char.from(ch & ~u32.from(1)) }
+    if ch >= 0x139 and ch <= 0x148 or ch >= 0x179 and ch <= 0x17e { return char.from(ch - 1 + (ch & 1)) }
+    if ch >= 0x3b1 and ch <= 0x3c9 and ch != 0x3c2 { return char.from(ch - 32) }
+    if ch >= 0x430 and ch <= 0x44f { return char.from(ch - 32) }
+    if ch >= 0x450 and ch <= 0x45f { return char.from(ch - 80) }
+    return c;
 };
 
-// The characters of `low` or `high`, by TYPING's order (0 for a space, or
+// The characters of `low` or `high`, by TYPING's order (null for a space, or
 // where the text ends early).
-points := proc(text: *str) -> [TYPING_LEN]u32 {
-    out: [TYPING_LEN]u32 = [0].repeat(TYPING_LEN);
+points := proc(text: *str) -> [TYPING_LEN]?char {
+    out: [TYPING_LEN]?char = [null].repeat(TYPING_LEN);
     chars := text.chars();
     for o: in out mut& {
         ch := chars mut&.next()? orelse break;
-        o* = 0 if ch == ' ' else ch;
+        o* = null if ch == ' ' else ch;
     }
     return out;
 };
 
-// What AltGr makes of the key that types `low`, 0 for nothing.
-with_alt := proc(b: *Keyboard, low: u32) -> u32 {
+// What AltGr makes of the key that types `low`, null for nothing.
+with_alt := proc(b: *Keyboard, low: char) -> ?char {
     chars := b*.alt.chars();
     while true {
-        from := chars mut&.next()? orelse return 0;
-        to := chars mut&.next()? orelse return 0;
+        from := chars mut&.next()? orelse return null;
+        to := chars mut&.next()? orelse return null;
         if from == low { return to }
     }
-    return 0;
+    return null;
 };
 
 // How far a language's tag fits one of `tags`: the letters in common, 0
@@ -103,21 +104,21 @@ fits := proc(tags: *str, tag: *[]u8) -> usize {
     return best;
 };
 
-// The layout whose keys type `known` (by TYPING's order, 0: not known),
+// The layout whose keys type `known` (by TYPING's order, null: not known),
 // null when some are known and none fits. What the keys don't settle, the
 // person's language does.
-find := proc(known: *[TYPING_LEN]u32, tag: *[]u8) -> ?usize {
+find := proc(known: *[TYPING_LEN]?char, tag: *[]u8) -> ?usize {
     best: ?usize = null;
     best_score: i32 = 0;
     seen: i32 = 0;
     for k: in known {
-        if k* != 0 { seen += 1 }
+        if k* != null { seen += 1 }
     }
     for b: in KEYBOARDS&, i: usize in 0.. {
         same: i32 = 0;
         j: usize = 0;
         for ch: in points(b*.low)& {
-            if known[j]* != 0 and known[j]* == ch* { same += 1 }
+            if known[j]* != null and known[j]* == ch* { same += 1 }
             j += 1;
         }
         // nine in ten: systems differ on a sign or two

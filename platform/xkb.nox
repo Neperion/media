@@ -844,12 +844,12 @@ Keymap.real_mask := proc(this: *Self, mask: u32) -> u32 {
 };
 
 // The character key `code` (XKB's keycode: Linux's + 8) types with these
-// modifiers (Wayland's mask) in this group; 0 when none.
-Keymap.char := proc(this: *Self, code: u32, mods: u32, group: u32) -> u32 {
-    if code >= MAX_KEYS { return 0 }
+// modifiers (Wayland's mask) in this group; null when none.
+Keymap.char := proc(this: *Self, code: u32, mods: u32, group: u32) -> ?char {
+    if code >= MAX_KEYS { return null }
     k := usize.from(code);
     groups := usize.from(this*.groups[k]);
-    if groups == 0 { return 0 }
+    if groups == 0 { return null }
     g := usize.from(group) % groups;
     real := this.real_mask(mods);
     level: usize = 0;
@@ -870,5 +870,5 @@ Keymap.char := proc(this: *Self, code: u32, mods: u32, group: u32) -> u32 {
     ch := this*.chars[k][g][level];
     // Caps Lock where the type doesn't use it: capitals
     if real & LOCK != 0 and consumed & LOCK == 0 { ch = upper(ch) }
-    return ch;
+    return null if ch == 0 else char.new(ch);
 };

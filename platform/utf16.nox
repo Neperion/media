@@ -1,0 +1,46 @@
+// UTF-16, as Windows and macOS write text.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    decode,
+    to_end,
+    to_utf8,
+}
+
+// The character at `units[at]`, and how many units it is (1 or 2); null
+// for half a surrogate pair.
+decode := proc(units: *[]u16, at: usize) -> (?char, usize) {
+    first := u32.from(units[at]*);
+    if first >= 0xd800 and first < 0xdc00 and at + 1 < units.len {
+        second := u32.from(units[at + 1]*);
+        if second >= 0xdc00 and second < 0xe000 {
+            return (char.new(0x1_0000 + ((first - 0xd800) << 10) + (second - 0xdc00)), 2);
+        }
+    }
+    return (char.new(first), 1);
+};
+
+// The units of a 0-ended text, without the 0.
+to_end := proc(wide: [*]u16) -> *[]u16 {
+    n: usize = 0;
+    while wide[n]* != 0 { n += 1 }
+    return wide[0..n];
+};
+
+// UTF-16 up to its 0 (or the end of `units`) as UTF-8, as many whole
+// characters as fit in `out`: the filled part. Half a pair is U+FFFD.
+to_utf8 := proc(units: *[]u16, out: *mut []u8) -> *[]u8 {
+    n: usize = 0;
+    at: usize = 0;
+    while at < units.len and units[at]* != 0 {
+        (one:, size:) = decode(units, at);
+        at += size;
+        bytes: [4]u8 = undefined;
+        k := std.unicode.utf8_encode(one? orelse std.unicode.replacement, bytes mut&);
+        if n + k > out.len { break }
+        std.mem.copy(out[n..n + k], bytes&[0..k]);
+        n += k;
+    }
+    return out[0..n];
+};

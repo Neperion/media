@@ -197,7 +197,7 @@ test_app_id := proc() {
     app(null, "/"&, "nox"&);
 };
 
-name := proc(key: types.Key, typed: ?u32, want: *[]u8) {
+name := proc(key: types.Key, typed: ?char, want: *[]u8) {
     out: [32]u8 = undefined;
     got := types.key_name(key, typed, out mut&);
     check(got.eq(want), f"key {types.Key.tag_of(key)}: {got#s} not {want#s}");
@@ -205,10 +205,10 @@ name := proc(key: types.Key, typed: ?u32, want: *[]u8) {
 
 test_key_names := proc() {
     name(.z, 'y', "Y"&);                        // German
-    name(.semicolon, 0xf6, "Ö"&);
-    name(.minus, 0xdf, "ß"&);                   // no capital
-    name(.q, 0x3c2, "ς"&);                      // final sigma stays
-    name(.w, 0x3c2 + 1, "Σ"&);                  // σ
+    name(.semicolon, 'ö', "Ö"&);
+    name(.minus, 'ß', "ß"&);                   // no capital
+    name(.q, 'ς', "ς"&);                      // final sigma stays
+    name(.w, 'σ', "Σ"&);
     name(.left_shift, null, "Left Shift"&);
     name(.kp_enter, null, "Keypad Enter"&);
     name(.kp_7, '7', "Keypad 7"&);              // a keypad key whatever it types

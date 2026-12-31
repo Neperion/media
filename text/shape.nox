@@ -199,7 +199,8 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
     cluster: usize = 0;
     cluster_end: usize = 0;
     while i < text.len {
-        (code:, n:) = next_char(text, i);
+        (ch:, n:) = next_char(text, i);
+        code := u32.from(ch);
         // (a non-joiner starts its own, as HarfBuzz has it; so does each
         // consonant of an Indic conjunct)
         conjunct := code >= 0x0900 and code <= 0x0d7f and bit(indic_props(code) & 0xff) & CONSONANTS & ~bit(ICM) != 0;
@@ -214,10 +215,10 @@ shape := proc(a: Allocator, font: *Font, text: *[]u8, options: ShapeOptions, out
         c := code;
         if options.rtl {
             if mirror_of(code)? => m: {
-                if font.glyph_index(m) != 0 { c = m }
+                if glyph_of(font, m) != 0 { c = m }
             }
         }
-        if s.glyphs mut&.append(a, .{ .glyph = font.glyph_index(c), .cluster = u32.truncate(u64.from(cluster)), .code = code }) == .err { return .out_of_memory }
+        if s.glyphs mut&.append(a, .{ .glyph = glyph_of(font, c), .cluster = u32.truncate(u64.from(cluster)), .code = code }) == .err { return .out_of_memory }
         i += n;
     }
     if s.indic { try s mut&.look_alikes() }
@@ -346,11 +347,16 @@ offset := proc(b: *[]u8, base: usize, at: usize) -> usize {
     return 0 if o == 0 else base + usize.from(o);
 };
 
-next_char := proc(text: *[]u8, i: usize) -> (u32, usize) {
+// The glyph of code point `code` (0, the "missing" glyph, when the font has none).
+glyph_of := proc(font: *Font, code: u32) -> u32 {
+    return font.glyph_index(char.new(code)? orelse return 0);
+};
+
+next_char := proc(text: *[]u8, i: usize) -> (char, usize) {
     if std.unicode.utf8_decode(text[i..]).ok => d: {
-        return (d.code_point, d.len);
+        return (d.char, d.len);
     }
-    return (0xfffd, 1);
+    return (std.unicode.replacement, 1);
 };
 
 sort_refs := proc(refs: *mut []LookupRef) {
@@ -497,7 +503,8 @@ script_v2 := proc(script: u32) -> u32 {
 script_of := proc(text: *[]u8) -> u32 {
     i: usize = 0;
     while i < text.len {
-        (c:, n:) = next_char(text, i);
+        (ch:, n:) = next_char(text, i);
+        c := u32.from(ch);
         i += n;
         if c >= 0x0600 and c <= 0x06ff or c >= 0x0750 and c <= 0x08ff or c >= 0xfb50 and c <= 0xfdff or c >= 0xfe70 and c <= 0xfefe { return tag("arab"&) }
         if c >= 0x0590 and c <= 0x05ff or c >= 0xfb1d and c <= 0xfb4f { return tag("hebr"&) }
@@ -1466,10 +1473,10 @@ Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
         }
         one := g*;
         g*.code = parts[0];
-        g*.glyph = font.glyph_index(parts[0]);
+        g*.glyph = glyph_of(font, parts[0]);
         for k: in 1..count {
             one.code = parts[k];
-            one.glyph = font.glyph_index(parts[k]);
+            one.glyph = glyph_of(font, parts[k]);
             if this*.glyphs mut&.insert(this*.a, i + k, one) == .err { return .out_of_memory }
         }
         i += count;
@@ -1514,7 +1521,7 @@ Shaper.normalize := proc(this: *mut Self) -> Result(TextError) {
                 made = compose(st*.code, g*.code);
             }
             if made? => c: {
-                gc := font.glyph_index(c);
+                gc := glyph_of(font, c);
                 if gc != 0 {
                     st*.code = c;
                     st*.glyph = gc;
@@ -1553,9 +1560,9 @@ Shaper.parts_of := proc(this: *Self, ab: u32, shortest: bool, out: *mut [8]u32, 
     if this*.indic and (ab == 0x0931 or ab == 0x09dc or ab == 0x09dd or ab == 0x0b94) { return 0 }
     (a:, b:) = decompose(ab)? orelse return 0;
     font := this*.font;
-    if b != 0 and font.glyph_index(b) == 0 { return 0 }
+    if b != 0 and glyph_of(font, b) == 0 { return 0 }
     if at + 2 > 8 { return 0 }
-    has_a := font.glyph_index(a) != 0;
+    has_a := glyph_of(font, a) != 0;
     if !(shortest and has_a) {
         got := this.parts_of(a, shortest, out, at);
         if got > 0 {
@@ -1735,7 +1742,7 @@ Shaper.shape_indic := proc(this: *mut Self, config: IndicConfig, script: u32, op
     ind := Indic{
         .config = config,
         .old_spec = old_spec,
-        .virama = font.glyph_index(config.virama),
+        .virama = glyph_of(font, config.virama),
         .rphf = .{ },
         .pref = .{ },
         .blwf = .{ },
@@ -1951,7 +1958,7 @@ Shaper.look_alikes := proc(this: *mut Self) -> Result(TextError) {
             i += 1;
             continue;
         }
-        one := G{ .glyph = this*.font.glyph_index(0x25cc), .cluster = gs[last]*.cluster, .code = 0x25cc };
+        one := G{ .glyph = glyph_of(this*.font, 0x25cc), .cluster = gs[last]*.cluster, .code = 0x25cc };
         if this*.glyphs mut&.insert(this*.a, last, one) == .err { return .out_of_memory }
         i = last + 2;
     }
@@ -1959,7 +1966,7 @@ Shaper.look_alikes := proc(this: *mut Self) -> Result(TextError) {
 };
 
 Shaper.dotted_circles := proc(this: *mut Self) -> Result(TextError) {
-    circle := this*.font.glyph_index(0x25cc);
+    circle := glyph_of(this*.font, 0x25cc);
     if circle == 0 { return .ok }
     i: usize = 0;
     last: u32 = 0;
