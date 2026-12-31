@@ -1,0 +1,121 @@
+// A line of text as one picture (`text.line`), and pictures it is drawn
+// into (`Bitmap.draw`).
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+text := import("../text.nox");
+image := import("codec/image.nox");
+testing := std.testing;
+
+Wrong := union { test: Error, text: text.TextError };
+
+INTER: *[]u8 = builtin.read_file("fonts/Inter-Regular-latin.otf")&;
+ARABIC: *[]u8 = builtin.read_file("shapes/arabic.ttf")&;
+
+// How much ink there is.
+ink_of := proc(b: *text.Bitmap) -> usize {
+    sum: usize = 0;
+    for p: in b*.pixels { sum += usize.from(p*) }
+    return sum;
+};
+
+// One letter: the same picture as `rasterize`'s.
+test_one_letter := proc() -> Result(Wrong) {
+    a := testing.allocator;
+    font := try text.Font.parse(INTER);
+    outline := try font&.outline(a, font&.glyph_index('g'));
+    defer outline mut&.drop(a);
+    glyph := try text.rasterize(a, outline&, font&.scale(24.0), 0.0);
+    defer glyph mut&.drop(a);
+    drawn := try text.line(a, font&, 24.0, "g"&);
+    defer drawn mut&.drop(a);
+    try testing.expect_equal(drawn.left, glyph.left);
+    try testing.expect_equal(drawn.top, glyph.top);
+    try testing.expect_equal(drawn.width, glyph.width);
+    try testing.expect(drawn.pixels.eq(glyph.pixels));
+    return .ok;
+};
+
+// As wide as `text.width` says, with the ink of all its letters, and nothing
+// for a space.
+test_line := proc() -> Result(Wrong) {
+    a := testing.allocator;
+    font := try text.Font.parse(INTER);
+    drawn := try text.line(a, font&, 32.0, "Tomorrow"&);
+    defer drawn mut&.drop(a);
+    wide := text.width(font&, 32.0, "Tomorrow"&);
+    try testing.expect(std.math.abs(f32.from(drawn.width) - wide) < 6.0);
+    letters: usize = 0;
+    for i: in 0..8 {
+        one := try text.line(a, font&, 32.0, "Tomorrow"&[i..i + 1]);
+        defer one mut&.drop(a);
+        letters += ink_of(one&);
+    }
+    ink := ink_of(drawn&);
+    try testing.expect(ink > letters * 99 / 100 and ink < letters * 101 / 100);
+    for nothing: in [" "&, ""&] {
+        empty := try text.line(a, font&, 32.0, nothing);
+        defer empty mut&.drop(a);
+        try testing.expect_equal(empty.width, 0);
+    }
+    return .ok;
+};
+
+// Arabic letters are joined: a word is not its letters side by side.
+test_joined := proc() -> Result(Wrong) {
+    a := testing.allocator;
+    font := try text.Font.parse(ARABIC);
+    word := try text.line(a, font&, 40.0, "سلام"&);
+    defer word mut&.drop(a);
+    apart := try text.line(a, font&, 40.0, "س\u{200c}ل\u{200c}ا\u{200c}م"&);
+    defer apart mut&.drop(a);
+    try testing.expect(word.width > 20 and word.width + 4 < apart.width);
+    return .ok;
+};
+
+test_too_long := proc() -> Result(Wrong) {
+    a := testing.allocator;
+    font := try text.Font.parse(INTER);
+    long := "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"&;
+    fits := try text.line(a, font&, 200.0, long);
+    defer fits mut&.drop(a);
+    try testing.expect(fits.width > 4096);
+    try testing.expect(text.line(a, font&, 2000.0, long) == .err);
+    return .ok;
+};
+
+// A made-up picture of two by two, drawn wherever it may be.
+test_draw := proc() -> Result(Wrong) {
+    ink: [4]u8 = [255, 128, 0, 255];
+    b := text.Bitmap{ .width = 2, .height = 2, .left = 1, .top = -2, .pixels = ink mut&[..] };
+    window: [16]u32 = [0x102030].repeat(16);
+    b&.draw(window mut&[..], 4, [0, 3], 0xffffff);
+    try testing.expect_equal(window[1 * 4 + 1] & 0xff_ffff, 0xff_ffff);
+    try testing.expect_equal(window[1 * 4 + 2] & 0xff_ffff, 0x889098);
+    try testing.expect_equal(window[2 * 4 + 1], 0x102030);
+    try testing.expect_equal(window[2 * 4 + 2] & 0xff_ffff, 0xff_ffff);
+    try testing.expect_equal(window[0], 0x102030);
+    // over each edge, and miles away
+    for x: i32 in -4..6 {
+        for y: i32 in -4..8 {
+            b&.draw(window mut&[..], 4, [x, y], 0);
+        }
+    }
+    for far: i32 in [i32.max, i32.min] {
+        b&.draw(window mut&[..], 4, [far, 3], 0);
+        b&.draw(window mut&[..], 4, [0, far], 0);
+    }
+    b&.draw(window mut&[0..0], 0, [0, 0], 0);
+    for p: in window { try testing.expect_equal(p & 0xff_ffff, 0) }
+    // a photograph: half see-through colour, and a see-through picture
+    photo: [4]image.Rgba = [.{ .r = 0, .g = 100, .b = 200, .a = 255 }].repeat(4);
+    red := image.Rgba{ .r = 255, .g = 0, .b = 0, .a = 128 };
+    b&.draw(photo mut&[..], 2, [-1, 2], red);
+    try testing.expect(photo[0] == .{ .r = 128, .g = 50, .b = 100, .a = 255 });
+    try testing.expect(photo[2] == .{ .r = 0, .g = 100, .b = 200, .a = 255 });
+    clear: [4]image.Rgba = [.{ .r = 9, .g = 9, .b = 9, .a = 0 }].repeat(4);
+    b&.draw(clear mut&[..], 2, [-1, 2], red);
+    try testing.expect(clear[0] == .{ .r = 255, .g = 0, .b = 0, .a = 128 });
+    try testing.expect(clear[2] == .{ .r = 9, .g = 9, .b = 9, .a = 0 });
+    return .ok;
+};

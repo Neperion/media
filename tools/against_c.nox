@@ -1,0 +1,140 @@
+// The jobs of tests/speed_test.nox done by the C libraries that programs
+// use for them, for README.md's table: FreeType and HarfBuzz for text, SDL2
+// for sound, a camera's picture and a window's, libjpeg-turbo for a
+// camera's JPEG pictures. Linux only, and not a part of media:
+//
+//     sudo apt install libfreetype-dev libharfbuzz-dev libsdl2-dev libturbojpeg0-dev
+//     nox test -O fast tools/against_c.nox --bench \
+//         --cflag -I/usr/include/freetype2 --cflag -I/usr/include/harfbuzz \
+//         -l freetype -l harfbuzz -l SDL2 -l turbojpeg
+//
+// The same fonts, text, sizes, sounds and pictures, on one core, without
+// hinting (media has none).
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+c := import("c");
+ft := import("against_c.h");
+testing := std.testing;
+
+INTER: *[]u8 = builtin.read_file("../tests/fonts/Inter-Regular-latin.otf")&;
+ARABIC: *[]u8 = builtin.read_file("../tests/shapes/arabic.ttf")&;
+LETTERS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"&;
+LINE := "سلام عليكم ورحمة الله وبركاته مرحبا بكم في"&;
+
+// ---- text
+
+// FreeType: the 52 letters, from their outlines to coverage, at 16 pixels.
+test_letters := proc() -> Result(std.Error) {
+    library: ft.FT_Library = undefined;
+    face: ft.FT_Face = undefined;
+    try testing.expect(ft.FT_Init_FreeType(library mut&) == 0);
+    try testing.expect(ft.FT_New_Memory_Face(library, INTER.ptr, c.long.from(INTER.len), 0, face mut&) == 0);
+    try testing.expect(ft.FT_Set_Pixel_Sizes(face, 0, 16) == 0);
+    return testing.bench(proc() -> Result(std.Error) {
+        for ch: in LETTERS {
+            _ = ft.FT_Load_Char(face, ch*, ft.FT_LOAD_NO_HINTING | ft.FT_LOAD_RENDER);
+        }
+        testing.keep(face?[0]*.glyph?[0]*.bitmap.width);
+        return .ok;
+    }, .{ });
+};
+
+shaping := proc(name: *str, font_file: *[]u8, text: *[]u8, right_to_left: bool) -> Result(std.Error) {
+    blob := ft.hb_blob_create(font_file.ptr, c.uint.from(font_file.len), ft.HB_MEMORY_MODE_READONLY, null, null);
+    font := ft.hb_font_create(ft.hb_face_create(blob, 0));
+    ft.hb_font_set_scale(font, 16 * 64, 16 * 64);
+    buffer := ft.hb_buffer_create();
+    return testing.bench(proc() -> Result(std.Error) {
+        ft.hb_buffer_clear_contents(buffer);
+        ft.hb_buffer_add_utf8(buffer, text.ptr, c.int.from(text.len), 0, c.int.from(text.len));
+        ft.hb_buffer_set_direction(buffer, ft.HB_DIRECTION_RTL if right_to_left else ft.HB_DIRECTION_LTR);
+        ft.hb_buffer_guess_segment_properties(buffer);
+        ft.hb_shape(font, buffer, null, 0);
+        testing.keep(ft.hb_buffer_get_length(buffer));
+        return .ok;
+    }, .{ .name = name });
+};
+
+// HarfBuzz: how wide a line of 52 letters is, kerning and all.
+test_width := proc() -> Result(std.Error) {
+    return shaping("test_width"&, INTER, LETTERS, false);
+};
+
+// HarfBuzz: a line of 42 Arabic characters, joined by the font's rules.
+test_arabic := proc() -> Result(std.Error) {
+    return shaping("test_arabic"&, ARABIC, LINE, true);
+};
+
+// ---- sound: ten milliseconds of sixteen sounds at once, in stereo
+
+// SDL2: a stream for each sound turns its 44,100 samples a second, mono,
+// into 48,000 in stereo, and the mix adds them.
+test_mixer := proc() -> Result(std.Error) {
+    static samples: [44100]f32 = [0.0].repeat(44100);
+    for s: in samples mut&, i: in 0.. { s* = f32.from(i % 100) / 100.0 - 0.5 }
+    format := ft.SDL_AudioFormat.from(ft.AUDIO_F32LSB);
+    streams: [16]?*mut ft.SDL_AudioStream = undefined;
+    for s: in streams mut& {
+        s* = ft.SDL_NewAudioStream(format, 1, 44100, format, 2, 48000);
+    }
+    block: [480 * 2]f32 = undefined;
+    one: [480 * 2]f32 = undefined;
+    size := 480 * 2 * 4;
+    return testing.bench(proc() -> Result(std.Error) {
+        block = [0.0].repeat(480 * 2);
+        for s: in streams {
+            while ft.SDL_AudioStreamAvailable(s) < size {
+                _ = ft.SDL_AudioStreamPut(s, ([*]u8).from(samples[&]), 441 * 4 * 4);
+            }
+            _ = ft.SDL_AudioStreamGet(s, ([*mut]u8).from(one[mut&]), size);
+            ft.SDL_MixAudioFormat(([*mut]u8).from(block[mut&]), ([*]u8).from(one[&]), format, u32.from(size), 6);
+        }
+        testing.keep(block[0]);
+        return .ok;
+    }, .{ });
+};
+
+// ---- a camera's picture of 1280x720, as webcams send them
+
+test_camera := proc() -> Result(std.Error) {
+    static raw: [1280 * 720 * 2]u8 = undefined;
+    static pixels: [1280 * 720]u32 = undefined;
+    from := u32.from(ft.SDL_PIXELFORMAT_YUY2);
+    to := u32.from(ft.SDL_PIXELFORMAT_ARGB8888);
+    out := ([*mut]u8).from(pixels[mut&]);
+    return testing.bench(proc() -> Result(std.Error) {
+        testing.keep(ft.SDL_ConvertPixels(1280, 720, from, ([*]u8).from(raw[&]), 1280 * 2, to, out, 1280 * 4));
+        return .ok;
+    }, .{ });
+};
+
+test_camera_jpeg := proc() -> Result(std.Error) {
+    static pixels: [1280 * 720]u32 = undefined;
+    jpg: *[]u8 = builtin.read_file("../tests/images/camera_720p.mjpg")&;
+    reader := ft.tjInitDecompress();
+    out := ([*mut]u8).from(pixels[mut&]);
+    return testing.bench(proc() -> Result(std.Error) {
+        testing.keep(ft.tjDecompress2(reader, jpg.ptr, c.ulong.from(jpg.len), out, 1280, 0, 720, c.int.from(ft.TJPF_BGRX), 0));
+        return .ok;
+    }, .{ });
+};
+
+// ---- a window: 1280x720 drawn on the processor and shown
+
+test_present := proc() -> Result(std.Error) {
+    static pixels: [1280 * 720]u32 = undefined;
+    if ft.SDL_Init(ft.SDL_INIT_VIDEO) != 0 {
+        return .ok;                              // (no screen)
+    }
+    win := ft.SDL_CreateWindow("against media", 0, 0, 1280, 720, 0);
+    return testing.bench(proc() -> Result(std.Error) {
+        event: ft.SDL_Event = undefined;
+        while ft.SDL_PollEvent(event mut&) != 0 { }
+        surface := ft.SDL_GetWindowSurface(win)?;
+        out := ([*mut]u32).from(surface[0]*.pixels);
+        std.mem.copy(out[..pixels.len], pixels&[..]);
+        _ = ft.SDL_UpdateWindowSurface(win);
+        return .ok;
+    }, .{ });
+};

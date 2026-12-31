@@ -327,12 +327,14 @@ Font.glyph_index := proc(this: *Self, code: u32) -> u32 {
     starts := ends + segs * 2 + 2;
     deltas := starts + segs * 2;
     ranges := deltas + segs * 2;
+    if starts > b.len { return 0 }
     // the first segment whose end is at or after the code
+    list := b[ends..].ptr;
     lo: usize = 0;
     hi := segs;
     while lo < hi {
         mid := (lo + hi) / 2;
-        if u16_at(b, ends + mid * 2) < code { lo = mid + 1 } else { hi = mid }
+        if be16(list, mid * 2) < code { lo = mid + 1 } else { hi = mid }
     }
     if lo >= segs { return 0 }
     start := u16_at(b, starts + lo * 2);
@@ -616,31 +618,38 @@ pair_adjustment := proc(font: *Font, b: *[]u8, sub: usize, left: u32, right: u32
 coverage_index := proc(b: *[]u8, at: usize, glyph: u32) -> ?u32 {
     if at + 4 > b.len { return null }
     format := u16_at(b, at);
-    count := u16_at(b, at + 2);
-    lo: u32 = 0;
+    count := usize.from(u16_at(b, at + 2));
+    lo: usize = 0;
     hi := count;
     if format == 1 {
-        if at + 4 + usize.from(count) * 2 > b.len { return null }
+        if at + 4 + count * 2 > b.len { return null }
+        list := b[at + 4..].ptr;
         while lo < hi {
             mid := (lo + hi) / 2;
-            g := u16_at(b, at + 4 + usize.from(mid) * 2);
-            if g < glyph { lo = mid + 1 } else if g > glyph { hi = mid } else { return mid }
+            g := be16(list, mid * 2);
+            if g < glyph { lo = mid + 1 } else if g > glyph { hi = mid } else { return u32.from(mid) }
         }
     } else if format == 2 {
-        if at + 4 + usize.from(count) * 6 > b.len { return null }
+        if at + 4 + count * 6 > b.len { return null }
+        list := b[at + 4..].ptr;
         while lo < hi {
             mid := (lo + hi) / 2;
-            r := at + 4 + usize.from(mid) * 6;
-            if glyph < u16_at(b, r) {
+            if glyph < be16(list, mid * 6) {
                 hi = mid;
-            } else if glyph > u16_at(b, r + 2) {
+            } else if glyph > be16(list, mid * 6 + 2) {
                 lo = mid + 1;
             } else {
-                return u16_at(b, r + 4) + glyph - u16_at(b, r);
+                return be16(list, mid * 6 + 4) + glyph - be16(list, mid * 6);
             }
         }
     }
     return null;
+};
+
+// The number at `at` in a table whose length has been checked. (Searches
+// spend their time here.)
+be16 := proc.inline(table: [*]u8, at: usize) -> u32 {
+    return u32.from(table[at]*) << 8 | u32.from(table[at + 1]*);
 };
 
 // A glyph's class in a class definition table (0 when it lists it not).
@@ -654,19 +663,19 @@ class_of := proc(b: *[]u8, at: usize, glyph: u32) -> u32 {
         return u16_at(b, at + 6 + usize.from(glyph - start) * 2);
     }
     if format == 2 {
-        count := u16_at(b, at + 2);
-        if at + 4 + usize.from(count) * 6 > b.len { return 0 }
-        lo: u32 = 0;
+        count := usize.from(u16_at(b, at + 2));
+        if at + 4 + count * 6 > b.len { return 0 }
+        list := b[at + 4..].ptr;
+        lo: usize = 0;
         hi := count;
         while lo < hi {
             mid := (lo + hi) / 2;
-            r := at + 4 + usize.from(mid) * 6;
-            if glyph < u16_at(b, r) {
+            if glyph < be16(list, mid * 6) {
                 hi = mid;
-            } else if glyph > u16_at(b, r + 2) {
+            } else if glyph > be16(list, mid * 6 + 2) {
                 lo = mid + 1;
             } else {
-                return u16_at(b, r + 4);
+                return be16(list, mid * 6 + 4);
             }
         }
     }

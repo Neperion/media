@@ -1,0 +1,119 @@
+// What media's text does when memory runs out: each call says so, and
+// frees what it took. Each runs with no memory at all, then with enough
+// for one allocation, for two, until there is enough.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../media.nox");
+types := import("../platform/types.nox");
+text := media.text;
+testing := std.testing;
+
+INTER: *[]u8 = builtin.read_file("fonts/Inter-Regular-latin.otf")&;
+GO: *[]u8 = builtin.read_file("fonts/Go-Regular.ttf")&;
+ARABIC: *[]u8 = builtin.read_file("shapes/arabic.ttf")&;
+HINDI: *[]u8 = builtin.read_file("shapes/devanagari.ttf")&;
+EMOJI: *[]u8 = builtin.read_file("fonts/colr-test.ttf")&;
+PICTURES: *[]u8 = builtin.read_file("fonts/emoji-cbdt.ttf")&;
+
+// Runs `work` as said above. (`std.testing.run_out_of_memory`, once it is
+// in the Nox that media needs.)
+each_amount := proc(work: proc(a: Allocator) -> Result(text.TextError)) -> Result(Error) {
+    enough: usize = 0;
+    while true {
+        memory := std.heap.FailingAllocator.new(testing.allocator, enough);
+        result := work(memory mut&.allocator());
+        ran_out := memory.allocations == enough;
+        if result.err => e: {
+            try testing.expect(ran_out and e == .out_of_memory);
+        } else if !ran_out {
+            return .ok;
+        }
+        enough += 1;
+    }
+};
+
+shaped := proc(a: Allocator, data: *[]u8, line: *str, rtl: bool) -> Result(text.TextError) {
+    font := try text.Font.parse(data);
+    glyphs: List(text.Shaped) = .{ };
+    defer glyphs mut&.drop(a);
+    return text.shape(a, font&, line, .{ .rtl = rtl }, glyphs mut&);
+};
+
+test_latin := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        return shaped(a, INTER, "Affine façade, e\u{301}lan"&, false);
+    });
+};
+
+test_arabic := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        return shaped(a, ARABIC, "سلام عليكم"&, true);
+    });
+};
+
+test_hindi := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        return shaped(a, HINDI, "क्षत्रिय हिन्दी"&, false);
+    });
+};
+
+// Both directions in one line.
+test_directions := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        runs: List(text.BidiRun) = .{ };
+        defer runs mut&.drop(a);
+        return text.bidi_runs(a, "one (שלום 12) two"&, null, runs mut&);
+    });
+};
+
+// A glyph's outline, from both kinds of font file, its picture, and the
+// atlas they are kept in.
+test_glyphs := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        atlas := try text.Atlas.new(a, 64, 64);
+        defer atlas mut&.drop(a);
+        for data: in [INTER, GO] {
+            font := try text.Font.parse(data);
+            _ = try atlas mut&.glyph(a, font&, 0, font&.glyph_index(0xe9), 16);
+        }
+        return .ok;
+    });
+};
+
+// A line as one picture.
+test_line := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        font := try text.Font.parse(INTER);
+        title := try text.line(a, font&, 24.0, "Hello"&);
+        title mut&.drop(a);
+        return .ok;
+    });
+};
+
+test_colors := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        atlas := try text.ColorAtlas.new(a, 256, 256);
+        defer atlas mut&.drop(a);
+        for data: in [EMOJI, PICTURES] {
+            font := try text.Font.parse(data);
+            for glyph: u32 in 1..4 {
+                _ = try atlas mut&.glyph(a, font&, 0, glyph, 32, [0, 0, 0, 255]);
+            }
+        }
+        return .ok;
+    });
+};
+
+// What another program dropped or put on the clipboard.
+test_files := proc() -> Result(Error) {
+    return each_amount(proc(a: Allocator) -> Result(text.TextError) {
+        list: types.FileList = .{ };
+        defer list mut&.drop(a);
+        whole := list mut&.add_uri_list(a, "file:///home/a%20b\r\nhttps://nox.example/\r\n"&) and list mut&.add_path(a, "/tmp/c"&) and list mut&.add_text(a, "not UTF-8: \xff"&[..]);
+        if !whole { return .out_of_memory }
+        // (each file that was taken in is there)
+        if list mut&.files(a).paths.len != 2 { return .{ .corrupt = "a file is missing"& } }
+        return .ok;
+    });
+};

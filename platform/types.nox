@@ -1478,6 +1478,13 @@ FileList.clear := proc(this: *mut Self) {
 
 FileList.add_path := proc(this: *mut Self, a: Allocator, path: *[]u8) -> bool {
     if !this*.bytes mut&.extend(a, path).ok { return false }
+    return this.end_path(a);
+};
+
+// Ends the path whose bytes were just added. Room for it in `paths` is made
+// here, where running out of memory can be told: `files` can't.
+FileList.end_path := proc(this: *mut Self, a: Allocator) -> bool {
+    if !this*.paths mut&.reserve(a, this*.ends.elems.len + 1).ok { return false }
     return this*.ends mut&.append(a, this*.bytes.elems.len).ok;
 };
 
@@ -1515,7 +1522,7 @@ FileList.add_uri_list := proc(this: *mut Self, a: Allocator, list: *[]u8) -> boo
                 i += 1;
             }
             if this*.bytes.elems.len == before { continue }
-            if !this*.ends mut&.append(a, this*.bytes.elems.len).ok { return false }
+            if !this.end_path(a) { return false }
         } else {
             if this*.text.elems.len > 0 and !this.add_text(a, "\n"&) { return false }
             if !this.add_text(a, line) { return false }

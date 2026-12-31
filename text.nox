@@ -11,11 +11,13 @@
 //     outline := try font&.outline(a, g);
 //     bitmap := try text.rasterize(a, outline&, font&.scale(16.0), 0.0);
 //     w := text.width(font&, 16.0, "Hello"&);
+//     title := try text.line(a, font&, 32.0, "Hello"&);   // a whole line, `title&.draw` puts it in a picture
 std := import("std.nox");
 using std.prelude;
 types := import("text/types.nox");
 truetype := import("text/truetype.nox");
 raster := import("text/raster.nox");
+lines := import("text/line.nox");
 atlas := import("text/atlas.nox");
 layout := import("text/layout.nox");
 color := import("text/color.nox");
@@ -55,6 +57,7 @@ export {
     system_fonts,
     font_for,
     rasterize,
+    line,
     metrics,
     width,
     break_lines,
@@ -92,6 +95,7 @@ SystemFonts := system.SystemFonts;
 system_fonts := system.system_fonts;
 font_for := system.font_for;
 rasterize := raster.rasterize;
+line := lines.line;
 metrics := layout.metrics;
 width := layout.width;
 break_lines := layout.break_lines;

@@ -1,0 +1,105 @@
+// The programs of docs/everyday.md, built and run as a reader would: in a
+// folder of their own, with a build.nox that names media and the files
+// they read. Those made of `test_...` procedures run as tests. The others
+// must end by themselves without an error, or keep their window open until
+// they are stopped; without a screen, a microphone or a camera, they are
+// only built. Runs `nox`, or the compiler named as the first argument, in
+// media's folder.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../media.nox");
+fs := std.fs;
+process := std.process;
+
+SECONDS := 3;               // how long a window stays open
+FENCE := "```nox\n"&;
+
+// What `media.MediaError` is on a machine without speakers, a microphone or
+// a camera.
+LACKS := [".sound(\""&, ".camera(\""&];
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    nox: *[]u8 = "nox"&;
+    args := process.args();
+    if args.len > 1 { nox = args[1]* }
+
+    buffer: [std.os.path_max + 1]u8 = undefined;
+    here := try std.os.current_dir(buffer mut&);
+    tmp := try fs.TempDir.create(s, a, "media-everyday-"&);
+    defer tmp mut&.drop(s, a);
+    path := try f"{here#s}".allocate(a);
+    for c: in path.bytes_unchecked() { c* = '/' if c* == '\\' else c* }      // (Windows)
+    try fs.write_file(s, try tmp&.join(a, "build.nox"&), try f"deps := .\{ .media = .\{ .path = \"{path}\" \} \};\n".allocate(a));
+    try files(s, a, tmp&);
+
+    page := try fs.read_file(s, a, "docs/everyday.md"&);
+    screen := builtin.target.os != .linux or std.os.getenv("DISPLAY"&) != null or std.os.getenv("WAYLAND_DISPLAY"&) != null;
+    at: usize = 0;
+    n := 0;
+    failed := 0;
+    while page[at..].index_of(FENCE)? => next: {
+        from := at + next + FENCE.len;
+        program := page[from..][0..page[from..].index_of("\n```"&)? orelse page.len - from];
+        at = from + program.len;
+        n += 1;
+        line := page[0..from].count("\n"&) + 1;
+        why := try run_one(s, a, nox, tmp&, program, screen);
+        println(f"{"ok"& if why == null else "FAILED"&}: docs/everyday.md:{line}");
+        if why? => said: {
+            println(f"{said#s}");
+            failed += 1;
+        }
+    }
+    println(f"{n} programs, {failed} failed");
+    if failed > 0 or n == 0 { process.exit(1) }
+    return .ok;
+};
+
+// Null when it did as it should, else what went wrong.
+run_one := proc(s: std.Stream, a: Allocator, nox: *[]u8, tmp: *fs.TempDir, program: *[]u8, screen: bool) -> Result(std.Error, ?*[]u8) {
+    file := try tmp.join(a, "task.nox"&);
+    try fs.write_file(s, file, program);
+    if program.index_of("\nmain := "&) == null {
+        r := try process.run(s, a, [nox, "test"&, file]&, .{ .cwd = tmp*.path });
+        if r.term == .{ .exited = 0 } { return .{ .ok = null } }
+        return .{ .ok = try f"{r.stdout#s}{r.stderr#s}".allocate(a) };
+    }
+    out := try tmp.join(a, "task.exe"&);
+    built := try process.run(s, a, [nox, "build"&, file, "-o"&, out]&, .{ .cwd = tmp*.path });
+    if built.term != .{ .exited = 0 } or built.stderr.len > 0 { return .{ .ok = built.stderr } }
+    window := program.index_of("media.Window.open("&) != null;
+    if window and !screen { return .{ .ok = null } }
+    r := try process.run(s, a, [out]&, .{ .cwd = tmp*.path, .timeout = SECONDS * std.time.ns_per_s });
+    if r.timed_out and window and r.stderr.len == 0 { return .{ .ok = null } }
+    if !r.timed_out and !window and r.term == .{ .exited = 0 } { return .{ .ok = null } }
+    for lack: in LACKS {
+        if r.stderr.index_of(lack) != null {
+            println(f"(not run: {r.stderr#s})");
+            return .{ .ok = null };
+        }
+    }
+    return .{ .ok = try f"{"stopped"& if r.timed_out else "ended"&}: {r.stdout#s}{r.stderr#s}".allocate(a) };
+};
+
+// The files that the programs read.
+files := proc(s: std.Stream, a: Allocator, tmp: *fs.TempDir) -> Result(std.Error) {
+    font := try fs.read_file(s, a, "tests/fonts/Go-Regular.ttf"&);
+    try fs.write_file(s, try tmp.join(a, "Go-Regular.ttf"&), font);
+    photo := media.image.Image.new(a, 480, 320).ok;
+    for p: in photo.pixels, i: usize in 0.. {
+        p* = .{ .r = u8.truncate(i % 480 / 2), .g = u8.truncate(i / 480), .b = 160, .a = 255 };
+    }
+    jpg := media.image.jpeg.encode(a, photo&).ok;
+    try fs.write_file(s, try tmp.join(a, "photo.jpg"&), jpg);
+    bell := media.sound.Sound.new(a, 44100, 1, 22050).ok;
+    for v: in bell.samples, i: usize in 0.. {
+        t := f32.from(i) / 44100.0;
+        v* = std.math.sin(t * 880.0 * 2.0 * std.math.pi) * std.math.exp(-t * 8.0) * 0.5;
+    }
+    wav := media.sound.wav.encode(a, bell&, .pcm16).ok;
+    try fs.write_file(s, try tmp.join(a, "bell.wav"&), wav);
+    return .ok;
+};
